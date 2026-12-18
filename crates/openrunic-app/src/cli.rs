@@ -25,6 +25,7 @@ pub struct RunArgs {
     pub render_scale: f32,
     pub max_tex: u32,
     pub compact_tex: bool,
+    pub handheld: bool,
     pub free_cam: bool,
     pub no_audio: bool,
     pub no_hud: bool,
@@ -51,6 +52,7 @@ impl Default for RunArgs {
             render_scale: 1.0,
             max_tex: 512,
             compact_tex: true,
+            handheld: false,
             free_cam: false,
             no_audio: false,
             no_hud: false,
@@ -85,6 +87,7 @@ pub struct PackArgs {
     pub lod_ratio: f32,
     pub max_textures: Option<usize>,
     pub max_meshes: Option<usize>,
+    pub filter: Option<String>,
 }
 
 impl Default for PackArgs {
@@ -93,9 +96,10 @@ impl Default for PackArgs {
             input: PathBuf::new(),
             output: PathBuf::new(),
             max_tex: 256,
-            lod_ratio: 0.65,
+            lod_ratio: 0.60,
             max_textures: None,
             max_meshes: None,
+            filter: None,
         }
     }
 }
@@ -123,6 +127,7 @@ RUN OPTIONS:
   --render-scale <S>      3D render resolution scale 0.5..=1.0 (default: 1.0)
   --max-tex <D>           Maximum texture dimension in pixels (default: 512)
   --no-compact-tex        Disable RGB565 compaction for opaque textures
+  --handheld              Force handheld shader path & distance detail culling
   --free-cam              Start in free orbit/fly camera mode
   --no-audio              Disable audio output
   --no-hud                Hide HUD overlay and minimap
@@ -194,6 +199,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                     .map_err(|_| "invalid --max-tex")?;
             }
             "--no-compact-tex" => out.compact_tex = false,
+            "--handheld" => out.handheld = true,
             "--free-cam" => out.free_cam = true,
             "--no-audio" => out.no_audio = true,
             "--no-hud" => out.no_hud = true,
@@ -276,6 +282,9 @@ fn parse_pack(args: &[String]) -> Result<PackArgs, String> {
                         .parse()
                         .map_err(|_| "invalid --max-meshes")?,
                 );
+            }
+            "--filter" => {
+                out.filter = Some(next_val(args, &mut i, "--filter")?.to_string());
             }
             other => return Err(format!("unknown pack argument: {other}")),
         }

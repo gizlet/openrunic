@@ -268,6 +268,7 @@ fn cmd_pack(args: PackArgs) -> Result<(), String> {
         lod_ratio: args.lod_ratio,
         max_textures: args.max_textures,
         max_meshes: args.max_meshes,
+        filter: args.filter,
     };
     let t0 = Instant::now();
     let st = pack_dataset(&vfs, &args.output, &cfg).map_err(|e| e.to_string())?;
@@ -369,6 +370,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         None
     };
     let pack = resolved_root.as_deref().and_then(PackedDataset::detect);
+    if let Some(ref pk) = pack {
+        eprintln!(
+            "[pack] using pre-packed dataset at {} ({} meshes, {} textures)",
+            pk.root.display(),
+            pk.meshes.len(),
+            pk.textures.len()
+        );
+    }
 
     let mut world = if args.demo_scene {
         build_demo_world()
@@ -402,6 +411,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             render_scale: args.render_scale,
             max_tex: args.max_tex,
             compact_textures: args.compact_tex,
+            force_handheld: args.handheld,
             font_path: args.font_path.clone(),
             use_system_font: args.system_font,
             ..Default::default()
@@ -464,6 +474,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     let mut last_tick = start;
     let mut bench_timer = start;
     let mut bench_frames = 0u32;
+    let mut bench_swap_ms = 0.0f32;
     let mut fps_est = 60.0f32;
     let mut rmb_down = false;
     let mut logical_w = args.width.max(1) as f32;
@@ -646,10 +657,13 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 fps_est,
                 !args.no_hud,
             )?;
+            renderer.release_uploaded_static(&mut world.scene);
+            let t_swap = Instant::now();
             gpu.commit();
             if let Some(ref win) = window {
                 win.swap();
             }
+            bench_swap_ms += t_swap.elapsed().as_secs_f32() * 1000.0;
             st
         };
 
@@ -675,18 +689,24 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         if elapsed >= 0.5 {
             fps_est = bench_frames as f32 / elapsed;
             if args.bench {
+                let avg_swap = bench_swap_ms / bench_frames.max(1) as f32;
                 eprintln!(
-                    "[bench] {} {:.1} FPS | draws={} | tris={} | vram={:.1} MiB{}",
+                    "[bench] {} {:.1} FPS | draws={} | tris={} | culled={} | prep={:.1}ms pass={:.1}ms swap={:.1}ms | vram={:.1} MiB{}",
                     stats.backend_tag,
                     fps_est,
                     stats.draw_calls,
                     stats.triangles,
+                    stats.culled_batches,
+                    stats.prep_ms,
+                    stats.pass_ms,
+                    avg_swap,
                     stats.vram_bytes as f32 / (1024.0 * 1024.0),
                     rss_tag()
                 );
             }
             bench_timer = Instant::now();
             bench_frames = 0;
+            bench_swap_ms = 0.0;
         }
 
         if is_last {

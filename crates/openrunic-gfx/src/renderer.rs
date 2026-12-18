@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use game_kit_gfx::{
     slice_as_bytes, upload_font_atlas_dirty, BackendKind, Bindings, BlendFactor, BlendOp,
@@ -22,7 +23,7 @@ use game_kit_gfx::{
 };
 use game_kit_host::font::{FontAtlas, FontConfig};
 use game_kit_pack::etc2::{decode_etc2_rgba, EncodedEtc2Texture, Etc2Format};
-use openrunic_formats::math::Mat4;
+use openrunic_formats::math::{Aabb, Mat4, Vec3};
 use openrunic_formats::normalize_path;
 use openrunic_formats::ogre_material::{AddressMode, BlendMode, CullHardware};
 use openrunic_formats::ogre_mesh::OgreVertex;
@@ -79,6 +80,9 @@ pub struct FrameStats {
     pub draw_calls: usize,
     pub triangles: usize,
     pub vram_bytes: usize,
+    pub prep_ms: f32,
+    pub pass_ms: f32,
+    pub culled_batches: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,15 +133,35 @@ struct GpuMesh {
     ibo: BufferId,
     vbo_cap_bytes: usize,
     ibo_cap_bytes: usize,
+    index_type: IndexType,
     index_count: u32,
     bytes: usize,
     last_used: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedStaticDraw {
+    key: PipelineKey,
+    tex: TextureId,
+    tex_gen: u64,
+    uniform: WorldDrawUniforms,
+    scroll_anim: [f32; 2],
+    has_scroll: bool,
+}
+
+#[derive(Clone, Copy)]
+struct StreamBuf {
+    id: BufferId,
+    kind: BufferKind,
+    cap: usize,
+    label: &'static str,
 }
 
 struct PreparedDraw {
     key: PipelineKey,
     vbo: BufferId,
     ibo: BufferId,
+    index_type: IndexType,
     index_count: u32,
     tex: TextureId,
     uniform: WorldDrawUniforms,
@@ -151,9 +175,12 @@ struct ScaledTarget {
 
 pub struct Renderer {
     cfg: RendererConfig,
+    handheld: bool,
     backend_tag: &'static str,
     frame_index: u64,
     vram_bytes: usize,
+    base_vram_bytes: usize,
+    texture_evict_gen: u64,
     shaders: Vec<ShaderId>,
     world_pipes: HashMap<PipelineKey, PipelineId>,
     pipe_sky: PipelineId,
@@ -170,19 +197,23 @@ pub struct Renderer {
     textures: HashMap<String, CachedTexture>,
     missing_textures: HashMap<String, u64>,
     static_meshes: HashMap<u64, GpuMesh>,
-    entity_meshes: HashMap<(String, usize), GpuMesh>,
+    static_draw_cache: HashMap<u64, CachedStaticDraw>,
+    material_draw_cache: HashMap<(String, bool), CachedStaticDraw>,
+    entity_meshes: HashMap<String, Vec<Option<GpuMesh>>>,
     skinned_meshes: HashMap<(u32, usize), GpuMesh>,
-    shadow_vbo: BufferId,
-    shadow_ibo: BufferId,
-    part_alpha_vbo: BufferId,
-    part_alpha_ibo: BufferId,
-    part_add_vbo: BufferId,
-    part_add_ibo: BufferId,
-    hud_vbo: BufferId,
-    hud_ibo: BufferId,
+    skinned_pose_key: HashMap<u32, (String, u32)>,
+    shadow_vbo: StreamBuf,
+    shadow_ibo: StreamBuf,
+    part_alpha_vbo: StreamBuf,
+    part_alpha_ibo: StreamBuf,
+    part_add_vbo: StreamBuf,
+    part_add_ibo: StreamBuf,
+    hud_vbo: StreamBuf,
+    hud_ibo: StreamBuf,
     scene_rt: Option<ScaledTarget>,
     offscreen_rt: Option<ScaledTarget>,
     scratch_world_verts: Vec<WorldVertex>,
+    scratch_indices_u16: Vec<u16>,
     scratch_skinned: Vec<OgreVertex>,
     scratch_shadow_v: Vec<QuadVertex>,
     scratch_shadow_i: Vec<u32>,
@@ -406,12 +437,18 @@ impl Renderer {
         })?;
         let font_bytes = fw * fh * 4;
 
-        let mk_stream = |gpu: &mut GfxDevice, kind: BufferKind, cap: usize, label: &str| {
+        let mk_stream = |gpu: &mut GfxDevice, kind: BufferKind, cap: usize, label: &'static str| {
             gpu.create_buffer(&BufferDesc {
                 kind,
                 usage: BufferUsage::Stream,
                 size: cap,
                 data: None,
+                label,
+            })
+            .map(|id| StreamBuf {
+                id,
+                kind,
+                cap,
                 label,
             })
         };
@@ -421,14 +458,18 @@ impl Renderer {
         let part_alpha_ibo = mk_stream(gpu, BufferKind::Index, 8192, "pa_ibo")?;
         let part_add_vbo = mk_stream(gpu, BufferKind::Vertex, 65536, "padd_vbo")?;
         let part_add_ibo = mk_stream(gpu, BufferKind::Index, 32768, "padd_ibo")?;
-        let hud_vbo = mk_stream(gpu, BufferKind::Vertex, 65536, "hud_vbo")?;
-        let hud_ibo = mk_stream(gpu, BufferKind::Index, 32768, "hud_ibo")?;
+        let hud_vbo = mk_stream(gpu, BufferKind::Vertex, 262144, "hud_vbo")?;
+        let hud_ibo = mk_stream(gpu, BufferKind::Index, 131072, "hud_ibo")?;
 
+        let base_vram_bytes = font_bytes + 64 * 64 * 4 + 4;
         Ok(Self {
             cfg,
+            handheld,
             backend_tag,
             frame_index: 0,
-            vram_bytes: font_bytes + 64 * 64 * 4 + 4,
+            vram_bytes: base_vram_bytes,
+            base_vram_bytes,
+            texture_evict_gen: 0,
             shaders: vec![
                 sh_opaque, sh_alpha, sh_shadow, sh_part, sh_sky, sh_hud, sh_blit,
             ],
@@ -447,8 +488,11 @@ impl Renderer {
             textures: HashMap::new(),
             missing_textures: HashMap::new(),
             static_meshes: HashMap::new(),
+            static_draw_cache: HashMap::new(),
+            material_draw_cache: HashMap::new(),
             entity_meshes: HashMap::new(),
             skinned_meshes: HashMap::new(),
+            skinned_pose_key: HashMap::new(),
             shadow_vbo,
             shadow_ibo,
             part_alpha_vbo,
@@ -460,6 +504,7 @@ impl Renderer {
             scene_rt: None,
             offscreen_rt: None,
             scratch_world_verts: Vec::new(),
+            scratch_indices_u16: Vec::new(),
             scratch_skinned: Vec::new(),
             scratch_shadow_v: Vec::new(),
             scratch_shadow_i: Vec::new(),
@@ -482,6 +527,50 @@ impl Renderer {
 
     pub fn missing_texture_count(&self) -> usize {
         self.missing_textures.len()
+    }
+
+    /// Release CPU-side vertex/index vectors for static batches already uploaded to the GPU.
+    pub fn release_uploaded_static(&self, scene: &mut openrunic_world::scene::WorldScene) {
+        for batch in &mut scene.static_batches {
+            if !batch.vertices.is_empty() && self.static_meshes.contains_key(&batch.id) {
+                batch.release_cpu_geometry();
+            }
+        }
+    }
+
+    /// Destroy all per-scene GPU meshes, cached draw descriptors, and non-demo textures (call
+    /// before swapping to a newly loaded layout/zone via a warp portal).
+    pub fn clear_scene(&mut self, gpu: &mut GfxDevice) {
+        for (_, m) in self.static_meshes.drain() {
+            gpu.destroy_buffer(m.vbo);
+            gpu.destroy_buffer(m.ibo);
+        }
+        for (_, slots) in self.entity_meshes.drain() {
+            for m in slots.into_iter().flatten() {
+                gpu.destroy_buffer(m.vbo);
+                gpu.destroy_buffer(m.ibo);
+            }
+        }
+        for (_, m) in self.skinned_meshes.drain() {
+            gpu.destroy_buffer(m.vbo);
+            gpu.destroy_buffer(m.ibo);
+        }
+        self.static_draw_cache.clear();
+        self.material_draw_cache.clear();
+        self.skinned_pose_key.clear();
+        self.missing_textures.clear();
+        let mut kept_tex_bytes = 0usize;
+        self.textures.retain(|k, t| {
+            if k.starts_with("demo://") {
+                kept_tex_bytes += t.bytes;
+                true
+            } else {
+                gpu.destroy_texture(t.id);
+                false
+            }
+        });
+        self.texture_evict_gen = self.texture_evict_gen.wrapping_add(1);
+        self.vram_bytes = self.base_vram_bytes + kept_tex_bytes;
     }
 
     pub fn preload_texture(
@@ -619,6 +708,7 @@ impl Renderer {
             if let Some(entry) = self.textures.remove(&k) {
                 gpu.destroy_texture(entry.id);
                 self.vram_bytes = self.vram_bytes.saturating_sub(entry.bytes);
+                self.texture_evict_gen = self.texture_evict_gen.wrapping_add(1);
             }
         }
     }
@@ -627,14 +717,13 @@ impl Renderer {
         &mut self,
         gpu: &mut GfxDevice,
         batch: &StaticBatch,
-    ) -> Result<(BufferId, BufferId, u32), String> {
+    ) -> Result<(BufferId, BufferId, IndexType, u32), String> {
         if let Some(gm) = self.static_meshes.get_mut(&batch.id) {
             gm.last_used = self.frame_index;
-            return Ok((gm.vbo, gm.ibo, gm.index_count));
+            return Ok((gm.vbo, gm.ibo, gm.index_type, gm.index_count));
         }
         pack_static_verts(&batch.vertices, &mut self.scratch_world_verts);
         let vbytes = slice_as_bytes(&self.scratch_world_verts);
-        let ibytes = slice_as_bytes(&batch.indices);
         let vbo = gpu.create_buffer(&BufferDesc {
             kind: BufferKind::Vertex,
             usage: BufferUsage::Immutable,
@@ -642,14 +731,34 @@ impl Renderer {
             data: Some(vbytes),
             label: "static_vbo",
         })?;
-        let ibo = gpu.create_buffer(&BufferDesc {
-            kind: BufferKind::Index,
-            usage: BufferUsage::Immutable,
-            size: ibytes.len(),
-            data: Some(ibytes),
-            label: "static_ibo",
-        })?;
-        let bytes = vbytes.len() + ibytes.len();
+        let use_u16 = batch.vertices.len() <= u16::MAX as usize;
+        let (ibo, ibo_len, index_type) = if use_u16 {
+            self.scratch_indices_u16.clear();
+            self.scratch_indices_u16.reserve(batch.indices.len());
+            for &idx in &batch.indices {
+                self.scratch_indices_u16.push(idx as u16);
+            }
+            let ib = slice_as_bytes(&self.scratch_indices_u16);
+            let id = gpu.create_buffer(&BufferDesc {
+                kind: BufferKind::Index,
+                usage: BufferUsage::Immutable,
+                size: ib.len(),
+                data: Some(ib),
+                label: "static_ibo16",
+            })?;
+            (id, ib.len(), IndexType::U16)
+        } else {
+            let ib = slice_as_bytes(&batch.indices);
+            let id = gpu.create_buffer(&BufferDesc {
+                kind: BufferKind::Index,
+                usage: BufferUsage::Immutable,
+                size: ib.len(),
+                data: Some(ib),
+                label: "static_ibo",
+            })?;
+            (id, ib.len(), IndexType::U32)
+        };
+        let bytes = vbytes.len() + ibo_len;
         let ic = batch.indices.len() as u32;
         self.vram_bytes += bytes;
         self.static_meshes.insert(
@@ -658,13 +767,109 @@ impl Renderer {
                 vbo,
                 ibo,
                 vbo_cap_bytes: vbytes.len(),
-                ibo_cap_bytes: ibytes.len(),
+                ibo_cap_bytes: ibo_len,
+                index_type,
                 index_count: ic,
                 bytes,
                 last_used: self.frame_index,
             },
         );
-        Ok((vbo, ibo, ic))
+        Ok((vbo, ibo, index_type, ic))
+    }
+
+    fn upload_stream(gpu: &mut GfxDevice, buf: &mut StreamBuf, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > buf.cap {
+            let new_cap = bytes.len().next_power_of_two().max(buf.cap * 2);
+            let new_id = gpu.create_buffer(&BufferDesc {
+                kind: buf.kind,
+                usage: BufferUsage::Stream,
+                size: new_cap,
+                data: None,
+                label: buf.label,
+            })?;
+            gpu.destroy_buffer(buf.id);
+            buf.id = new_id;
+            buf.cap = new_cap;
+        }
+        gpu.update_buffer(buf.id, bytes);
+        Ok(())
+    }
+
+    fn resolve_cached_material(
+        &mut self,
+        gpu: &mut GfxDevice,
+        scene: &openrunic_world::scene::WorldScene,
+        mat_key: &str,
+        is_entity: bool,
+        vfs: Option<&Vfs>,
+        pack: Option<&PackedDataset>,
+    ) -> CachedStaticDraw {
+        let lower = mat_key.to_ascii_lowercase();
+        let cache_key = (lower, is_entity);
+        if let Some(&c) = self.material_draw_cache.get(&cache_key) {
+            if c.tex_gen == self.texture_evict_gen {
+                return c;
+            }
+        }
+        let mat = scene
+            .material(mat_key)
+            .cloned()
+            .unwrap_or_else(|| self.default_mat.clone());
+        let tex = self.resolve_texture(gpu, &mat, vfs, pack);
+        let pkey = classify_material(&mat);
+        let fog_mode = match pkey.bucket {
+            MaterialBucket::Modulate => 1.0,
+            MaterialBucket::Additive => 2.0,
+            _ => 0.0,
+        };
+        let is_mod = pkey.bucket == MaterialBucket::Modulate;
+        let has_scroll = mat.scroll_anim[0].abs() > 1e-5 || mat.scroll_anim[1].abs() > 1e-5;
+        let rim = if is_entity {
+            if is_mod {
+                0.0
+            } else {
+                mat.rim_strength.max(0.32)
+            }
+        } else if is_mod {
+            0.0
+        } else {
+            mat.rim_strength
+        };
+        let entry = CachedStaticDraw {
+            key: pkey,
+            tex,
+            tex_gen: self.texture_evict_gen,
+            uniform: WorldDrawUniforms {
+                model: Mat4::IDENTITY.to_cols_array(),
+                params: [
+                    mat.alpha_rejection,
+                    if mat.unlit || is_mod { 1.0 } else { 0.0 },
+                    rim,
+                    fog_mode,
+                ],
+                tint: if is_mod { [1.0; 4] } else { mat.diffuse },
+                emissive: if is_mod {
+                    [0.0; 4]
+                } else {
+                    [
+                        mat.emissive[0],
+                        mat.emissive[1],
+                        mat.emissive[2],
+                        if mat.emissive_modulates_albedo {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                    ]
+                },
+                // w = 1.0 signals identity model matrix for the handheld vertex fast path.
+                uv_scroll: [0.0, 0.0, 0.0, if is_entity { 0.0 } else { 1.0 }],
+            },
+            scroll_anim: mat.scroll_anim,
+            has_scroll,
+        };
+        self.material_draw_cache.insert(cache_key, entry);
+        entry
     }
 
     fn ensure_static_entity_submesh(
@@ -674,15 +879,17 @@ impl Renderer {
         sub_idx: usize,
         verts: &[OgreVertex],
         indices: &[u32],
-    ) -> Result<(BufferId, BufferId, u32), String> {
-        let k = (mesh_key.to_string(), sub_idx);
-        if let Some(gm) = self.entity_meshes.get_mut(&k) {
+    ) -> Result<(BufferId, BufferId, IndexType, u32), String> {
+        if let Some(Some(gm)) = self
+            .entity_meshes
+            .get_mut(mesh_key)
+            .and_then(|slots| slots.get_mut(sub_idx))
+        {
             gm.last_used = self.frame_index;
-            return Ok((gm.vbo, gm.ibo, gm.index_count));
+            return Ok((gm.vbo, gm.ibo, gm.index_type, gm.index_count));
         }
         pack_world_verts(verts, &mut self.scratch_world_verts);
         let vbytes = slice_as_bytes(&self.scratch_world_verts);
-        let ibytes = slice_as_bytes(indices);
         let vbo = gpu.create_buffer(&BufferDesc {
             kind: BufferKind::Vertex,
             usage: BufferUsage::Immutable,
@@ -690,29 +897,49 @@ impl Renderer {
             data: Some(vbytes),
             label: "ent_vbo",
         })?;
-        let ibo = gpu.create_buffer(&BufferDesc {
-            kind: BufferKind::Index,
-            usage: BufferUsage::Immutable,
-            size: ibytes.len(),
-            data: Some(ibytes),
-            label: "ent_ibo",
-        })?;
-        let bytes = vbytes.len() + ibytes.len();
+        let use_u16 = verts.len() <= u16::MAX as usize;
+        let (ibo, ibo_len, index_type) = if use_u16 {
+            self.scratch_indices_u16.clear();
+            self.scratch_indices_u16
+                .extend(indices.iter().map(|&i| i as u16));
+            let ib = slice_as_bytes(&self.scratch_indices_u16);
+            let id = gpu.create_buffer(&BufferDesc {
+                kind: BufferKind::Index,
+                usage: BufferUsage::Immutable,
+                size: ib.len(),
+                data: Some(ib),
+                label: "ent_ibo16",
+            })?;
+            (id, ib.len(), IndexType::U16)
+        } else {
+            let ib = slice_as_bytes(indices);
+            let id = gpu.create_buffer(&BufferDesc {
+                kind: BufferKind::Index,
+                usage: BufferUsage::Immutable,
+                size: ib.len(),
+                data: Some(ib),
+                label: "ent_ibo",
+            })?;
+            (id, ib.len(), IndexType::U32)
+        };
+        let bytes = vbytes.len() + ibo_len;
         let ic = indices.len() as u32;
         self.vram_bytes += bytes;
-        self.entity_meshes.insert(
-            k,
-            GpuMesh {
-                vbo,
-                ibo,
-                vbo_cap_bytes: vbytes.len(),
-                ibo_cap_bytes: ibytes.len(),
-                index_count: ic,
-                bytes,
-                last_used: self.frame_index,
-            },
-        );
-        Ok((vbo, ibo, ic))
+        let slots = self.entity_meshes.entry(mesh_key.to_string()).or_default();
+        if slots.len() <= sub_idx {
+            slots.resize_with(sub_idx + 1, || None);
+        }
+        slots[sub_idx] = Some(GpuMesh {
+            vbo,
+            ibo,
+            vbo_cap_bytes: vbytes.len(),
+            ibo_cap_bytes: ibo_len,
+            index_type,
+            index_count: ic,
+            bytes,
+            last_used: self.frame_index,
+        });
+        Ok((vbo, ibo, index_type, ic))
     }
 
     fn upload_skinned_submesh(
@@ -722,18 +949,23 @@ impl Renderer {
         sub_idx: usize,
         verts: &[OgreVertex],
         indices: &[u32],
-    ) -> Result<(BufferId, BufferId, u32), String> {
+    ) -> Result<(BufferId, BufferId, IndexType, u32), String> {
         pack_world_verts(verts, &mut self.scratch_world_verts);
         let vbytes = slice_as_bytes(&self.scratch_world_verts);
-        let ibytes = slice_as_bytes(indices);
+        let use_u16 = verts.len() <= u16::MAX as usize;
         let k = (entity_id, sub_idx);
 
         if let Some(gm) = self.skinned_meshes.get_mut(&k) {
-            if vbytes.len() <= gm.vbo_cap_bytes && ibytes.len() <= gm.ibo_cap_bytes {
+            let need_ib = if gm.index_type == IndexType::U16 {
+                indices.len() * 2
+            } else {
+                indices.len() * 4
+            };
+            if vbytes.len() <= gm.vbo_cap_bytes && need_ib <= gm.ibo_cap_bytes {
                 gpu.update_buffer(gm.vbo, vbytes);
                 gm.last_used = self.frame_index;
                 gm.index_count = indices.len() as u32;
-                return Ok((gm.vbo, gm.ibo, gm.index_count));
+                return Ok((gm.vbo, gm.ibo, gm.index_type, gm.index_count));
             }
             let old = self.skinned_meshes.remove(&k).unwrap();
             gpu.destroy_buffer(old.vbo);
@@ -748,14 +980,31 @@ impl Renderer {
             data: Some(vbytes),
             label: "skin_vbo",
         })?;
-        let ibo = gpu.create_buffer(&BufferDesc {
-            kind: BufferKind::Index,
-            usage: BufferUsage::Immutable,
-            size: ibytes.len(),
-            data: Some(ibytes),
-            label: "skin_ibo",
-        })?;
-        let bytes = vbytes.len() + ibytes.len();
+        let (ibo, ibo_len, index_type) = if use_u16 {
+            self.scratch_indices_u16.clear();
+            self.scratch_indices_u16
+                .extend(indices.iter().map(|&i| i as u16));
+            let ib = slice_as_bytes(&self.scratch_indices_u16);
+            let id = gpu.create_buffer(&BufferDesc {
+                kind: BufferKind::Index,
+                usage: BufferUsage::Immutable,
+                size: ib.len(),
+                data: Some(ib),
+                label: "skin_ibo16",
+            })?;
+            (id, ib.len(), IndexType::U16)
+        } else {
+            let ib = slice_as_bytes(indices);
+            let id = gpu.create_buffer(&BufferDesc {
+                kind: BufferKind::Index,
+                usage: BufferUsage::Immutable,
+                size: ib.len(),
+                data: Some(ib),
+                label: "skin_ibo",
+            })?;
+            (id, ib.len(), IndexType::U32)
+        };
+        let bytes = vbytes.len() + ibo_len;
         let ic = indices.len() as u32;
         self.vram_bytes += bytes;
         self.skinned_meshes.insert(
@@ -764,13 +1013,14 @@ impl Renderer {
                 vbo,
                 ibo,
                 vbo_cap_bytes: vbytes.len(),
-                ibo_cap_bytes: ibytes.len(),
+                ibo_cap_bytes: ibo_len,
+                index_type,
                 index_count: ic,
                 bytes,
                 last_used: self.frame_index,
             },
         );
-        Ok((vbo, ibo, ic))
+        Ok((vbo, ibo, index_type, ic))
     }
 
     fn ensure_rt(
@@ -818,6 +1068,7 @@ impl Renderer {
         show_hud: bool,
     ) -> Result<FrameStats, String> {
         self.frame_index += 1;
+        let t_prep = Instant::now();
         let w = width.max(1);
         let h = height.max(1);
         let aspect = w as f32 / h as f32;
@@ -825,6 +1076,16 @@ impl Renderer {
         let cam_eye = world.camera.eye();
         let vp = world.camera.view_proj(aspect);
         let frustum = world.camera.frustum(aspect);
+        let player_focus = world
+            .player()
+            .filter(|_| !world.camera.free_cam)
+            .map(|p| p.transform.position + Vec3::new(0.0, 1.05, 0.0));
+        let occlude_rel_rad = if let Some(pf) = player_focus {
+            let rel = pf - cam_eye;
+            [rel.x, rel.y, rel.z, 2.85]
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
+        };
 
         // 1. Frame uniforms (up to 8 nearest point lights around camera target)
         let lights = world
@@ -860,6 +1121,7 @@ impl Renderer {
             fog_params: [env.fog_near, env.fog_far, lights.len() as f32, 0.0],
             light_rel_rad,
             light_col_int,
+            occlude_rel_rad,
         };
         let sky_u = SkyUniforms {
             sky_top: [env.sky_top[0], env.sky_top[1], env.sky_top[2], 1.0],
@@ -878,61 +1140,77 @@ impl Renderer {
         // 2. Prepare draws & perform ALL GPU buffer/texture uploads strictly BEFORE begin_pass!
         self.scratch_draws.clear();
         let time = world.time;
+        let mut culled_batches = 0usize;
+        let detail_dist = world.camera.distance + 18.0;
+        let shadow_decal_dist = world.camera.distance + 20.0;
 
         for batch in &world.scene.static_batches {
             if !frustum.intersects_aabb(&batch.bounds) {
                 continue;
             }
-            let mat = world
-                .scene
-                .material(&batch.material_key)
-                .cloned()
-                .unwrap_or_else(|| self.default_mat.clone());
-            let (vbo, ibo, ic) = self.ensure_static_batch(gpu, batch)?;
-            let tex = self.resolve_texture(gpu, &mat, vfs, pack);
-            let pkey = classify_material(&mat);
-            let fog_mode = match pkey.bucket {
-                MaterialBucket::Modulate => 1.0,
-                MaterialBucket::Additive => 2.0,
-                _ => 0.0,
+            if self.handheld {
+                let bcenter = batch.bounds.center();
+                let dist = bcenter.distance(cam_eye);
+                if batch.is_shadow_decal && dist > shadow_decal_dist {
+                    culled_batches += 1;
+                    continue;
+                }
+                if dist > detail_dist {
+                    let rad = batch.bounds.radius();
+                    if rad < dist * 0.022 {
+                        culled_batches += 1;
+                        continue;
+                    }
+                }
+            }
+            let (vbo, ibo, index_type, ic) = self.ensure_static_batch(gpu, batch)?;
+            if ic == 0 {
+                continue;
+            }
+            let cached = match self.static_draw_cache.get(&batch.id) {
+                Some(&c) if c.tex_gen == self.texture_evict_gen => c,
+                _ => {
+                    let entry = self.resolve_cached_material(
+                        gpu,
+                        &world.scene,
+                        &batch.material_key,
+                        false,
+                        vfs,
+                        pack,
+                    );
+                    self.static_draw_cache.insert(batch.id, entry);
+                    entry
+                }
             };
-            let is_mod = pkey.bucket == MaterialBucket::Modulate;
+            let mut key = cached.key;
+            let mut uniform = cached.uniform;
+            if cached.has_scroll {
+                uniform.uv_scroll[0] = (cached.scroll_anim[0] * time).fract();
+                uniform.uv_scroll[1] = (cached.scroll_anim[1] * time).fract();
+            }
+            // Route only batches between the camera and hero (rising above the hero's feet) into
+            // the Bayer-dithered alpha-test pipeline so all other opaque batches keep full Early-Z.
+            if let Some(pf) = player_focus {
+                if !batch.is_shadow_decal
+                    && matches!(
+                        key.bucket,
+                        MaterialBucket::Opaque | MaterialBucket::AlphaTest
+                    )
+                    && batch.bounds.max.y > pf.y + 0.9
+                    && segment_intersects_aabb_expanded(cam_eye, pf, &batch.bounds, 1.6)
+                {
+                    key.bucket = MaterialBucket::AlphaTest;
+                    uniform.uv_scroll[2] = 0.80;
+                }
+            }
             self.scratch_draws.push(PreparedDraw {
-                key: pkey,
+                key,
                 vbo,
                 ibo,
+                index_type,
                 index_count: ic,
-                tex,
-                uniform: WorldDrawUniforms {
-                    model: Mat4::IDENTITY.to_cols_array(),
-                    params: [
-                        mat.alpha_rejection,
-                        if mat.unlit || is_mod { 1.0 } else { 0.0 },
-                        if is_mod { 0.0 } else { mat.rim_strength },
-                        fog_mode,
-                    ],
-                    tint: if is_mod { [1.0; 4] } else { mat.diffuse },
-                    emissive: if is_mod {
-                        [0.0; 4]
-                    } else {
-                        [
-                            mat.emissive[0],
-                            mat.emissive[1],
-                            mat.emissive[2],
-                            if mat.emissive_modulates_albedo {
-                                1.0
-                            } else {
-                                0.0
-                            },
-                        ]
-                    },
-                    uv_scroll: [
-                        (mat.scroll_anim[0] * time).fract(),
-                        (mat.scroll_anim[1] * time).fract(),
-                        0.0,
-                        0.0,
-                    ],
-                },
+                tex: cached.tex,
+                uniform,
             });
         }
 
@@ -946,29 +1224,69 @@ impl Renderer {
             if world_aabb.is_valid() && !frustum.intersects_aabb(&world_aabb) {
                 continue;
             }
-            let skin_mats = ent
-                .skeleton_key
-                .as_ref()
-                .and_then(|sk| world.skeletons.get(sk))
-                .map(|skel| {
-                    let pose = ent.anim.evaluate(skel);
-                    skel.compute_skin_matrices(&pose)
-                });
+            let is_player = world.player_id == Some(ent.id);
+            let ent_dist = ent.transform.position.distance(cam_eye);
+            let has_any_skinned = mesh.submeshes.iter().any(|s| s.has_skinning);
+            let pose_hz: f32 = if is_player {
+                if self.handheld {
+                    30.0
+                } else {
+                    60.0
+                }
+            } else if ent_dist > 18.0 {
+                if self.handheld {
+                    12.0
+                } else {
+                    15.0
+                }
+            } else if self.handheld {
+                20.0
+            } else {
+                24.0
+            };
+            let quantized_t = (ent.anim.time * pose_hz).floor() as u32;
+            let reuse_skin = if has_any_skinned && ent.anim.prev.is_none() {
+                self.skinned_pose_key
+                    .get(&ent.id)
+                    .is_some_and(|(clip, qt)| *qt == quantized_t && clip == &ent.anim.current)
+                    && (0..mesh.submeshes.len()).all(|si| {
+                        !mesh.submeshes[si].has_skinning
+                            || mesh.submeshes[si].indices.is_empty()
+                            || self.skinned_meshes.contains_key(&(ent.id, si))
+                    })
+            } else {
+                false
+            };
+            let skin_mats = if reuse_skin {
+                None
+            } else {
+                ent.skeleton_key
+                    .as_ref()
+                    .and_then(|sk| world.skeletons.get(sk))
+                    .map(|skel| {
+                        let pose = ent.anim.evaluate(skel);
+                        if has_any_skinned {
+                            self.skinned_pose_key
+                                .insert(ent.id, (ent.anim.current.clone(), quantized_t));
+                        }
+                        skel.compute_skin_matrices(&pose)
+                    })
+            };
             let flash = ent.hit_flash;
 
             for (si, sm) in mesh.submeshes.iter().enumerate() {
                 if sm.indices.is_empty() {
                     continue;
                 }
-                let mat = world
-                    .scene
-                    .material(&sm.material)
-                    .cloned()
-                    .unwrap_or_else(|| self.default_mat.clone());
-                let tex = self.resolve_texture(gpu, &mat, vfs, pack);
+                let cached =
+                    self.resolve_cached_material(gpu, &world.scene, &sm.material, true, vfs, pack);
                 let bind = mesh.submesh_vertices(si);
-                let (vbo, ibo, ic) = if sm.has_skinning {
-                    if let Some(ref mats) = skin_mats {
+                let (vbo, ibo, index_type, ic) = if sm.has_skinning {
+                    if reuse_skin {
+                        let gm = self.skinned_meshes.get_mut(&(ent.id, si)).unwrap();
+                        gm.last_used = self.frame_index;
+                        (gm.vbo, gm.ibo, gm.index_type, gm.index_count)
+                    } else if let Some(ref mats) = skin_mats {
                         skin_vertices(bind, mats, &mut self.scratch_skinned);
                         let skinned_clone = std::mem::take(&mut self.scratch_skinned);
                         let res = self.upload_skinned_submesh(
@@ -992,49 +1310,30 @@ impl Renderer {
                 } else {
                     self.ensure_static_entity_submesh(gpu, &ent.mesh_key, si, bind, &sm.indices)?
                 };
-                let pkey = classify_material(&mat);
-                let fog_mode = match pkey.bucket {
-                    MaterialBucket::Modulate => 1.0,
-                    MaterialBucket::Additive => 2.0,
-                    _ => 0.0,
-                };
+                let mut uniform = cached.uniform;
+                uniform.model = model.to_cols_array();
+                if flash > 0.0 {
+                    uniform.emissive[0] += flash * 0.9;
+                    uniform.emissive[1] += flash * 0.45;
+                    uniform.emissive[2] += flash * 0.35;
+                }
+                if cached.has_scroll {
+                    uniform.uv_scroll[0] = (cached.scroll_anim[0] * time).fract();
+                    uniform.uv_scroll[1] = (cached.scroll_anim[1] * time).fract();
+                }
                 self.scratch_draws.push(PreparedDraw {
-                    key: pkey,
+                    key: cached.key,
                     vbo,
                     ibo,
+                    index_type,
                     index_count: ic,
-                    tex,
-                    uniform: WorldDrawUniforms {
-                        model: model.to_cols_array(),
-                        params: [
-                            mat.alpha_rejection,
-                            if mat.unlit { 1.0 } else { 0.0 },
-                            mat.rim_strength.max(0.32),
-                            fog_mode,
-                        ],
-                        tint: mat.diffuse,
-                        emissive: [
-                            mat.emissive[0] + flash * 0.9,
-                            mat.emissive[1] + flash * 0.45,
-                            mat.emissive[2] + flash * 0.35,
-                            if mat.emissive_modulates_albedo {
-                                1.0
-                            } else {
-                                0.0
-                            },
-                        ],
-                        uv_scroll: [
-                            (mat.scroll_anim[0] * time).fract(),
-                            (mat.scroll_anim[1] * time).fract(),
-                            0.0,
-                            0.0,
-                        ],
-                    },
+                    tex: cached.tex,
+                    uniform,
                 });
             }
         }
 
-        // Blob shadows under each entity
+        // Blob shadows under each visible entity
         self.scratch_shadow_v.clear();
         self.scratch_shadow_i.clear();
         for ent in &world.entities {
@@ -1045,6 +1344,14 @@ impl Renderer {
                 break;
             }
             let r = ent.shadow_radius;
+            let ep = ent.transform.position;
+            let saabb = Aabb::new(
+                Vec3::new(ep.x - r, ep.y - 0.5, ep.z - r),
+                Vec3::new(ep.x + r, ep.y + 0.5, ep.z + r),
+            );
+            if !frustum.intersects_aabb(&saabb) {
+                continue;
+            }
             let sampled_gy = world.collision.sample_ground_y_near(
                 ent.transform.position.x,
                 ent.transform.position.z,
@@ -1083,8 +1390,16 @@ impl Renderer {
                 .extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
         }
         if !self.scratch_shadow_v.is_empty() {
-            gpu.update_buffer(self.shadow_vbo, slice_as_bytes(&self.scratch_shadow_v));
-            gpu.update_buffer(self.shadow_ibo, slice_as_bytes(&self.scratch_shadow_i));
+            Self::upload_stream(
+                gpu,
+                &mut self.shadow_vbo,
+                slice_as_bytes(&self.scratch_shadow_v),
+            )?;
+            Self::upload_stream(
+                gpu,
+                &mut self.shadow_ibo,
+                slice_as_bytes(&self.scratch_shadow_i),
+            )?;
         }
 
         // Billboard particles (alpha & additive)
@@ -1133,12 +1448,28 @@ impl Renderer {
             vi.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
         }
         if !self.scratch_pa_v.is_empty() {
-            gpu.update_buffer(self.part_alpha_vbo, slice_as_bytes(&self.scratch_pa_v));
-            gpu.update_buffer(self.part_alpha_ibo, slice_as_bytes(&self.scratch_pa_i));
+            Self::upload_stream(
+                gpu,
+                &mut self.part_alpha_vbo,
+                slice_as_bytes(&self.scratch_pa_v),
+            )?;
+            Self::upload_stream(
+                gpu,
+                &mut self.part_alpha_ibo,
+                slice_as_bytes(&self.scratch_pa_i),
+            )?;
         }
         if !self.scratch_padd_v.is_empty() {
-            gpu.update_buffer(self.part_add_vbo, slice_as_bytes(&self.scratch_padd_v));
-            gpu.update_buffer(self.part_add_ibo, slice_as_bytes(&self.scratch_padd_i));
+            Self::upload_stream(
+                gpu,
+                &mut self.part_add_vbo,
+                slice_as_bytes(&self.scratch_padd_v),
+            )?;
+            Self::upload_stream(
+                gpu,
+                &mut self.part_add_ibo,
+                slice_as_bytes(&self.scratch_padd_i),
+            )?;
         }
 
         // Compute draw counts before building HUD so telemetry shows current frame!
@@ -1163,12 +1494,27 @@ impl Renderer {
         if show_hud {
             draw_calls += 1;
         }
-        let stats = FrameStats {
+        // Sort once by (bucket, cull, texture, vbo) to minimize pipeline/texture state churn.
+        self.scratch_draws.sort_unstable_by_key(|d| {
+            (
+                d.key.bucket as u8,
+                d.key.cull as u8,
+                d.tex.raw(),
+                d.vbo.raw(),
+            )
+        });
+        let prep_ms = t_prep.elapsed().as_secs_f32() * 1000.0;
+        let t_pass = Instant::now();
+
+        let mut stats = FrameStats {
             backend_tag: self.backend_tag,
             fps,
             draw_calls,
             triangles,
             vram_bytes: self.vram_bytes,
+            prep_ms,
+            pass_ms: 0.0,
+            culled_batches,
         };
 
         // Build HUD & upload dirty font-atlas rows BEFORE begin_pass!
@@ -1184,8 +1530,16 @@ impl Renderer {
             );
             upload_font_atlas_dirty(gpu, &mut self.font_atlas, self.font_tex);
             if !self.hud_batch.vertices.is_empty() {
-                gpu.update_buffer(self.hud_vbo, slice_as_bytes(&self.hud_batch.vertices));
-                gpu.update_buffer(self.hud_ibo, slice_as_bytes(&self.hud_batch.indices));
+                Self::upload_stream(
+                    gpu,
+                    &mut self.hud_vbo,
+                    slice_as_bytes(&self.hud_batch.vertices),
+                )?;
+                Self::upload_stream(
+                    gpu,
+                    &mut self.hud_ibo,
+                    slice_as_bytes(&self.hud_batch.indices),
+                )?;
             }
         }
         let hud_u = HudUniforms {
@@ -1236,6 +1590,7 @@ impl Renderer {
             }
         }
 
+        stats.pass_ms = t_pass.elapsed().as_secs_f32() * 1000.0;
         Ok(stats)
     }
 
@@ -1251,39 +1606,37 @@ impl Renderer {
         pass.set_uniform(0, sky_u);
         pass.draw(0, 3, 1);
 
+        // `scratch_draws` is sorted by `MaterialBucket as u8`:
+        // 0=Opaque, 1=AlphaTest, 2=Modulate, 3=AlphaBlend, 4=Additive.
+        let split = self
+            .scratch_draws
+            .partition_point(|d| (d.key.bucket as u8) <= (MaterialBucket::AlphaTest as u8));
+
         // Opaque & alpha-test world geometry
-        for bucket in [MaterialBucket::Opaque, MaterialBucket::AlphaTest] {
-            self.draw_bucket(pass, bucket, frame_u);
-        }
+        self.draw_sorted_slice(pass, &self.scratch_draws[..split], frame_u);
 
         // Projected blob shadows
         if !self.scratch_shadow_i.is_empty() {
             pass.set_pipeline(self.pipe_shadow);
             pass.set_uniform(0, vp_u);
             pass.set_bindings(&Bindings {
-                vertex_buffers: &[self.shadow_vbo],
-                index_buffer: Some((self.shadow_ibo, IndexType::U32, 0)),
+                vertex_buffers: &[self.shadow_vbo.id],
+                index_buffer: Some((self.shadow_ibo.id, IndexType::U32, 0)),
                 ..Default::default()
             });
             pass.draw_indexed(0, self.scratch_shadow_i.len() as u32, 1);
         }
 
         // Multiplicative decals (e.g. baked shadow meshes), alpha-blend & additive world geometry
-        for bucket in [
-            MaterialBucket::Modulate,
-            MaterialBucket::AlphaBlend,
-            MaterialBucket::Additive,
-        ] {
-            self.draw_bucket(pass, bucket, frame_u);
-        }
+        self.draw_sorted_slice(pass, &self.scratch_draws[split..], frame_u);
 
         // Particles (alpha, then additive)
         if !self.scratch_pa_i.is_empty() {
             pass.set_pipeline(self.pipe_part_alpha);
             pass.set_uniform(0, vp_u);
             pass.set_bindings(&Bindings {
-                vertex_buffers: &[self.part_alpha_vbo],
-                index_buffer: Some((self.part_alpha_ibo, IndexType::U32, 0)),
+                vertex_buffers: &[self.part_alpha_vbo.id],
+                index_buffer: Some((self.part_alpha_ibo.id, IndexType::U32, 0)),
                 textures: &[self.particle_tex],
                 ..Default::default()
             });
@@ -1293,8 +1646,8 @@ impl Renderer {
             pass.set_pipeline(self.pipe_part_add);
             pass.set_uniform(0, vp_u);
             pass.set_bindings(&Bindings {
-                vertex_buffers: &[self.part_add_vbo],
-                index_buffer: Some((self.part_add_ibo, IndexType::U32, 0)),
+                vertex_buffers: &[self.part_add_vbo.id],
+                index_buffer: Some((self.part_add_ibo.id, IndexType::U32, 0)),
                 textures: &[self.particle_tex],
                 ..Default::default()
             });
@@ -1302,17 +1655,14 @@ impl Renderer {
         }
     }
 
-    fn draw_bucket(
+    fn draw_sorted_slice(
         &self,
         pass: &mut Pass<'_>,
-        bucket: MaterialBucket,
+        draws: &[PreparedDraw],
         frame_u: &WorldFrameUniforms,
     ) {
         let mut active_pipe: Option<PipelineId> = None;
-        for d in &self.scratch_draws {
-            if d.key.bucket != bucket {
-                continue;
-            }
+        for d in draws {
             let pid = self.world_pipes[&d.key];
             if active_pipe != Some(pid) {
                 pass.set_pipeline(pid);
@@ -1322,7 +1672,7 @@ impl Renderer {
             pass.set_uniform(1, &d.uniform);
             pass.set_bindings(&Bindings {
                 vertex_buffers: &[d.vbo],
-                index_buffer: Some((d.ibo, IndexType::U32, 0)),
+                index_buffer: Some((d.ibo, d.index_type, 0)),
                 textures: &[d.tex],
                 ..Default::default()
             });
@@ -1337,8 +1687,8 @@ impl Renderer {
         pass.set_pipeline(self.pipe_hud);
         pass.set_uniform(0, hud_u);
         pass.set_bindings(&Bindings {
-            vertex_buffers: &[self.hud_vbo],
-            index_buffer: Some((self.hud_ibo, IndexType::U32, 0)),
+            vertex_buffers: &[self.hud_vbo.id],
+            index_buffer: Some((self.hud_ibo.id, IndexType::U32, 0)),
             textures: &[self.font_tex],
             ..Default::default()
         });
@@ -1390,23 +1740,25 @@ impl Renderer {
             gpu.destroy_buffer(m.vbo);
             gpu.destroy_buffer(m.ibo);
         }
-        for (_, m) in self.entity_meshes {
-            gpu.destroy_buffer(m.vbo);
-            gpu.destroy_buffer(m.ibo);
+        for (_, slots) in self.entity_meshes {
+            for m in slots.into_iter().flatten() {
+                gpu.destroy_buffer(m.vbo);
+                gpu.destroy_buffer(m.ibo);
+            }
         }
         for (_, m) in self.skinned_meshes {
             gpu.destroy_buffer(m.vbo);
             gpu.destroy_buffer(m.ibo);
         }
         for b in [
-            self.shadow_vbo,
-            self.shadow_ibo,
-            self.part_alpha_vbo,
-            self.part_alpha_ibo,
-            self.part_add_vbo,
-            self.part_add_ibo,
-            self.hud_vbo,
-            self.hud_ibo,
+            self.shadow_vbo.id,
+            self.shadow_ibo.id,
+            self.part_alpha_vbo.id,
+            self.part_alpha_ibo.id,
+            self.part_add_vbo.id,
+            self.part_add_ibo.id,
+            self.hud_vbo.id,
+            self.hud_ibo.id,
         ] {
             gpu.destroy_buffer(b);
         }
@@ -1436,6 +1788,37 @@ impl Renderer {
             gpu.destroy_shader(s);
         }
     }
+}
+
+/// Slab test checking whether line segment `a..=b` passes through `aabb` inflated by `pad`.
+fn segment_intersects_aabb_expanded(a: Vec3, b: Vec3, aabb: &Aabb, pad: f32) -> bool {
+    let dir = b - a;
+    let mut tmin = 0.0f32;
+    let mut tmax = 0.96f32;
+    for (o, d, lo, hi) in [
+        (a.x, dir.x, aabb.min.x - pad, aabb.max.x + pad),
+        (a.y, dir.y, aabb.min.y - pad, aabb.max.y + pad),
+        (a.z, dir.z, aabb.min.z - pad, aabb.max.z + pad),
+    ] {
+        if d.abs() < 1e-6 {
+            if o < lo || o > hi {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t0 = (lo - o) * inv;
+            let mut t1 = (hi - o) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn pack_static_verts(src: &[StaticVertex], dst: &mut Vec<WorldVertex>) {

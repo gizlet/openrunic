@@ -38,15 +38,18 @@ pub struct PackConfig {
     pub lod_ratio: f32,
     pub max_textures: Option<usize>,
     pub max_meshes: Option<usize>,
+    /// Optional case-insensitive substring filter applied to texture and mesh VFS paths.
+    pub filter: Option<String>,
 }
 
 impl Default for PackConfig {
     fn default() -> Self {
         Self {
             max_tex: 256,
-            lod_ratio: 0.65,
+            lod_ratio: 0.60,
             max_textures: None,
             max_meshes: None,
+            filter: None,
         }
     }
 }
@@ -212,7 +215,11 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
     fs::create_dir_all(out_dir)?;
     let mut stats = PackStats::default();
 
-    let all_textures = vfs.filter_suffixes(&[".dds", ".png", ".tga"]);
+    let filter_lc = cfg.filter.as_deref().map(str::to_ascii_lowercase);
+    let mut all_textures = vfs.filter_suffixes(&[".dds", ".png", ".tga"]);
+    if let Some(ref f) = filter_lc {
+        all_textures.retain(|p| p.contains(f.as_str()));
+    }
     let tex_paths = match cfg.max_textures {
         Some(limit) => &all_textures[..all_textures.len().min(limit)],
         None => &all_textures[..],
@@ -243,10 +250,14 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
     }
     stats.texture_bytes_out = tex_writer.finish()?;
 
-    let all_meshes = vfs.filter_suffixes(&[".mesh"]);
+    let all_meshes_index = vfs.filter_suffixes(&[".mesh"]);
+    let mut filtered_meshes = all_meshes_index.clone();
+    if let Some(ref f) = filter_lc {
+        filtered_meshes.retain(|p| p.contains(f.as_str()));
+    }
     let mesh_paths = match cfg.max_meshes {
-        Some(limit) => &all_meshes[..all_meshes.len().min(limit)],
-        None => &all_meshes[..],
+        Some(limit) => &filtered_meshes[..filtered_meshes.len().min(limit)],
+        None => &filtered_meshes[..],
     };
     let mut mesh_writer = meshpack::StreamingMeshWriter::create(&out_dir.join("meshes.ormsh"))?;
     for path in mesh_paths {
@@ -256,7 +267,8 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
         };
         let raw_len = raw.len() as u64;
         match ogre_mesh::parse_mesh(&raw) {
-            Ok(mesh) => {
+            Ok(mut mesh) => {
+                mesh.compact_shared_vertices();
                 let (opt, in_tris, out_tris) = meshpack::optimize_mesh(&mesh, cfg.lod_ratio);
                 mesh_writer.push(path, &opt)?;
                 stats.meshes_packed += 1;
@@ -273,7 +285,7 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
 
     let index = PackIndex {
         layouts: vfs.filter_suffixes(&[".layout", ".layout.cmp"]),
-        meshes: all_meshes,
+        meshes: all_meshes_index,
         units: vfs
             .filter_suffixes(&[".dat", ".dat.adm"])
             .into_iter()

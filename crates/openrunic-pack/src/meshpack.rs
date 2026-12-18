@@ -46,6 +46,21 @@ pub fn optimize_mesh(mesh: &OgreMesh, lod_ratio: f32) -> (OgreMesh, usize, usize
             .collect();
         let mut indices = sm.indices.clone();
 
+        // Compute submesh bounding-box diagonal so QEM thresholds scale accurately for TL2's
+        // meter-scale meshes (rather than `QemConfig::default()`'s centimeter-scale constants).
+        let mut smin = [f32::INFINITY; 3];
+        let mut smax = [f32::NEG_INFINITY; 3];
+        for v in src_verts {
+            for k in 0..3 {
+                smin[k] = smin[k].min(v.pos[k]);
+                smax[k] = smax[k].max(v.pos[k]);
+            }
+        }
+        let dx = (smax[0] - smin[0]) as f64;
+        let dy = (smax[1] - smin[1]) as f64;
+        let dz = (smax[2] - smin[2]) as f64;
+        let diag = (dx * dx + dy * dy + dz * dz).sqrt().max(0.25);
+
         let (final_verts, final_indices) = if sm.has_skinning {
             let sigs: Vec<u64> = src_verts
                 .iter()
@@ -53,8 +68,12 @@ pub fn optimize_mesh(mesh: &OgreMesh, lod_ratio: f32) -> (OgreMesh, usize, usize
                 .collect();
             let cfg = QemConfig {
                 target_ratio: ratio,
-                max_err_dist: 0.08,
-                max_edge_len: 0.0, // auto-derive from mesh diagonal
+                max_err_dist: (diag * 0.012).max(0.05),
+                max_edge_len: (diag * 0.22).max(0.35),
+                pos_quant_scale: 200.0,
+                boundary_weight_mul: 10.0,
+                min_normal_dot: 0.25,
+                min_tri_area2: 1e-6,
                 ..QemConfig::default()
             };
             if ratio < 0.999 {
@@ -80,12 +99,24 @@ pub fn optimize_mesh(mesh: &OgreMesh, lod_ratio: f32) -> (OgreMesh, usize, usize
                 (src_verts.to_vec(), indices)
             }
         } else {
-            weld_vertices(&mut mv, &mut indices, WeldConfig::default());
+            weld_vertices(
+                &mut mv,
+                &mut indices,
+                WeldConfig {
+                    pos_scale: 500.0,
+                    normal_scale: 64.0,
+                    uv_scale: 1024.0,
+                },
+            );
             if ratio < 0.999 {
                 let cfg = QemConfig {
                     target_ratio: ratio,
-                    max_err_dist: 0.06,
-                    max_edge_len: 0.0,
+                    max_err_dist: (diag * 0.018).max(0.08),
+                    max_edge_len: (diag * 0.28).max(0.5),
+                    pos_quant_scale: 200.0,
+                    boundary_weight_mul: 8.0,
+                    min_normal_dot: 0.20,
+                    min_tri_area2: 1e-6,
                     ..QemConfig::default()
                 };
                 decimate_qem(&mut mv, &mut indices, cfg);

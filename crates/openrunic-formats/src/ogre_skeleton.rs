@@ -51,6 +51,9 @@ pub struct OgreSkeleton {
     pub bones: Vec<Bone>,
     /// Topological bone evaluation order (every parent appears before its children).
     pub topo_order: Vec<usize>,
+    /// O(1) lookup from bone `handle` to index in `bones` (`u16::MAX` = absent).
+    #[doc(hidden)]
+    pub handle_to_index: Vec<u16>,
     pub inv_bind_pose: Vec<Mat4>,
     pub animations: Vec<SkeletonAnimation>,
     pub links: Vec<String>,
@@ -104,6 +107,21 @@ impl OgreSkeleton {
             .iter()
             .map(|m| m.inverse_affine().unwrap_or(Mat4::IDENTITY))
             .collect();
+        let max_h = self
+            .bones
+            .iter()
+            .map(|b| b.handle as usize)
+            .filter(|&h| h < 4096)
+            .max()
+            .map(|h| h + 1)
+            .unwrap_or(0);
+        let mut lut = vec![u16::MAX; max_h];
+        for (i, b) in self.bones.iter().enumerate() {
+            if (b.handle as usize) < lut.len() && i < u16::MAX as usize {
+                lut[b.handle as usize] = i as u16;
+            }
+        }
+        self.handle_to_index = lut;
     }
 
     pub fn bind_pose(&self) -> SkeletonPose {
@@ -136,8 +154,20 @@ impl OgreSkeleton {
         }
     }
 
+    #[inline]
     pub fn bone_index_by_handle(&self, handle: u16) -> Option<usize> {
+        if let Some(&idx) = self.handle_to_index.get(handle as usize) {
+            if idx != u16::MAX {
+                return Some(idx as usize);
+            }
+        }
         self.bones.iter().position(|b| b.handle == handle)
+    }
+
+    pub fn bone_index_by_name(&self, name: &str) -> Option<usize> {
+        self.bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case(name))
     }
 
     pub fn bone_handle_by_name(&self, name: &str) -> Option<u16> {
@@ -285,9 +315,8 @@ impl OgreSkeleton {
         pose
     }
 
-    /// Compute per-bone skinning matrices (`world[i] * inv_bind_pose[i]`), indexed by bone handle
-    /// (up to `max_handle + 1`) so mesh `joints` indices look up directly in O(1).
-    pub fn compute_skin_matrices(&self, pose: &SkeletonPose) -> Vec<Mat4> {
+    /// Compute object-space bone world matrices for `pose` (indexed by bone index in `bones`).
+    pub fn compute_world_matrices(&self, pose: &SkeletonPose) -> Vec<Mat4> {
         let n = self.bones.len();
         let mut world = vec![Mat4::IDENTITY; n];
         for &i in &self.topo_order {
@@ -302,6 +331,14 @@ impl OgreSkeleton {
                 _ => local,
             };
         }
+        world
+    }
+
+    /// Compute per-bone skinning matrices (`world[i] * inv_bind_pose[i]`), indexed by bone handle
+    /// (up to `max_handle + 1`) so mesh `joints` indices look up directly in O(1).
+    pub fn compute_skin_matrices(&self, pose: &SkeletonPose) -> Vec<Mat4> {
+        let world = self.compute_world_matrices(pose);
+        let n = self.bones.len();
         let max_handle = self
             .bones
             .iter()

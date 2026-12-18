@@ -335,16 +335,16 @@ fn apply_default_environment(world: &mut GameWorld, path: &str) {
             sky_top: [0.26, 0.46, 0.76],
             sky_horizon: [0.64, 0.78, 0.92],
             fog_color: [0.56, 0.68, 0.82],
-            fog_near: 52.0,
-            fog_far: 140.0,
+            fog_near: 42.0,
+            fog_far: 96.0,
         };
         world.camera.distance = 22.0;
         world.camera.min_distance = 6.0;
-        world.camera.max_distance = 56.0;
+        world.camera.max_distance = 48.0;
         world.camera.pitch = 46.0f32.to_radians();
         // Torchlight II isometric camera sits on the open (+X, -Z) side looking toward (-X, +Z).
         world.camera.yaw = (145.0f32).to_radians();
-        world.camera.far = 260.0;
+        world.camera.far = 108.0;
     } else {
         world.scene.env = EnvironmentState {
             sun_dir: Vec3::new(0.30, 0.82, -0.48).normalize_or(Vec3::Y),
@@ -355,14 +355,14 @@ fn apply_default_environment(world: &mut GameWorld, path: &str) {
             sky_top: [0.10, 0.13, 0.22],
             sky_horizon: [0.22, 0.26, 0.38],
             fog_color: [0.18, 0.21, 0.30],
-            fog_near: 38.0,
-            fog_far: 108.0,
+            fog_near: 32.0,
+            fog_far: 82.0,
         };
         world.camera.distance = 20.0;
-        world.camera.max_distance = 48.0;
+        world.camera.max_distance = 44.0;
         world.camera.pitch = 46.0f32.to_radians();
         world.camera.yaw = (145.0f32).to_radians();
-        world.camera.far = 220.0;
+        world.camera.far = 96.0;
     }
 }
 
@@ -642,7 +642,7 @@ fn append_layout(
     let ingest = world.scene.ingest_layout_with_catalog(layout, catalog);
     let offset_m = offset.to_mat4();
 
-    for (xform, mpath, _is_shadow) in ingest.static_meshes {
+    for (xform, mpath, is_shadow) in ingest.static_meshes {
         let norm = normalize_path(&mpath);
         let dir = norm
             .rsplit_once('/')
@@ -653,7 +653,9 @@ fn append_layout(
         if let Some(mesh) = mesh_clone {
             st.register_mesh_materials(vfs, world, &dir, &mesh);
             let m = offset_m * xform.to_mat4();
-            world.scene.push_static_ogre_mesh(&mesh, &m);
+            world
+                .scene
+                .push_static_ogre_mesh_tagged(&mesh, &m, is_shadow);
         }
     }
 

@@ -8,7 +8,7 @@ use openrunic_formats::math::{Aabb, Mat4, Transform, Vec3};
 use openrunic_formats::ogre_material::{AddressMode, BlendMode, CullHardware, OgreMaterial};
 use openrunic_formats::ogre_mesh::{OgreMesh, OgreVertex};
 
-pub const CHUNK_SIZE: f32 = 16.0;
+pub const CHUNK_SIZE: f32 = 24.0;
 
 #[derive(Clone, Debug)]
 pub struct SceneMaterial {
@@ -103,9 +103,19 @@ pub struct StaticBatch {
     pub id: u64,
     pub chunk: [i32; 2],
     pub material_key: String,
+    pub is_shadow_decal: bool,
     pub vertices: Vec<StaticVertex>,
     pub indices: Vec<u32>,
     pub bounds: Aabb,
+}
+
+impl StaticBatch {
+    /// Drop CPU-side vertex/index buffers after the renderer has uploaded them to immutable GPU
+    /// buffers, freeing host RAM while preserving `bounds`, `id`, and `material_key`.
+    pub fn release_cpu_geometry(&mut self) {
+        self.vertices = Vec::new();
+        self.indices = Vec::new();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +190,37 @@ pub struct WarpZone {
     pub target_layout: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct WeldKey {
+    pos: [i32; 3],
+    norm: [i16; 3],
+    uv: [i32; 2],
+    color: [u8; 4],
+}
+
+impl WeldKey {
+    #[inline]
+    fn from_vert(v: &StaticVertex) -> Self {
+        Self {
+            pos: [
+                (v.pos[0] * 500.0).round() as i32,
+                (v.pos[1] * 500.0).round() as i32,
+                (v.pos[2] * 500.0).round() as i32,
+            ],
+            norm: [
+                (v.normal[0] * 127.0).round().clamp(-127.0, 127.0) as i16,
+                (v.normal[1] * 127.0).round().clamp(-127.0, 127.0) as i16,
+                (v.normal[2] * 127.0).round().clamp(-127.0, 127.0) as i16,
+            ],
+            uv: [
+                (v.uv[0] * 2048.0).round() as i32,
+                (v.uv[1] * 2048.0).round() as i32,
+            ],
+            color: v.color,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WorldScene {
     pub name: String,
@@ -191,7 +232,8 @@ pub struct WorldScene {
     pub warps: Vec<WarpZone>,
     pub music_tracks: Vec<String>,
     pub bounds: Aabb,
-    batch_lookup: HashMap<([i32; 2], String), usize>,
+    batch_lookup: HashMap<([i32; 2], String, bool), usize>,
+    batch_welds: Vec<HashMap<WeldKey, u32>>,
     next_batch_id: u64,
 }
 
@@ -231,6 +273,17 @@ impl WorldScene {
         vertices: &[OgreVertex],
         indices: &[u32],
         world: &Mat4,
+    ) {
+        self.push_static_geometry_tagged(material_key, vertices, indices, world, false);
+    }
+
+    pub fn push_static_geometry_tagged(
+        &mut self,
+        material_key: &str,
+        vertices: &[OgreVertex],
+        indices: &[u32],
+        world: &Mat4,
+        is_shadow_decal: bool,
     ) {
         if vertices.is_empty() || indices.is_empty() {
             return;
@@ -300,7 +353,10 @@ impl WorldScene {
             (center.z / CHUNK_SIZE).floor() as i32,
         ];
 
-        let idx = if let Some(&existing) = self.batch_lookup.get(&(chunk, mkey.clone())) {
+        let idx = if let Some(&existing) =
+            self.batch_lookup
+                .get(&(chunk, mkey.clone(), is_shadow_decal))
+        {
             existing
         } else {
             self.next_batch_id += 1;
@@ -310,28 +366,48 @@ impl WorldScene {
                 id,
                 chunk,
                 material_key: mkey.clone(),
+                is_shadow_decal,
                 vertices: Vec::new(),
                 indices: Vec::new(),
                 bounds: Aabb::EMPTY,
             });
-            self.batch_lookup.insert((chunk, mkey), bi);
+            self.batch_lookup.insert((chunk, mkey, is_shadow_decal), bi);
+            if self.batch_welds.len() == bi {
+                self.batch_welds.push(HashMap::new());
+            }
             bi
         };
 
         let batch = &mut self.static_batches[idx];
-        let base = batch.vertices.len() as u32;
         batch.bounds.expand(local_bounds.min);
         batch.bounds.expand(local_bounds.max);
         self.bounds.expand(local_bounds.min);
         self.bounds.expand(local_bounds.max);
-        batch.vertices.extend_from_slice(&local_verts);
         batch.indices.reserve(local_indices.len());
-        for i in local_indices {
-            batch.indices.push(base + i);
+        if let Some(weld_map) = self.batch_welds.get_mut(idx) {
+            let mut local_to_batch = vec![0u32; local_verts.len()];
+            for (li, v) in local_verts.iter().enumerate() {
+                let wk = WeldKey::from_vert(v);
+                let bi = *weld_map.entry(wk).or_insert_with(|| {
+                    let ni = batch.vertices.len() as u32;
+                    batch.vertices.push(*v);
+                    ni
+                });
+                local_to_batch[li] = bi;
+            }
+            for i in local_indices {
+                batch.indices.push(local_to_batch[i as usize]);
+            }
+        } else {
+            let base = batch.vertices.len() as u32;
+            batch.vertices.extend_from_slice(&local_verts);
+            for i in local_indices {
+                batch.indices.push(base + i);
+            }
         }
     }
 
-    /// Release excess `Vec` growth capacity and the temporary chunk-merge lookup after scene load.
+    /// Release excess `Vec` growth capacity and temporary chunk/weld lookups after scene load.
     pub fn shrink_static_batches(&mut self) {
         for b in &mut self.static_batches {
             b.vertices.shrink_to_fit();
@@ -340,9 +416,20 @@ impl WorldScene {
         self.static_batches.shrink_to_fit();
         self.batch_lookup.clear();
         self.batch_lookup.shrink_to_fit();
+        self.batch_welds.clear();
+        self.batch_welds.shrink_to_fit();
     }
 
     pub fn push_static_ogre_mesh(&mut self, mesh: &OgreMesh, world: &Mat4) {
+        self.push_static_ogre_mesh_tagged(mesh, world, false);
+    }
+
+    pub fn push_static_ogre_mesh_tagged(
+        &mut self,
+        mesh: &OgreMesh,
+        world: &Mat4,
+        is_shadow_decal: bool,
+    ) {
         for (si, sm) in mesh.submeshes.iter().enumerate() {
             let verts = mesh.submesh_vertices(si);
             let mat = if sm.material.is_empty() {
@@ -350,7 +437,7 @@ impl WorldScene {
             } else {
                 sm.material.as_str()
             };
-            self.push_static_geometry(mat, verts, &sm.indices, world);
+            self.push_static_geometry_tagged(mat, verts, &sm.indices, world, is_shadow_decal);
         }
     }
 
