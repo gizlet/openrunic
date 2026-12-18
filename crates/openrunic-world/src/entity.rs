@@ -147,6 +147,8 @@ pub struct Entity {
     pub anim: AnimController,
     pub ai_home: Vec3,
     pub ai_phase: f32,
+    pub ai_path: Vec<Vec3>,
+    pub ai_repath_timer: f32,
 }
 
 impl Entity {
@@ -181,6 +183,8 @@ impl Entity {
             anim: AnimController::default(),
             ai_home: pos,
             ai_phase: 0.0,
+            ai_path: Vec::new(),
+            ai_repath_timer: 0.0,
         }
     }
 

@@ -23,12 +23,79 @@ use openrunic_formats::ogre_skeleton::OgreSkeleton;
 pub use camera::ArpgCamera;
 pub use collision::CollisionWorld;
 pub use entity::{AnimController, BoneAttachment, Entity, EntityKind, EntityState, Faction};
-pub use gameplay::{SimEvent, SimInput};
+pub use gameplay::{InteractTarget, SimEvent, SimInput};
 pub use logic::{Affix, LogicGroup, LogicRuntime, SkillEvent, Timeline, TriggerBox};
 pub use particles::{Particle, ParticleEmitter, ParticleSystem};
 pub use scene::{
-    EnvironmentState, PointLight, SceneMaterial, StaticBatch, StaticVertex, WorldScene,
+    EnvironmentState, Interactable, PointLight, SceneMaterial, StaticBatch, StaticVertex,
+    WorldScene,
 };
+
+/// World-space floating combat/reward text projected onto the HUD each frame.
+#[derive(Clone, Debug)]
+pub struct FloatingText {
+    pub pos: Vec3,
+    pub text: String,
+    pub color: [f32; 4],
+    pub age: f32,
+    pub lifetime: f32,
+}
+
+/// Persistent player progression & class state carried across zone warps and saves.
+#[derive(Clone, Debug)]
+pub struct PlayerProfile {
+    pub name: String,
+    pub class_id: u8,
+    pub class_name: String,
+    pub weapon_name: String,
+    pub level: u32,
+    pub xp: u32,
+    pub gold: u32,
+    pub visited_zones: Vec<String>,
+}
+
+impl Default for PlayerProfile {
+    fn default() -> Self {
+        Self {
+            name: "Hero".into(),
+            class_id: 3,
+            class_name: "Berserker".into(),
+            weapon_name: "Iron Axe".into(),
+            level: 1,
+            xp: 0,
+            gold: 50,
+            visited_zones: Vec::new(),
+        }
+    }
+}
+
+impl PlayerProfile {
+    pub fn xp_to_next(&self) -> u32 {
+        100 * self.level.max(1)
+    }
+
+    pub fn add_xp(&mut self, amount: u32) -> bool {
+        self.xp += amount;
+        let mut leveled = false;
+        while self.xp >= self.xp_to_next() {
+            self.xp -= self.xp_to_next();
+            self.level += 1;
+            leveled = true;
+        }
+        leveled
+    }
+
+    pub fn mark_visited(&mut self, zone: &str) {
+        if !zone.is_empty()
+            && !self
+                .visited_zones
+                .iter()
+                .any(|z| z.eq_ignore_ascii_case(zone))
+        {
+            self.visited_zones.push(zone.to_string());
+        }
+    }
+}
 
 /// Top-level runtime simulation container.
 pub struct GameWorld {
@@ -41,8 +108,12 @@ pub struct GameWorld {
     pub logic: LogicRuntime,
     pub meshes: HashMap<String, OgreMesh>,
     pub skeletons: HashMap<String, OgreSkeleton>,
+    pub floating_texts: Vec<FloatingText>,
+    pub profile: PlayerProfile,
     pub time: f32,
+    pub warp_cooldown: f32,
     pub move_target: Option<Vec3>,
+    pub move_path: Vec<Vec3>,
     pub next_entity_id: u32,
 }
 
@@ -64,10 +135,27 @@ impl GameWorld {
             logic: LogicRuntime::default(),
             meshes: HashMap::new(),
             skeletons: HashMap::new(),
+            floating_texts: Vec::new(),
+            profile: PlayerProfile::default(),
             time: 0.0,
+            warp_cooldown: 2.0,
             move_target: None,
+            move_path: Vec::new(),
             next_entity_id: 1,
         }
+    }
+
+    pub fn push_floating_text(&mut self, pos: Vec3, text: impl Into<String>, color: [f32; 4]) {
+        if self.floating_texts.len() >= 32 {
+            self.floating_texts.remove(0);
+        }
+        self.floating_texts.push(FloatingText {
+            pos,
+            text: text.into(),
+            color,
+            age: 0.0,
+            lifetime: 1.05,
+        });
     }
 
     pub fn spawn_entity(&mut self, mut entity: Entity) -> u32 {
@@ -126,8 +214,13 @@ impl GameWorld {
             self.logic.step(dt, ppos);
         }
 
-        // Update particles.
+        // Update particles & floating combat numbers.
         self.particles.step(dt);
+        self.floating_texts.retain_mut(|ft| {
+            ft.age += dt;
+            ft.pos.y += dt * 1.15;
+            ft.age < ft.lifetime
+        });
 
         events
     }

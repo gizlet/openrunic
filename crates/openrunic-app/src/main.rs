@@ -2,9 +2,11 @@
 
 mod cli;
 mod loader;
+mod save;
 
 use std::fs;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
@@ -12,11 +14,12 @@ use game_kit_gfx::{BackendPreference, GfxDevice, SamplerDesc};
 use game_kit_host::input::{Button, InputHost};
 use game_kit_host::sdl::{
     SdlEvent, SdlWindow, WindowConfig, SCANCODE_A, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E,
-    SCANCODE_ESCAPE, SCANCODE_LEFT, SCANCODE_Q, SCANCODE_RIGHT, SCANCODE_S, SCANCODE_SPACE,
-    SCANCODE_UP, SCANCODE_W,
+    SCANCODE_ESCAPE, SCANCODE_F, SCANCODE_LEFT, SCANCODE_Q, SCANCODE_RIGHT, SCANCODE_S,
+    SCANCODE_SPACE, SCANCODE_UP, SCANCODE_W,
 };
 use openrunic_formats::dat::{self, HashDict};
 use openrunic_formats::layout;
+use openrunic_formats::math::Vec3;
 use openrunic_formats::ogre_material::MaterialLibrary;
 use openrunic_formats::ogre_mesh;
 use openrunic_formats::ogre_skeleton;
@@ -26,9 +29,17 @@ use openrunic_gfx::audio::AudioEngine;
 use openrunic_gfx::renderer::{Renderer, RendererConfig};
 use openrunic_pack::{pack_dataset, PackConfig, PackedDataset};
 use openrunic_world::demo_scene::{build_demo_textures, build_demo_world, TEX_RUNE_DAIS};
-use openrunic_world::gameplay::SimInput;
+use openrunic_world::gameplay::{SimEvent, SimInput};
+use openrunic_world::GameWorld;
 
 use crate::cli::{parse_args, Command, InspectArgs, PackArgs, RunArgs, USAGE};
+use crate::save::{SaveData, SAVE_SCHEMA_VERSION};
+
+const SFX_SWING: &str = "media/sounds/skill/slashing_swing.wav";
+const SFX_HIT: &str = "media/sounds/impact/hit_largemetalswordimpact.wav";
+const SFX_DEATH: &str = "media/sounds/character/goblin/goblinlarge_death.wav";
+const SFX_CHEST: &str = "media/sounds/item/event/closechest.wav";
+const SFX_UI_CLICK: &str = "media/sounds/character/frontendsounds/outlander_select_swishclick.ogg";
 
 fn main() {
     let cmd = match parse_args(std::env::args()) {
@@ -351,6 +362,177 @@ fn wants_headless_vulkan(args: &RunArgs) -> bool {
         .unwrap_or(false)
 }
 
+fn start_zone_bgm(
+    audio: &mut AudioEngine,
+    vfs: Option<&Vfs>,
+    world: &GameWorld,
+    override_track: Option<&str>,
+    current_bgm: &mut Option<String>,
+) {
+    if !audio.is_active() {
+        return;
+    }
+    let Some(v) = vfs else {
+        return;
+    };
+    let bgm = override_track
+        .and_then(|t| v.resolve(t).or_else(|| v.resolve_by_basename(t)))
+        .or_else(|| {
+            world
+                .scene
+                .music_tracks
+                .iter()
+                .find_map(|t| v.resolve(t).or_else(|| v.resolve_by_basename(t)))
+        })
+        .or_else(|| v.resolve("music/1day.ogg"))
+        .or_else(|| {
+            v.filter_suffixes(&[".ogg"])
+                .into_iter()
+                .find(|p| p.starts_with("music/"))
+        });
+    let Some(track) = bgm else {
+        return;
+    };
+    if current_bgm.as_deref() == Some(track.as_str()) {
+        return;
+    }
+    let t_aud = Instant::now();
+    if audio.play_bgm_vfs(v, &track, 0.35, true) {
+        eprintln!(
+            "[audio] streaming BGM: {track} ({} ms){}",
+            t_aud.elapsed().as_millis(),
+            rss_tag()
+        );
+        *current_bgm = Some(track);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn warp_to_layout(
+    layout_path: &str,
+    bgm_override: Option<&str>,
+    preserve_player: bool,
+    class_override: Option<u8>,
+    args: &RunArgs,
+    vfs: Option<&Vfs>,
+    pack: Option<&PackedDataset>,
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    audio: &mut AudioEngine,
+    current_bgm: &mut Option<String>,
+    world: &mut GameWorld,
+) -> Result<(), String> {
+    let Some(v) = vfs else {
+        return Err("cannot warp without --data".into());
+    };
+    let prev_profile = world.profile.clone();
+    let prev_vitals = world
+        .player()
+        .map(|p| (p.hp, p.max_hp, p.mp, p.max_mp, p.damage));
+    let class_id = class_override.unwrap_or(prev_profile.class_id);
+
+    let mut next_args = args.clone();
+    next_args.layout = Some(layout_path.to_string());
+    next_args.levelset = None;
+    next_args.mesh = None;
+    next_args.unit = None;
+
+    renderer.clear_scene(gpu);
+    let mut next_world = loader::load_world_with_class(v, pack, &next_args, class_id)?;
+    if args.free_cam {
+        next_world.camera.free_cam = true;
+    }
+    if preserve_player && class_override.is_none() {
+        let mut prof = prev_profile;
+        prof.mark_visited(&next_world.scene.name);
+        next_world.profile = prof;
+        if let (Some(p), Some((hp, max_hp, mp, max_mp, damage))) =
+            (next_world.player_mut(), prev_vitals)
+        {
+            p.max_hp = max_hp.max(p.max_hp);
+            p.hp = hp.clamp(1.0, p.max_hp);
+            p.max_mp = max_mp.max(p.max_mp);
+            p.mp = mp.clamp(0.0, p.max_mp);
+            p.damage = damage.max(p.damage);
+        }
+    }
+    *world = next_world;
+    start_zone_bgm(audio, vfs, world, bgm_override, current_bgm);
+    Ok(())
+}
+
+fn build_save_data(world: &GameWorld) -> SaveData {
+    let (pos, yaw, hp, max_hp, mp, max_mp) = world
+        .player()
+        .map(|p| {
+            (
+                p.transform.position.to_array(),
+                p.facing_yaw,
+                p.hp,
+                p.max_hp,
+                p.mp,
+                p.max_mp,
+            )
+        })
+        .unwrap_or(([0.0; 3], 0.0, 100.0, 100.0, 50.0, 50.0));
+    SaveData {
+        schema: SAVE_SCHEMA_VERSION,
+        name: world.profile.name.clone(),
+        class_id: world.profile.class_id,
+        layout: world.scene.source_path.clone(),
+        pos,
+        yaw,
+        hp,
+        max_hp,
+        mp,
+        max_mp,
+        level: world.profile.level,
+        xp: world.profile.xp,
+        gold: world.profile.gold,
+        visited_zones: world.profile.visited_zones.clone(),
+        saved_epoch_secs: SaveData::now_epoch_secs(),
+    }
+}
+
+fn resolve_save_dir(args: &RunArgs) -> Option<PathBuf> {
+    args.save_dir
+        .clone()
+        .or_else(|| std::env::var_os("GIZLET_SAVE_DIR").map(PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+#[allow(dead_code)]
+fn apply_save_to_world(world: &mut GameWorld, save: &SaveData) {
+    world.profile.name = save.name.clone();
+    world.profile.level = save.level.max(1);
+    world.profile.xp = save.xp;
+    world.profile.gold = save.gold;
+    for z in &save.visited_zones {
+        world.profile.mark_visited(z);
+    }
+    let target_pos = Vec3::from_array(save.pos);
+    let gy = world
+        .collision
+        .sample_ground_y_near(target_pos.x, target_pos.z, target_pos.y);
+    let grounded = Vec3::new(target_pos.x, gy, target_pos.z);
+    if let Some(p) = world.player_mut() {
+        p.transform.position = grounded;
+        p.facing_yaw = save.yaw;
+        p.sync_rotation_from_yaw();
+        p.max_hp = save.max_hp.max(1.0);
+        p.hp = save.hp.clamp(1.0, p.max_hp);
+        p.max_mp = save.max_mp.max(1.0);
+        p.mp = save.mp.clamp(0.0, p.max_mp);
+    }
+    world.camera.target = grounded + Vec3::new(0.0, 1.1, 0.0);
+}
+
+#[allow(dead_code)]
+fn save_game_to_dir(world: &GameWorld, dir: &Path) -> Result<PathBuf, String> {
+    let data = build_save_data(world);
+    data.save(dir)
+}
+
 fn cmd_run(args: RunArgs) -> Result<(), String> {
     let resolved_root = args.data.as_deref().map(resolve_game_root);
     let vfs = if let Some(ref dir) = args.data {
@@ -441,31 +623,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         (Some(win), false) => AudioEngine::try_open(win),
         _ => AudioEngine::disabled(),
     };
-    if audio.is_active() {
-        if let Some(ref v) = vfs {
-            let bgm = world
-                .scene
-                .music_tracks
-                .iter()
-                .find_map(|t| v.resolve(t).or_else(|| v.resolve_by_basename(t)))
-                .or_else(|| v.resolve("music/1day.ogg"))
-                .or_else(|| {
-                    v.filter_suffixes(&[".ogg"])
-                        .into_iter()
-                        .find(|p| p.starts_with("music/"))
-                });
-            if let Some(track) = bgm {
-                let t_aud = Instant::now();
-                if audio.play_bgm_vfs(v, &track, 0.35, true) {
-                    eprintln!(
-                        "[audio] streaming BGM: {track} ({} ms){}",
-                        t_aud.elapsed().as_millis(),
-                        rss_tag()
-                    );
-                }
-            }
-        }
-    }
+    let mut current_bgm: Option<String> = None;
+    start_zone_bgm(&mut audio, vfs.as_ref(), &world, None, &mut current_bgm);
+    let _save_dir = resolve_save_dir(&args);
     let mut input_host = InputHost::new();
 
     let max_frames = args.frames.or_else(|| args.screenshot.as_ref().map(|_| 1));
@@ -515,6 +675,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             quit = true;
                         } else if scancode == SCANCODE_SPACE && !repeat {
                             sim_in.attack_pressed = true;
+                        } else if (scancode == SCANCODE_F
+                            || (scancode == SCANCODE_E && !world.camera.free_cam))
+                            && !repeat
+                        {
+                            sim_in.interact_pressed = true;
                         }
                     }
                     SdlEvent::MouseButtonDown { button: 1, x, y } => {
@@ -565,7 +730,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             if gframe.mapped.down(Button::L1) {
                 sim_in.zoom_delta -= dt * 18.0;
             }
-            if gframe.presses[Button::A as usize] || gframe.presses[Button::X as usize] {
+            if gframe.presses[Button::A as usize] {
+                if world.nearest_interact_prompt().is_some() {
+                    sim_in.interact_pressed = true;
+                } else {
+                    sim_in.attack_pressed = true;
+                }
+            }
+            if gframe.presses[Button::X as usize] {
                 sim_in.attack_pressed = true;
             }
             if gframe.mapped.down(Button::Start) && gframe.mapped.down(Button::Select) {
@@ -599,7 +771,101 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             break;
         }
 
-        let _events = world.step(dt, &sim_in);
+        let events = world.step(dt, &sim_in);
+        let mut pending_warp: Option<String> = None;
+        for ev in events {
+            match ev {
+                SimEvent::AttackSwing { .. } => {
+                    if let Some(ref v) = vfs {
+                        audio.play_sfx_vfs(v, SFX_SWING, 0.45);
+                    }
+                }
+                SimEvent::EntityHit { .. } => {
+                    if let Some(ref v) = vfs {
+                        audio.play_sfx_vfs(v, SFX_HIT, 0.50);
+                    }
+                }
+                SimEvent::EntityDied { .. } => {
+                    if let Some(ref v) = vfs {
+                        audio.play_sfx_vfs(v, SFX_DEATH, 0.55);
+                    }
+                    let leveled = world.profile.add_xp(35);
+                    world.profile.gold += 12;
+                    if leveled {
+                        if let Some(p) = world.player_mut() {
+                            p.max_hp += 15.0;
+                            p.hp = p.max_hp;
+                            p.max_mp += 8.0;
+                            p.mp = p.max_mp;
+                            p.damage += 4.0;
+                            let pos = p.transform.position + Vec3::new(0.0, 2.2, 0.0);
+                            world.push_floating_text(pos, "LEVEL UP!", [0.45, 1.0, 0.55, 1.0]);
+                        }
+                    }
+                }
+                SimEvent::InteractNpc { name, .. } => {
+                    if let Some(ref v) = vfs {
+                        audio.play_sfx_vfs(v, SFX_UI_CLICK, 0.40);
+                    }
+                    if let Some(p) = world.player() {
+                        let pos = p.transform.position + Vec3::new(0.0, 2.1, 0.0);
+                        world.push_floating_text(
+                            pos,
+                            format!("{name}: Stay safe!"),
+                            [0.95, 0.90, 0.62, 1.0],
+                        );
+                    }
+                }
+                SimEvent::InteractProp {
+                    id, action, target, ..
+                } => {
+                    if action.eq_ignore_ascii_case("LeaveArea") && !target.is_empty() {
+                        pending_warp = Some(target);
+                    } else if let Some(it) =
+                        world.scene.interactables.iter_mut().find(|x| x.id == id)
+                    {
+                        if !it.used {
+                            it.used = true;
+                            let pos = it.position + Vec3::new(0.0, 1.6, 0.0);
+                            world.profile.gold += 15;
+                            world.push_floating_text(pos, "+15 Gold", [1.0, 0.86, 0.28, 1.0]);
+                            if let Some(ref v) = vfs {
+                                audio.play_sfx_vfs(v, SFX_CHEST, 0.50);
+                            }
+                        }
+                    }
+                }
+                SimEvent::WarpEntered { target_layout, .. } => {
+                    if !target_layout.is_empty() {
+                        pending_warp = Some(target_layout);
+                    }
+                }
+            }
+        }
+        if let Some(target) = pending_warp {
+            if let Some(ref v) = vfs {
+                if let Some((lp, bgm)) = loader::resolve_dungeon_target(v, &target) {
+                    if let Err(e) = warp_to_layout(
+                        &lp,
+                        bgm.as_deref(),
+                        true,
+                        None,
+                        &args,
+                        vfs.as_ref(),
+                        pack.as_ref(),
+                        &mut renderer,
+                        &mut gpu,
+                        &mut audio,
+                        &mut current_bgm,
+                        &mut world,
+                    ) {
+                        eprintln!("[warp] failed to enter '{target}' -> '{lp}': {e}");
+                    } else {
+                        eprintln!("[warp] entered '{target}' -> '{lp}'");
+                    }
+                }
+            }
+        }
         frame_count += 1;
         let is_last = max_frames.is_some_and(|m| frame_count >= m);
 

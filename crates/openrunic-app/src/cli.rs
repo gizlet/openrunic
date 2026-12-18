@@ -32,6 +32,8 @@ pub struct RunArgs {
     pub font_path: Option<PathBuf>,
     pub system_font: bool,
     pub screenshot: Option<PathBuf>,
+    pub save_dir: Option<PathBuf>,
+    pub title_screen: bool,
     pub frames: Option<u64>,
     pub bench: bool,
 }
@@ -59,6 +61,8 @@ impl Default for RunArgs {
             font_path: None,
             system_font: false,
             screenshot: None,
+            save_dir: None,
+            title_screen: false,
             frames: None,
             bench: false,
         }
@@ -134,6 +138,8 @@ RUN OPTIONS:
   --font <FILE>           Load an explicit TTF/OTF/TTC HUD font (default: embedded 8x8 bitmap)
   --system-font           Auto-discover a system/CJK HUD font via fontdue
   --screenshot <OUT.ppm>  Render offscreen and write a binary P6 PPM screenshot
+  --save-dir <DIR>        Directory for save files (default: $GIZLET_SAVE_DIR)
+  --title-screen          Start on the interactive title screen over the live scene
   --frames <N>            Exit automatically after N frames
   --bench                 Print per-second frame timing telemetry
 
@@ -208,6 +214,10 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--screenshot" => {
                 out.screenshot = Some(PathBuf::from(next_val(args, &mut i, "--screenshot")?));
             }
+            "--save-dir" => {
+                out.save_dir = Some(PathBuf::from(next_val(args, &mut i, "--save-dir")?));
+            }
+            "--title-screen" => out.title_screen = true,
             "--frames" => {
                 out.frames = Some(
                     next_val(args, &mut i, "--frames")?

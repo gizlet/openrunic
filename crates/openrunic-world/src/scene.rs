@@ -221,15 +221,28 @@ impl WeldKey {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Interactable {
+    pub id: u64,
+    pub label: String,
+    pub action: String,
+    pub target: String,
+    pub position: Vec3,
+    pub radius: f32,
+    pub used: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WorldScene {
     pub name: String,
+    pub source_path: String,
     pub env: EnvironmentState,
     pub materials: HashMap<String, SceneMaterial>,
     pub static_batches: Vec<StaticBatch>,
     pub point_lights: Vec<PointLight>,
     pub spawns: Vec<SpawnPoint>,
     pub warps: Vec<WarpZone>,
+    pub interactables: Vec<Interactable>,
     pub music_tracks: Vec<String>,
     pub bounds: Aabb,
     batch_lookup: HashMap<([i32; 2], String, bool), usize>,
@@ -562,6 +575,7 @@ impl WorldScene {
         catalog: Option<&RoomPieceCatalog>,
     ) -> LayoutIngest {
         self.name = layout.source_path.clone();
+        self.source_path = layout.source_path.clone();
         if let Some(a) = layout.ambient_color {
             self.env.ambient_color = a;
         }
