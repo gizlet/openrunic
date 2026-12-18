@@ -711,12 +711,34 @@ impl WorldScene {
                     });
                 }
                 LayoutObjectKind::Warp => {
+                    let target = obj.file.clone().unwrap_or_default();
+                    let radius = if obj.range > 0.1 && (obj.range - 8.0).abs() > 1e-3 {
+                        obj.range.min(4.0)
+                    } else {
+                        2.5
+                    };
                     self.warps.push(WarpZone {
                         name: obj.name.clone(),
                         position: world.position,
-                        radius: obj.range.max(1.5),
-                        target_layout: obj.file.clone().unwrap_or_default(),
+                        radius,
+                        target_layout: target.clone(),
                     });
+                    if !target.is_empty() {
+                        let label = if obj.name.trim().is_empty() {
+                            target.clone()
+                        } else {
+                            obj.name.clone()
+                        };
+                        self.interactables.push(Interactable {
+                            id: obj.id,
+                            label,
+                            action: "LeaveArea".into(),
+                            target,
+                            position: world.position,
+                            radius: radius.max(2.6),
+                            used: false,
+                        });
+                    }
                 }
                 LayoutObjectKind::Collision => {
                     let shape = obj

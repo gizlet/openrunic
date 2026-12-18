@@ -440,6 +440,9 @@ fn warp_to_layout(
     next_args.unit = None;
 
     renderer.clear_scene(gpu);
+    // Drop the old world's meshes/collision/batches BEFORE loading the next zone so peak RAM on
+    // 1 GiB handhelds stays bounded to a single zone rather than two zones simultaneously.
+    *world = GameWorld::new();
     let mut next_world = loader::load_world_with_class(v, pack, &next_args, class_id)?;
     if args.free_cam {
         next_world.camera.free_cam = true;

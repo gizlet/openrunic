@@ -333,19 +333,9 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
             .camera
             .follow(player_pos + Vec3::new(0.0, 0.9, 0.0), dt);
 
-        // Warp proximity check (gated by cooldown after spawning so we never loop-warp).
-        if world.warp_cooldown <= 0.0 {
-            for w in &world.scene.warps {
-                if !w.target_layout.is_empty() && player_pos.distance(w.position) < w.radius {
-                    world.warp_cooldown = 2.0;
-                    events.push(SimEvent::WarpEntered {
-                        name: w.name.clone(),
-                        target_layout: w.target_layout.clone(),
-                    });
-                    break;
-                }
-            }
-        }
+        // Note: `.LAYOUT` `0x29` Warp nodes are logic-driven (not passive walk-in bubbles; e.g.
+        // `act1_town` places an `EchoPass` warp node right beside `PlayerStart`), so zone exits are
+        // triggered via explicit `InteractProp` (`[A / F] Enter: ...`) rather than auto-warping.
     }
 
     // Simple monster aggro / wander / melee stub.

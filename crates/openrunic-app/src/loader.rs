@@ -1002,6 +1002,19 @@ fn append_layout(
             tr.display_name
         };
         if !label.is_empty() || is_portal {
+            if is_portal {
+                if let Some(existing) = world.scene.interactables.iter_mut().find(|x| {
+                    x.action.eq_ignore_ascii_case("LeaveArea") && x.position.distance(wp) < 4.0
+                }) {
+                    if !label.is_empty() {
+                        existing.label = label;
+                    }
+                    if !tr.target.is_empty() {
+                        existing.target = tr.target;
+                    }
+                    continue;
+                }
+            }
             world.scene.interactables.push(Interactable {
                 id: tr.id,
                 label,
