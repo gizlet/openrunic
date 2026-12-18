@@ -24,22 +24,19 @@ pub enum PakEntryType {
     Skeleton,
     Dds,
     Png,
-    Wav,
+    Audio,
+    Directory,
     Material,
     Raw,
     Imageset,
     Ttf,
-    Particle,
-    Directory,
-    Hie,
-    Template,
-    Animation,
-    Program,
     Font,
-    Compositor,
-    Shader,
-    Ogg,
-    Tga,
+    Animation,
+    Hie,
+    Scheme,
+    LookNFeel,
+    Mpp,
+    Jpg,
     Unknown(u8),
 }
 
@@ -52,22 +49,19 @@ impl PakEntryType {
             0x03 => Self::Skeleton,
             0x04 => Self::Dds,
             0x05 => Self::Png,
-            0x06 => Self::Wav,
-            0x07 => Self::Material,
-            0x08 => Self::Raw,
-            0x09 => Self::Imageset,
-            0x0A => Self::Ttf,
-            0x0B => Self::Particle,
-            0x0C => Self::Directory,
-            0x0D => Self::Hie,
-            0x0E => Self::Template,
-            0x0F => Self::Animation,
-            0x10 => Self::Program,
-            0x11 => Self::Font,
-            0x12 => Self::Compositor,
-            0x13 => Self::Shader,
-            0x14 => Self::Ogg,
-            0x15 => Self::Tga,
+            0x06 => Self::Audio,
+            0x07 => Self::Directory,
+            0x08 => Self::Material,
+            0x09 => Self::Raw,
+            0x0B => Self::Imageset,
+            0x0C => Self::Ttf,
+            0x0D => Self::Font,
+            0x10 => Self::Animation,
+            0x11 => Self::Hie,
+            0x13 => Self::Scheme,
+            0x14 => Self::LookNFeel,
+            0x15 => Self::Mpp,
+            0x18 => Self::Jpg,
             other => Self::Unknown(other),
         }
     }
@@ -80,22 +74,19 @@ impl PakEntryType {
             Self::Skeleton => 0x03,
             Self::Dds => 0x04,
             Self::Png => 0x05,
-            Self::Wav => 0x06,
-            Self::Material => 0x07,
-            Self::Raw => 0x08,
-            Self::Imageset => 0x09,
-            Self::Ttf => 0x0A,
-            Self::Particle => 0x0B,
-            Self::Directory => 0x0C,
-            Self::Hie => 0x0D,
-            Self::Template => 0x0E,
-            Self::Animation => 0x0F,
-            Self::Program => 0x10,
-            Self::Font => 0x11,
-            Self::Compositor => 0x12,
-            Self::Shader => 0x13,
-            Self::Ogg => 0x14,
-            Self::Tga => 0x15,
+            Self::Audio => 0x06,
+            Self::Directory => 0x07,
+            Self::Material => 0x08,
+            Self::Raw => 0x09,
+            Self::Imageset => 0x0B,
+            Self::Ttf => 0x0C,
+            Self::Font => 0x0D,
+            Self::Animation => 0x10,
+            Self::Hie => 0x11,
+            Self::Scheme => 0x13,
+            Self::LookNFeel => 0x14,
+            Self::Mpp => 0x15,
+            Self::Jpg => 0x18,
             Self::Unknown(v) => v,
         }
     }
@@ -106,7 +97,7 @@ impl PakEntryType {
 
     pub fn from_extension(path: &str) -> Self {
         let lower = path.to_ascii_lowercase();
-        if lower.ends_with(".dat") || lower.ends_with(".adm") {
+        if lower.ends_with(".dat") || lower.ends_with(".adm") || lower.ends_with(".template") {
             Self::Dat
         } else if lower.ends_with(".layout") || lower.ends_with(".cmp") {
             Self::Layout
@@ -118,22 +109,18 @@ impl PakEntryType {
             Self::Dds
         } else if lower.ends_with(".png") {
             Self::Png
-        } else if lower.ends_with(".wav") {
-            Self::Wav
+        } else if lower.ends_with(".wav") || lower.ends_with(".ogg") {
+            Self::Audio
         } else if lower.ends_with(".material") {
             Self::Material
         } else if lower.ends_with(".raw") {
             Self::Raw
         } else if lower.ends_with(".hie") {
             Self::Hie
-        } else if lower.ends_with(".template") {
-            Self::Template
         } else if lower.ends_with(".animation") {
             Self::Animation
-        } else if lower.ends_with(".ogg") {
-            Self::Ogg
-        } else if lower.ends_with(".tga") {
-            Self::Tga
+        } else if lower.ends_with(".jpg") {
+            Self::Jpg
         } else {
             Self::Unknown(0xFF)
         }
@@ -242,6 +229,9 @@ pub fn parse_pak_manifest(data: &[u8]) -> Result<PakManifest> {
     }
     let checksum = c.u32("PAK.MAN checksum")?;
     let root = c.utf16le_u16len("PAK.MAN root")?;
+    if version >= 2 {
+        let _total_entry_count = c.u32("PAK.MAN total_entry_count")?;
+    }
     let dir_count = c.u32("PAK.MAN dir_count")? as usize;
     if dir_count > 1_000_000 {
         return Err(FormatError::InvalidData(format!(
@@ -366,6 +356,8 @@ pub fn write_pak_pair(
     man.extend_from_slice(&2u16.to_le_bytes()); // version
     man.extend_from_slice(&0u32.to_le_bytes()); // checksum
     write_utf16le_u16len(&mut man, root);
+    let total_entries: u32 = by_dir.values().map(|v| v.len() as u32).sum();
+    man.extend_from_slice(&total_entries.to_le_bytes());
     man.extend_from_slice(&(by_dir.len() as u32).to_le_bytes());
     for (dir, items) in by_dir {
         let dir_label = if dir.is_empty() {
@@ -714,6 +706,10 @@ pub struct Vfs {
     mod_count: usize,
     loose_count: usize,
     index: HashMap<String, VfsSource>,
+    /// Basename (lowercase) -> most recently mounted full VFS path (for O(1) OGRE asset lookups).
+    basename_index: HashMap<String, String>,
+    /// Directory prefix (lowercase, no trailing slash) -> normalized file paths in that directory.
+    dir_files: HashMap<String, Vec<String>>,
     warnings: Vec<String>,
 }
 
@@ -721,6 +717,25 @@ impl Default for Vfs {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Resolve an optional macOS `.app` bundle wrapper down to the Torchlight II game directory.
+pub fn resolve_game_root(root: &Path) -> PathBuf {
+    let nested = root.join(
+        "Contents/Resources/Game/Game.app/Contents/SharedSupport/prefix/drive_c/Games/torchlightii",
+    );
+    if nested.is_dir() && find_child_ci(&nested, "paks").is_some() {
+        return nested;
+    }
+    root.to_path_buf()
+}
+
+fn is_ignored_loose_file(lower: &str) -> bool {
+    const IGNORED: &[&str] = &[
+        ".exe", ".dll", ".bin", ".nfo", ".ini", ".cab", ".msi", ".so", ".dylib", ".bat", ".cmd",
+        ".url", ".lnk", ".log",
+    ];
+    IGNORED.iter().any(|ext| lower.ends_with(ext))
 }
 
 impl Vfs {
@@ -731,7 +746,37 @@ impl Vfs {
             mod_count: 0,
             loose_count: 0,
             index: HashMap::new(),
+            basename_index: HashMap::new(),
+            dir_files: HashMap::new(),
             warnings: Vec::new(),
+        }
+    }
+
+    fn insert_entry(&mut self, path: String, source: VfsSource) {
+        let is_new = !self.index.contains_key(&path);
+        self.index.insert(path.clone(), source);
+        let (dir, base) = match path.rfind('/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => ("", path.as_str()),
+        };
+        if !base.is_empty() {
+            // Prefer non-translation / shorter paths unless already newer override.
+            let should_set = match self.basename_index.get(base) {
+                None => true,
+                Some(prev) => {
+                    !path.starts_with("media/translations/")
+                        || prev.starts_with("media/translations/")
+                }
+            };
+            if should_set {
+                self.basename_index.insert(base.to_string(), path.clone());
+            }
+        }
+        if is_new {
+            self.dir_files
+                .entry(dir.to_string())
+                .or_default()
+                .push(path);
         }
     }
 
@@ -739,8 +784,10 @@ impl Vfs {
     /// 1. `PAKS/*.PAK` (+ `.PAK.MAN`) in sorted order (`DATA.PAK` first if present)
     /// 2. `*.zip` (TL1 `Pak.zip`)
     /// 3. `PAKS/*.MOD` and `MODS/*.MOD`
-    /// 4. `TRANSLATIONS/` and loose `MEDIA/` / root files
+    /// 4. Loose `MEDIA/`, `TRANSLATIONS/`, and `music/` overlays (never scanning root executables)
     pub fn open_game_dir(root: &Path) -> Result<Self> {
+        let resolved_root = resolve_game_root(root);
+        let root = resolved_root.as_path();
         let mut vfs = Self::new();
         if !root.is_dir() {
             return Err(FormatError::NotFound(format!(
@@ -751,6 +798,7 @@ impl Vfs {
 
         // 1. PAKS/*.PAK (case-insensitive)
         let paks_dir = find_child_ci(root, "paks");
+        let mut has_archive_container = paks_dir.is_some();
         if let Some(pd) = &paks_dir {
             let mut pak_files = collect_ext_ci(pd, "pak");
             pak_files.sort_by_key(|p| {
@@ -786,6 +834,9 @@ impl Vfs {
         // 2. TL1 ZIP archives (root/*.zip)
         let mut zips = collect_ext_ci(root, "zip");
         zips.sort();
+        if !zips.is_empty() {
+            has_archive_container = true;
+        }
         for z in zips {
             if let Err(e) = vfs.mount_zip(&z) {
                 vfs.warnings
@@ -808,15 +859,20 @@ impl Vfs {
             }
         }
 
-        // 4. Loose directory overlay (MEDIA/, TRANSLATIONS/, or direct loose files)
-        if let Some(media) = find_child_ci(root, "media") {
-            vfs.mount_dir(&media, "media")?;
-        } else {
-            // Also support a directory that already contains loose files directly.
-            vfs.mount_dir(root, "")?;
+        // 4. Loose directory overlays (MEDIA/, TRANSLATIONS/, music/)
+        let media = find_child_ci(root, "media");
+        if let Some(ref m) = media {
+            vfs.mount_dir(m, "media")?;
         }
         if let Some(trans) = find_child_ci(root, "translations") {
             vfs.mount_dir(&trans, "translations")?;
+        }
+        if let Some(music) = find_child_ci(root, "music") {
+            vfs.mount_dir(&music, "music")?;
+        }
+        // Only fall back to scanning root directly for synthetic loose-only asset folders.
+        if !has_archive_container && media.is_none() {
+            vfs.mount_dir(root, "")?;
         }
 
         Ok(vfs)
@@ -826,11 +882,18 @@ impl Vfs {
         let archive = PakArchive::open(pak_path, man_path)?;
         let idx = self.paks.len();
         let count = archive.manifest.entries.len();
-        for (ei, entry) in archive.manifest.entries.iter().enumerate() {
-            self.index
-                .insert(entry.path.clone(), VfsSource::Pak(idx, ei));
-        }
+        self.index.reserve(count);
+        self.basename_index.reserve(count);
+        let paths: Vec<String> = archive
+            .manifest
+            .entries
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
         self.paks.push(archive);
+        for (ei, p) in paths.into_iter().enumerate() {
+            self.insert_entry(p, VfsSource::Pak(idx, ei));
+        }
         Ok(count)
     }
 
@@ -838,11 +901,16 @@ impl Vfs {
         let archive = PakArchive::open_mod(mod_path)?;
         let idx = self.paks.len();
         let count = archive.manifest.entries.len();
-        for (ei, entry) in archive.manifest.entries.iter().enumerate() {
-            self.index
-                .insert(entry.path.clone(), VfsSource::Pak(idx, ei));
-        }
+        let paths: Vec<String> = archive
+            .manifest
+            .entries
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
         self.paks.push(archive);
+        for (ei, p) in paths.into_iter().enumerate() {
+            self.insert_entry(p, VfsSource::Pak(idx, ei));
+        }
         self.mod_count += 1;
         Ok(count)
     }
@@ -851,11 +919,11 @@ impl Vfs {
         let archive = ZipArchive::open(zip_path)?;
         let idx = self.zips.len();
         let count = archive.entries.len();
-        for (ei, entry) in archive.entries.iter().enumerate() {
-            self.index
-                .insert(entry.path.clone(), VfsSource::Zip(idx, ei));
-        }
+        let paths: Vec<String> = archive.entries.iter().map(|e| e.path.clone()).collect();
         self.zips.push(archive);
+        for (ei, p) in paths.into_iter().enumerate() {
+            self.insert_entry(p, VfsSource::Zip(idx, ei));
+        }
         Ok(count)
     }
 
@@ -883,6 +951,9 @@ impl Vfs {
                 if path.is_dir() {
                     stack.push((path, vpath));
                 } else if path.is_file() {
+                    if is_ignored_loose_file(&lower) {
+                        continue;
+                    }
                     // Skip container files when scanning root loosely.
                     if prefix.is_empty()
                         && (lower.ends_with(".pak")
@@ -892,13 +963,91 @@ impl Vfs {
                     {
                         continue;
                     }
-                    self.index.insert(vpath, VfsSource::Loose(path));
+                    self.insert_entry(vpath, VfsSource::Loose(path));
                     self.loose_count += 1;
                     added += 1;
                 }
             }
         }
         Ok(added)
+    }
+
+    /// O(1) lookup of all normalized file paths directly inside `dir` ending with `suffix`.
+    pub fn files_in_dir(&self, dir: &str, suffix: &str) -> Vec<String> {
+        let d = normalize_path(dir);
+        let suf = suffix.to_ascii_lowercase();
+        let Some(list) = self.dir_files.get(&d) else {
+            return Vec::new();
+        };
+        list.iter().filter(|p| p.ends_with(&suf)).cloned().collect()
+    }
+
+    /// O(1) lookup by lowercase basename.
+    pub fn resolve_by_basename(&self, name: &str) -> Option<String> {
+        let norm = normalize_path(name);
+        let base = norm.rsplit('/').next()?;
+        self.basename_index.get(base).cloned()
+    }
+
+    /// Resolve an OGRE material texture reference (handling relative `..`, `preferred_dir`,
+    /// `media/sharedtextures/`, basename fallback, and Runic's `.png`/`.tga`/`.jpg` → `.dds`
+    /// compilation remapping).
+    pub fn resolve_texture(&self, raw_ref: &str, preferred_dir: Option<&str>) -> Option<String> {
+        let cleaned = raw_ref.trim().trim_matches('"').replace('\\', "/");
+        if cleaned.is_empty() {
+            return None;
+        }
+        let mut candidates: Vec<String> = Vec::with_capacity(8);
+        if let Some(dir) = preferred_dir {
+            if !dir.is_empty() {
+                candidates.push(normalize_path(&format!("{dir}/{cleaned}")));
+                if let Some((parent, _)) = dir.rsplit_once('/') {
+                    candidates.push(normalize_path(&format!("{parent}/{cleaned}")));
+                }
+            }
+        }
+        let norm = normalize_path(&cleaned);
+        candidates.push(norm.clone());
+        let base = norm.rsplit('/').next().unwrap_or(&norm);
+        if let Some(dir) = preferred_dir {
+            if !dir.is_empty() {
+                candidates.push(normalize_path(&format!("{dir}/{base}")));
+            }
+        }
+        candidates.push(format!("media/sharedtextures/{base}"));
+
+        for cand in &candidates {
+            if let Some(hit) = self.resolve_with_tex_ext_swap(cand) {
+                return Some(hit);
+            }
+        }
+        // Final O(1) basename fallback (with extension swap).
+        if let Some(hit) = self.resolve_by_basename(base) {
+            return Some(hit);
+        }
+        if let Some((stem, _)) = base.rsplit_once('.') {
+            for ext in ["dds", "png", "tga"] {
+                if let Some(hit) = self.resolve_by_basename(&format!("{stem}.{ext}")) {
+                    return Some(hit);
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_with_tex_ext_swap(&self, path: &str) -> Option<String> {
+        if let Some(hit) = self.resolve(path) {
+            return Some(hit);
+        }
+        if let Some((stem, _)) = path.rsplit_once('.') {
+            for ext in ["dds", "png", "tga"] {
+                let alt = format!("{stem}.{ext}");
+                if let Some(hit) = self.resolve(&alt) {
+                    return Some(hit);
+                }
+            }
+        }
+        None
     }
 
     pub fn warnings(&self) -> &[String] {

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crate::dat::{self, DatNode, HashDict};
 use crate::math::{Mat3, Quat, Transform, Vec3};
 use crate::vfs::Vfs;
-use crate::{normalize_path, Result};
+use crate::{hex_preview, normalize_path, FormatError, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutObjectKind {
@@ -63,6 +63,12 @@ pub struct LayoutObject {
     pub transform: Transform,
     pub mesh: Option<String>,
     pub file: Option<String>,
+    pub room_piece_guid: Option<i64>,
+    pub room_piece_variant: usize,
+    pub anim: Option<String>,
+    pub is_shadow_decal: bool,
+    pub music: Option<String>,
+    pub collision_shape: Option<String>,
     pub color: [f32; 4],
     pub range: f32,
     pub intensity: f32,
@@ -81,6 +87,12 @@ impl Default for LayoutObject {
             transform: Transform::IDENTITY,
             mesh: None,
             file: None,
+            room_piece_guid: None,
+            room_piece_variant: 0,
+            anim: None,
+            is_shadow_decal: false,
+            music: None,
+            collision_shape: None,
             color: [1.0; 4],
             range: 8.0,
             intensity: 1.0,
@@ -131,6 +143,21 @@ impl LayoutScene {
     }
 }
 
+/// Parse raw `.LAYOUT` bytes — auto-detecting Torchlight II's compiled `0x0b` binary layout
+/// format versus text / ADM-encoded `.LAYOUT` files.
+pub fn parse_layout_bytes(
+    bytes: &[u8],
+    source_path: &str,
+    dict: Option<&HashDict>,
+) -> Result<LayoutScene> {
+    if bytes.first() == Some(&0x0B) && bytes.len() >= 8 {
+        parse_layout_binary(bytes, source_path)
+    } else {
+        let root = dat::parse_auto(bytes, dict)?;
+        Ok(parse_layout_dat(&root, source_path))
+    }
+}
+
 fn load_recursive(
     vfs: &Vfs,
     path: &str,
@@ -140,8 +167,7 @@ fn load_recursive(
 ) -> Result<LayoutScene> {
     let norm = normalize_path(path);
     let bytes = vfs.read(&norm)?;
-    let root = dat::parse_auto(&bytes, dict)?;
-    let mut scene = parse_layout_dat(&root, &norm);
+    let mut scene = parse_layout_bytes(&bytes, &norm, dict)?;
     if depth >= 16 {
         return Ok(scene);
     }
@@ -177,10 +203,453 @@ fn expand_links(
                     obj.children.extend(linked.objects);
                 }
             }
-        } else {
+        }
+        if !obj.children.is_empty() && obj.kind != LayoutObjectKind::LayoutLink {
             expand_links(vfs, &mut obj.children, dict, visited, depth, cycles);
         }
     }
+}
+
+struct LayoutBin<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> LayoutBin<'a> {
+    fn eof(&self, context: &'static str, need: usize, limit: usize) -> FormatError {
+        FormatError::UnexpectedEof {
+            context,
+            offset: self.pos,
+            need,
+            len: limit,
+        }
+    }
+
+    fn u8(&mut self, limit: usize) -> Result<u8> {
+        if self.pos + 1 > limit {
+            return Err(self.eof("layout u8", 1, limit));
+        }
+        let v = self.data[self.pos];
+        self.pos += 1;
+        Ok(v)
+    }
+
+    fn u16(&mut self, limit: usize) -> Result<u16> {
+        if self.pos + 2 > limit {
+            return Err(self.eof("layout u16", 2, limit));
+        }
+        let v = u16::from_le_bytes([self.data[self.pos], self.data[self.pos + 1]]);
+        self.pos += 2;
+        Ok(v)
+    }
+
+    fn u32(&mut self, limit: usize) -> Result<u32> {
+        if self.pos + 4 > limit {
+            return Err(self.eof("layout u32", 4, limit));
+        }
+        let v = u32::from_le_bytes(self.data[self.pos..self.pos + 4].try_into().unwrap());
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn i64(&mut self, limit: usize) -> Result<i64> {
+        if self.pos + 8 > limit {
+            return Err(self.eof("layout i64", 8, limit));
+        }
+        let v = i64::from_le_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
+        self.pos += 8;
+        Ok(v)
+    }
+
+    fn slice(&mut self, n: usize, limit: usize) -> Result<&'a [u8]> {
+        if self.pos.saturating_add(n) > limit {
+            return Err(self.eof("layout slice", n, limit));
+        }
+        let s = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    fn utf16le_u16len(&mut self, limit: usize) -> Result<String> {
+        let chars = self.u16(limit)? as usize;
+        let bytes = self.slice(chars.saturating_mul(2), limit)?;
+        Ok(decode_utf16le(bytes))
+    }
+}
+
+fn decode_utf16le(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn prop_utf16le(payload: &[u8]) -> Option<String> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let chars = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let need = 2 + chars.checked_mul(2)?;
+    if need > payload.len() {
+        return None;
+    }
+    let s = decode_utf16le(&payload[2..need]);
+    Some(s.trim_end_matches('\0').to_string())
+}
+
+fn prop_f32(payload: &[u8]) -> Option<f32> {
+    let b: [u8; 4] = payload.get(..4)?.try_into().ok()?;
+    let v = f32::from_le_bytes(b);
+    v.is_finite().then_some(v)
+}
+
+fn prop_vec3(payload: &[u8]) -> Option<Vec3> {
+    if payload.len() < 12 {
+        return None;
+    }
+    let x = f32::from_le_bytes(payload[0..4].try_into().ok()?);
+    let y = f32::from_le_bytes(payload[4..8].try_into().ok()?);
+    let z = f32::from_le_bytes(payload[8..12].try_into().ok()?);
+    if x.is_finite() && y.is_finite() && z.is_finite() {
+        Some(Vec3::new(x, y, z))
+    } else {
+        None
+    }
+}
+
+fn prop_bool(payload: &[u8]) -> Option<bool> {
+    payload.first().map(|&b| b != 0)
+}
+
+fn prop_u32_or_i64(payload: &[u8]) -> Option<i64> {
+    if payload.len() >= 8 {
+        Some(i64::from_le_bytes(payload[0..8].try_into().ok()?))
+    } else if payload.len() >= 4 {
+        Some(i32::from_le_bytes(payload[0..4].try_into().ok()?) as i64)
+    } else {
+        None
+    }
+}
+
+fn basis_to_quat(right: Option<Vec3>, up: Option<Vec3>, forward: Option<Vec3>) -> Quat {
+    let un = up.unwrap_or(Vec3::Y).normalize_or(Vec3::Y);
+    let (mut rn, fn_) = match (right, forward) {
+        (Some(r), Some(f)) => (r.normalize_or(Vec3::X), f.normalize_or(Vec3::Z)),
+        (Some(r), None) => {
+            let rn = r.normalize_or(Vec3::X);
+            (rn, rn.cross(un).normalize_or(Vec3::Z))
+        }
+        (None, Some(f)) => {
+            let fn_ = f.normalize_or(Vec3::Z);
+            (un.cross(fn_).normalize_or(Vec3::X), fn_)
+        }
+        (None, None) => return Quat::IDENTITY,
+    };
+    // Re-orthogonalize and ensure right-handed basis (det = +1).
+    let un = fn_.cross(rn).normalize_or(un);
+    rn = un.cross(fn_).normalize_or(rn);
+    if rn.cross(un).dot(fn_) < 0.0 {
+        rn = -rn;
+    }
+    Quat::from_mat3(&Mat3::from_cols(rn, un, fn_))
+}
+
+/// Parse Torchlight II's compiled `0x0b` binary `.LAYOUT` format.
+pub fn parse_layout_binary(bytes: &[u8], source_path: &str) -> Result<LayoutScene> {
+    let mut r = LayoutBin {
+        data: bytes,
+        pos: 0,
+    };
+    let len = bytes.len();
+    let ver = r.u8(len)?;
+    let sub = r.u8(len)?;
+    if ver != 0x0B {
+        return Err(FormatError::InvalidData(format!(
+            "unexpected binary layout version 0x{ver:02x} (sub 0x{sub:02x}) in '{source_path}': {}",
+            hex_preview(bytes, 0)
+        )));
+    }
+    let logic_off = r.u32(len)? as usize;
+    let root_count = r.u16(len)? as usize;
+    let limit = if logic_off > 0 && logic_off <= len {
+        logic_off
+    } else {
+        len
+    };
+    if limit < r.pos {
+        return Err(FormatError::InvalidData(format!(
+            "layout logic section offset 0x{logic_off:x} before header end in '{source_path}'"
+        )));
+    }
+    let mut objects = Vec::with_capacity(root_count.min(4096));
+    for _ in 0..root_count {
+        if r.pos >= limit {
+            break;
+        }
+        objects.push(parse_bin_object(&mut r, limit, 0)?);
+    }
+    Ok(LayoutScene {
+        source_path: source_path.to_string(),
+        objects,
+        ..Default::default()
+    })
+}
+
+fn parse_bin_object(r: &mut LayoutBin<'_>, limit: usize, depth: usize) -> Result<LayoutObject> {
+    if depth > 64 {
+        return Err(FormatError::InvalidData(
+            "layout object nesting > 64".into(),
+        ));
+    }
+    let start = r.pos;
+    let obj_size = r.u32(limit)? as usize;
+    let obj_end = start.saturating_add(obj_size).min(limit);
+    if obj_size < 16 || obj_end < start + 16 {
+        return Err(FormatError::InvalidData(format!(
+            "invalid layout object size {obj_size} at 0x{start:x}"
+        )));
+    }
+    let obj_type = r.u8(obj_end)?;
+    let guid = r.i64(obj_end)?;
+    let name = r.utf16le_u16len(obj_end)?;
+    let prop_count = r.u8(obj_end)? as usize;
+
+    let mut obj = LayoutObject {
+        id: guid as u64,
+        name,
+        ..Default::default()
+    };
+
+    let mut pos = Vec3::ZERO;
+    let mut forward: Option<Vec3> = None;
+    let mut right: Option<Vec3> = None;
+    let mut up: Option<Vec3> = None;
+    let mut scale = Vec3::ONE;
+    let mut link_yaw_deg: Option<f32> = None;
+
+    for _ in 0..prop_count {
+        if r.pos + 3 > obj_end {
+            break;
+        }
+        let psz = r.u16(obj_end)? as usize;
+        if psz == 0 || r.pos + psz > obj_end {
+            return Err(FormatError::InvalidData(format!(
+                "invalid layout prop size {psz} at 0x{:x}",
+                r.pos
+            )));
+        }
+        let pid = r.u8(obj_end)?;
+        let payload = r.slice(psz - 1, obj_end)?;
+
+        // Transform & common properties — strictly decoded by property ID.
+        match pid {
+            0x28 => forward = prop_vec3(payload),
+            0x29 => right = prop_vec3(payload),
+            0x2A => {
+                if let Some(v) = prop_vec3(payload) {
+                    pos = v;
+                }
+            }
+            0x5F => up = prop_vec3(payload),
+            _ => match (obj_type, pid) {
+                // NPC / Monster
+                (0x02, 0x61) => {
+                    if let Some(s) = prop_utf16le(payload) {
+                        if !s.is_empty() {
+                            obj.props.insert("UNITNAME".into(), s);
+                        }
+                    }
+                }
+                (0x02, 0x62) => {
+                    if let Some(s) = prop_utf16le(payload) {
+                        let norm = normalize_path(&s);
+                        if norm.ends_with(".mesh") {
+                            obj.mesh = Some(norm);
+                        } else if !norm.is_empty() {
+                            obj.file = Some(norm);
+                        }
+                    }
+                }
+                // Triggerable / Prop
+                (0x04, 0x72) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        obj.file = Some(normalize_path(&s));
+                    }
+                }
+                // LayoutLink / LayoutLink Particle
+                (0x06 | 0x07, 0x62) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        obj.file = Some(normalize_path(&s));
+                    }
+                }
+                (0x06, 0x77) => link_yaw_deg = prop_f32(payload),
+                // Model
+                (0x0A, 0x61) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        obj.mesh = Some(normalize_path(&s));
+                    }
+                }
+                (0x0A, 0x65) => {
+                    if let Some(s) = prop_f32(payload) {
+                        if s.abs() > 1e-4 {
+                            scale = Vec3::splat(s);
+                        }
+                    }
+                }
+                (0x0A, 0x67) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        obj.anim = Some(s);
+                    }
+                }
+                // RoomPiece
+                (0x0B, 0x64) => {
+                    if let Some(s) = prop_utf16le(payload) {
+                        if let Ok(g) = s.trim().parse::<i64>() {
+                            obj.room_piece_guid = Some(g);
+                        }
+                    } else if let Some(g) = prop_u32_or_i64(payload) {
+                        obj.room_piece_guid = Some(g);
+                    }
+                }
+                (0x0B, 0x66) => {
+                    if let Some(s) = prop_utf16le(payload) {
+                        if let Ok(v) = s.trim().parse::<usize>() {
+                            obj.room_piece_variant = v;
+                        }
+                    } else if let Some(v) = prop_u32_or_i64(payload) {
+                        obj.room_piece_variant = v.max(0) as usize;
+                    }
+                }
+                (0x0B, 0x68) => {
+                    if let Some(s) = prop_f32(payload).filter(|v| v.abs() > 1e-4) {
+                        scale.x = s;
+                    }
+                }
+                (0x0B, 0x69) => {
+                    if let Some(s) = prop_f32(payload).filter(|v| v.abs() > 1e-4) {
+                        scale.y = s;
+                    }
+                }
+                (0x0B, 0x6A) => {
+                    if let Some(s) = prop_f32(payload).filter(|v| v.abs() > 1e-4) {
+                        scale.z = s;
+                    }
+                }
+                // Light / Shadow decal mesh
+                (0x0C, 0x61) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        obj.mesh = Some(normalize_path(&s));
+                        obj.is_shadow_decal = true;
+                    }
+                }
+                // Sound / Music
+                (0x0D, 0x63) => {
+                    if let Some(v) = prop_f32(payload) {
+                        obj.range = v;
+                    }
+                }
+                (0x0E, 0x61) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        let cleaned = s.trim().replace('\\', "/");
+                        let trimmed = cleaned.trim_start_matches("../").trim_start_matches("./");
+                        obj.music = Some(normalize_path(trimmed));
+                    }
+                }
+                // Trigger
+                (0x25 | 0x26, 0x61) => {
+                    if let Some(v) = prop_f32(payload).filter(|v| *v > 0.0) {
+                        obj.range = v;
+                        obj.extents = Vec3::splat(v * 2.0);
+                    }
+                }
+                // Collision / Property Node
+                (0x2E, 0x61) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        obj.collision_shape = Some(s);
+                    }
+                }
+                (0x2E, 0x62) => {
+                    if let Some(v) = prop_f32(payload).filter(|v| *v > 0.0) {
+                        obj.extents.x = v;
+                        obj.range = v;
+                    }
+                }
+                (0x2E, 0x63) => {
+                    if let Some(v) = prop_f32(payload).filter(|v| *v > 0.0) {
+                        obj.extents.y = v;
+                    }
+                }
+                (0x2E, 0x64) => {
+                    if let Some(v) = prop_f32(payload).filter(|v| *v > 0.0) {
+                        obj.extents.z = v;
+                    }
+                }
+                // Disabled flag seen on some objects (0x1f/0x20/etc. ignored unless confirmed)
+                (0x0A, 0x6C) => {
+                    if let Some(b) = prop_bool(payload) {
+                        let _ = b;
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    let rotation = if forward.is_some() || right.is_some() || up.is_some() {
+        basis_to_quat(right, up, forward)
+    } else if let Some(deg) = link_yaw_deg {
+        Quat::from_rotation_y(deg.to_radians())
+    } else {
+        Quat::IDENTITY
+    };
+    obj.transform = Transform {
+        position: pos,
+        rotation,
+        scale,
+    };
+
+    obj.kind = match obj_type {
+        0x01 => LayoutObjectKind::Group,
+        0x02 => LayoutObjectKind::Npc,
+        0x04 => LayoutObjectKind::Unknown("Triggerable".into()),
+        0x06 => LayoutObjectKind::LayoutLink,
+        0x07 => LayoutObjectKind::Particle,
+        0x0A => LayoutObjectKind::Model,
+        0x0B => LayoutObjectKind::RoomPiece,
+        0x0C => LayoutObjectKind::Model,
+        0x0D | 0x0E => LayoutObjectKind::Sound,
+        0x24 => LayoutObjectKind::LogicGroup,
+        0x25 | 0x26 => LayoutObjectKind::TriggerBox,
+        0x29 => LayoutObjectKind::Warp,
+        0x2E => {
+            if obj.name.eq_ignore_ascii_case("PlayerStart") {
+                LayoutObjectKind::PlayerSpawn
+            } else {
+                LayoutObjectKind::Collision
+            }
+        }
+        other => LayoutObjectKind::Unknown(format!("0x{other:02x}")),
+    };
+
+    if r.pos + 4 <= obj_end {
+        let extra_size = r.u32(obj_end)? as usize;
+        let _ = r.slice(extra_size.min(obj_end - r.pos), obj_end)?;
+    }
+    if r.pos + 2 <= obj_end {
+        let child_count = r.u16(obj_end)? as usize;
+        obj.children.reserve(child_count.min(1024));
+        for _ in 0..child_count {
+            if r.pos >= obj_end {
+                break;
+            }
+            obj.children.push(parse_bin_object(r, obj_end, depth + 1)?);
+        }
+    }
+    r.pos = obj_end;
+    Ok(obj)
 }
 
 /// Convert a parsed `.LAYOUT` [`DatNode`] into a [`LayoutScene`].
@@ -489,5 +958,101 @@ mod tests {
             .unwrap();
         assert!((torch.0.position - Vec3::new(12.0, 3.0, 5.0)).length() < 1e-4);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn utf16_field(s: &str) -> Vec<u8> {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let mut out = Vec::with_capacity(2 + units.len() * 2);
+        out.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        for u in units {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out
+    }
+
+    fn bin_prop(pid: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(3 + payload.len());
+        out.extend_from_slice(&((1 + payload.len()) as u16).to_le_bytes());
+        out.push(pid);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn bin_obj(
+        ot: u8,
+        guid: i64,
+        name: &str,
+        props: &[Vec<u8>],
+        extra: &[u8],
+        children: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(ot);
+        body.extend_from_slice(&guid.to_le_bytes());
+        body.extend(utf16_field(name));
+        body.push(props.len() as u8);
+        for p in props {
+            body.extend_from_slice(p);
+        }
+        body.extend_from_slice(&(extra.len() as u32).to_le_bytes());
+        body.extend_from_slice(extra);
+        body.extend_from_slice(&(children.len() as u16).to_le_bytes());
+        for c in children {
+            body.extend_from_slice(c);
+        }
+        let mut out = Vec::with_capacity(4 + body.len());
+        out.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn parse_binary_0x0b_layout_with_extra_and_room_piece() {
+        let mut pos = Vec::new();
+        for f in [10.0f32, 2.5, -4.0] {
+            pos.extend_from_slice(&f.to_le_bytes());
+        }
+        let mut fwd = Vec::new();
+        for f in [0.0f32, 0.0, 1.0] {
+            fwd.extend_from_slice(&f.to_le_bytes());
+        }
+        let piece = bin_obj(
+            0x0B,
+            7,
+            "FloorTile",
+            &[
+                bin_prop(0x2A, &pos),
+                bin_prop(0x28, &fwd),
+                bin_prop(0x64, &utf16_field("-475797662591930220")),
+                bin_prop(0x66, &utf16_field("1")),
+            ],
+            &[],
+            &[],
+        );
+        let spawn = bin_obj(0x2E, 8, "PlayerStart", &[bin_prop(0x2A, &pos)], &[], &[]);
+        let logic = bin_obj(
+            0x24,
+            9,
+            "Logic",
+            &[],
+            &[0xDE, 0xAD, 0xBE, 0xEF],
+            &[piece, spawn],
+        );
+        let mut raw = vec![0x0B, 0x04];
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend(logic);
+
+        let scene = parse_layout_bytes(&raw, "media/layouts/test.layout", None).unwrap();
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.objects[0].kind, LayoutObjectKind::LogicGroup);
+        assert_eq!(scene.objects[0].children.len(), 2);
+        let rp = &scene.objects[0].children[0];
+        assert_eq!(rp.kind, LayoutObjectKind::RoomPiece);
+        assert_eq!(rp.room_piece_guid, Some(-475797662591930220));
+        assert_eq!(rp.room_piece_variant, 1);
+        assert!((rp.transform.position - Vec3::new(10.0, 2.5, -4.0)).length() < 1e-4);
+        let sp = &scene.objects[0].children[1];
+        assert_eq!(sp.kind, LayoutObjectKind::PlayerSpawn);
     }
 }

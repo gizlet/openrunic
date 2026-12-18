@@ -201,11 +201,11 @@ impl DatNode {
     }
 }
 
-/// Runic 32-bit rotate-left-5 tag hash (case-sensitive or uppercase depending on dictionary).
+/// Runic 32-bit rotate-left-5 XOR tag hash (seeded with string length).
 pub fn runic_tag_hash(s: &str) -> u32 {
     let mut h = s.len() as u32;
     for b in s.bytes() {
-        h = h.rotate_left(5).wrapping_add(b as u32);
+        h = h.rotate_left(5) ^ (b as u32);
     }
     h
 }
@@ -216,9 +216,138 @@ pub struct HashDict {
     map: HashMap<u32, String>,
 }
 
+const BUILTIN_TAGS: &[&str] = &[
+    "UNIT",
+    "UNITS",
+    "BASEFILE",
+    "NAME",
+    "DISPLAYNAME",
+    "UNITTYPE",
+    "UNIT_GUID",
+    "RESOURCEDIRECTORY",
+    "MESHFILE",
+    "MESH",
+    "SKELETONFILE",
+    "ANIMATIONFILE",
+    "ANIMATIONS",
+    "ANIMATION",
+    "FILE",
+    "TYPE",
+    "SPEED",
+    "LOOP",
+    "SCALE",
+    "SCALEX",
+    "SCALEY",
+    "SCALEZ",
+    "HP",
+    "BASEHP",
+    "MANA",
+    "MP",
+    "RUNSPEED",
+    "WALKSPEED",
+    "ATTACKRANGE",
+    "REACH",
+    "DAMAGE",
+    "MINDAMAGE",
+    "MAXDAMAGE",
+    "COLLISIONRADIUS",
+    "RADIUS",
+    "ALIGNMENT",
+    "LEVEL",
+    "PIECE",
+    "PIECES",
+    "LEVELSET",
+    "LEVELSETS",
+    "LEVELTHEME",
+    "GUID",
+    "COLLISIONFILE",
+    "COLLISION",
+    "LAYOUT",
+    "LAYOUTFILE",
+    "WEIGHT",
+    "WIDTH",
+    "HEIGHT",
+    "DEPTH",
+    "LENGTH",
+    "TILESIZE",
+    "CHUNKSIZE",
+    "MINPIECES",
+    "MAXPIECES",
+    "NORTH",
+    "SOUTH",
+    "EAST",
+    "WEST",
+    "OBJECTS",
+    "BASEOBJECT",
+    "PROPERTIES",
+    "CHILDREN",
+    "DESCRIPTOR",
+    "ID",
+    "ENABLED",
+    "POSITION",
+    "ORIENTATION",
+    "RIGHT",
+    "UP",
+    "FORWARD",
+    "ANGLE",
+    "YAW",
+    "COLOR",
+    "DIFFUSE",
+    "AMBIENT",
+    "AMBIENTCOLOR",
+    "FOGCOLOR",
+    "FOGNEAR",
+    "FOGFAR",
+    "RANGE",
+    "INTENSITY",
+    "SOUND",
+    "SOUNDS",
+    "VOLUME",
+    "TRANSLATION",
+    "TRANSLATIONS",
+    "ORIGINAL",
+    "STRING",
+    "STRINGS",
+    "AFFIX",
+    "AFFIXES",
+    "SKILL",
+    "SKILLS",
+    "EFFECT",
+    "EFFECTS",
+    "DESCRIPTION",
+    "ICON",
+    "CATEGORY",
+    "TAG",
+    "TAGS",
+    "HERO",
+    "FLAGS",
+    "TITLE",
+    "PI",
+    "RULE",
+    "RULES",
+    "DUNGEON",
+    "DUNGEONS",
+    "THEME",
+    "SKYBOX",
+    "MUSIC",
+    "DAY",
+    "NIGHT",
+];
+
 impl HashDict {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_builtin_tags() -> Self {
+        let mut d = Self::new();
+        d.load_from_strings(BUILTIN_TAGS.iter().copied());
+        d
+    }
+
+    pub fn builtin() -> &'static Self {
+        static CACHE: std::sync::OnceLock<HashDict> = std::sync::OnceLock::new();
+        CACHE.get_or_init(Self::with_builtin_tags)
     }
 
     pub fn insert(&mut self, name: &str) {
@@ -433,6 +562,23 @@ impl<'a> BinCursor<'a> {
         ]))
     }
 
+    fn u16(&mut self, ctx: &'static str) -> Result<u16> {
+        let b = self.take(2, ctx)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn utf16le_u16len(&mut self, ctx: &'static str) -> Result<String> {
+        let len = self.u16(ctx)? as usize;
+        let b = self.take(len.saturating_mul(2), ctx)?;
+        let units: Vec<u16> = b
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Ok(String::from_utf16_lossy(&units))
+    }
+
     fn utf8_u32len(&mut self, ctx: &'static str) -> Result<String> {
         let len = self.u32(ctx)? as usize;
         if len > 16 * 1024 * 1024 {
@@ -464,18 +610,13 @@ impl<'a> BinCursor<'a> {
     }
 }
 
-/// Parse a compiled binary Torchlight II `.DAT` / `.DAT.ADM` / `.LAYOUT.CMP`.
+/// Parse a compiled binary Torchlight II `.DAT` / `.TEMPLATE` / `.ANIMATION` / `.HIE` / `.ADM`.
 ///
-/// Layout (version 1 & 2):
-/// - `version: u8` (`1` = TL2 standard ADM with `u32` ID + `u32` len UTF-16LE string table,
-///   `2` = compact `u32` len UTF-8/indexed string table), or `version: u32` (`1`/`2`).
-/// - String table: `count: u32`, followed by entries mapping `id: u32 -> String`.
-/// - Root node (recursive):
-///   - `name_id: u32` (string-table id or hash)
-///   - `prop_count: u32`
-///   - `props`: `(key_id: u32, type_code: u32, value...)`
-///   - `child_count: u32`
-///   - `children`: recursive nodes
+/// Primary Torchlight II format (`version: u32 = 2`):
+/// - `str_count: u32`, followed by `str_count` entries of `(id: u32, len: u16, utf16le[len])`.
+/// - Recursive node tree: `(name_hash: u32, prop_count: u32, props[(key_hash: u32, type: u32, val)], child_count: u32, children)`.
+///
+/// Also supports legacy `version: u32 = 1` and `version: u8 = 1/2` ADM variants.
 pub fn parse_binary(data: &[u8], dict: Option<&HashDict>) -> Result<DatNode> {
     if data.len() < 8 {
         return Err(FormatError::InvalidData(format!(
@@ -484,23 +625,34 @@ pub fn parse_binary(data: &[u8], dict: Option<&HashDict>) -> Result<DatNode> {
             hex_preview(data, 0)
         )));
     }
-    // Prefer TL2 `u8` version header when it cleanly consumes the buffer; fall back to `u32` version.
+    let effective_dict = Some(match dict {
+        Some(d) => d,
+        None => HashDict::builtin(),
+    });
     let v32 = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let v8 = data[0];
+    // Torchlight II canonical v2 binary DAT (`u32 version = 2`, `u16`-length UTF-16LE string table).
+    if v32 == 2 {
+        if let Ok((node, end)) = parse_binary_tl2_v2(data, effective_dict) {
+            if end == data.len() {
+                return Ok(node);
+            }
+        }
+    }
     if v8 == 1 || v8 == 2 {
-        if let Ok((node, end)) = parse_binary_tl2_byte_ver(data, v8, dict) {
+        if let Ok((node, end)) = parse_binary_tl2_byte_ver(data, v8, effective_dict) {
             if end == data.len() {
                 return Ok(node);
             }
         }
     }
     if v32 == 1 || v32 == 2 {
-        if let Ok(node) = parse_binary_v32(data, v32, dict) {
+        if let Ok(node) = parse_binary_v32(data, v32, effective_dict) {
             return Ok(node);
         }
     }
     if v8 == 1 || v8 == 2 {
-        if let Ok((node, _)) = parse_binary_tl2_byte_ver(data, v8, dict) {
+        if let Ok((node, _)) = parse_binary_tl2_byte_ver(data, v8, effective_dict) {
             return Ok(node);
         }
     }
@@ -509,6 +661,25 @@ pub fn parse_binary(data: &[u8], dict: Option<&HashDict>) -> Result<DatNode> {
         data.len(),
         hex_preview(data, 0)
     )))
+}
+
+fn parse_binary_tl2_v2(data: &[u8], dict: Option<&HashDict>) -> Result<(DatNode, usize)> {
+    let mut c = BinCursor::new(data);
+    let _ = c.u32("DAT v2 version")?;
+    let str_count = c.u32("DAT v2 string_count")? as usize;
+    if str_count > 1_000_000 {
+        return Err(FormatError::InvalidData(
+            "DAT v2 string_count too large".into(),
+        ));
+    }
+    let mut strings: HashMap<u32, String> = HashMap::with_capacity(str_count.min(4096));
+    for _ in 0..str_count {
+        let id = c.u32("DAT v2 string id")?;
+        let s = c.utf16le_u16len("DAT v2 string text")?;
+        strings.insert(id, s);
+    }
+    let node = read_binary_node(&mut c, &strings, dict, 0, true)?;
+    Ok((node, c.pos))
 }
 
 fn parse_binary_tl2_byte_ver(
@@ -566,13 +737,13 @@ fn lookup_str(id: u32, strings: &HashMap<u32, String>, dict: Option<&HashDict>) 
     if id == u32::MAX {
         return String::new();
     }
-    if let Some(s) = strings.get(&id) {
-        return s.clone();
-    }
     if let Some(d) = dict {
         if let Some(s) = d.resolve(id) {
             return s.to_string();
         }
+    }
+    if let Some(s) = strings.get(&id) {
+        return s.clone();
     }
     format!("0x{id:08X}")
 }

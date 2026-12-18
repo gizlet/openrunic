@@ -22,22 +22,23 @@ Run the built-in zero-asset procedural courtyard showcase:
 cargo run --release -p openrunic-app -- --demo-scene
 ```
 
-Inspect a game data directory:
+Inspect a game data directory (or a macOS `.app` wrapper bundle) and optionally audit every archive entry:
 
 ```bash
-cargo run --release -p openrunic-app -- inspect --data "/path/to/Torchlight II" --stats --list-layouts --list-meshes
+cargo run --release -p openrunic-app -- inspect --data "/path/to/Torchlight II" --stats --audit
 ```
 
 Pack optimized handheld assets (`.openrunic/`):
 
 ```bash
-cargo run --release -p openrunic-app -- pack --input "/path/to/Torchlight II" --output "/path/to/Torchlight II/.openrunic" --max-tex 256 --lod-ratio 0.65
+cargo run --release -p openrunic-app -- pack --input "/path/to/Torchlight II" --output "/path/to/Torchlight II/.openrunic" --max-tex 256 --lod-ratio 0.65 [--max-textures N] [--max-meshes N]
 ```
 
-Preview a layout, mesh, or unit from your owned install:
+Launch directly into an auto-discovered starter town (with loose `music/` BGM if present, or pass `--no-audio`), or preview a specific layout, mesh, or unit:
 
 ```bash
-cargo run --release -p openrunic-app -- --data "/path/to/Torchlight II" --layout "MEDIA/LEVELS/..."
+cargo run --release -p openrunic-app -- --data "/path/to/Torchlight II"
+cargo run --release -p openrunic-app -- --data "/path/to/Torchlight II" --layout "MEDIA/LAYOUTS/ACT2_TOWN/1X1SINGLE_ROOM_A/ACT2_TOWN_PB_A.LAYOUT"
 cargo run --release -p openrunic-app -- --data "/path/to/Torchlight II" --mesh "MEDIA/MODELS/..." --anim Idle
 ```
 
@@ -49,7 +50,7 @@ cargo run --release -p openrunic-app -- --demo-scene --width 640 --height 360 --
 
 ## Controls
 
-- **WASD / Left Stick**: Move hero (or pan camera in `--free-cam`)
+- **WASD / Arrow Keys / Left Stick**: Move hero (or pan camera in `--free-cam`)
 - **Left Click**: Click-to-move on ground
 - **Space / Gamepad A or X**: Melee attack swing
 - **Right Drag / Right Stick**: Orbit camera

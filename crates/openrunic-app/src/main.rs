@@ -10,11 +10,17 @@ use std::time::Instant;
 use game_kit_gfx::{BackendPreference, GfxDevice, SamplerDesc};
 use game_kit_host::input::{Button, InputHost};
 use game_kit_host::sdl::{
-    SdlEvent, SdlWindow, WindowConfig, SCANCODE_A, SCANCODE_D, SCANCODE_E, SCANCODE_ESCAPE,
-    SCANCODE_Q, SCANCODE_S, SCANCODE_SPACE, SCANCODE_W,
+    SdlEvent, SdlWindow, WindowConfig, SCANCODE_A, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E,
+    SCANCODE_ESCAPE, SCANCODE_LEFT, SCANCODE_Q, SCANCODE_RIGHT, SCANCODE_S, SCANCODE_SPACE,
+    SCANCODE_UP, SCANCODE_W,
 };
-use openrunic_formats::dat;
-use openrunic_formats::vfs::Vfs;
+use openrunic_formats::dat::{self, HashDict};
+use openrunic_formats::layout;
+use openrunic_formats::ogre_material::MaterialLibrary;
+use openrunic_formats::ogre_mesh;
+use openrunic_formats::ogre_skeleton;
+use openrunic_formats::texture;
+use openrunic_formats::vfs::{resolve_game_root, Vfs};
 use openrunic_gfx::audio::AudioEngine;
 use openrunic_gfx::renderer::{Renderer, RendererConfig};
 use openrunic_pack::{pack_dataset, PackConfig, PackedDataset};
@@ -72,8 +78,11 @@ fn cmd_inspect(args: InspectArgs) -> Result<(), String> {
         print!("{}", node.dump_text());
         return Ok(());
     }
-    let any_list =
-        args.list_layouts || args.list_meshes || args.list_units || args.filter.is_some();
+    let any_list = args.list_layouts
+        || args.list_meshes
+        || args.list_units
+        || args.filter.is_some()
+        || args.audit;
     if args.stats || !any_list {
         let st = vfs.stats();
         println!("Data root: {}", args.data.display());
@@ -87,6 +96,9 @@ fn cmd_inspect(args: InspectArgs) -> Result<(), String> {
         for (ext, count) in exts.into_iter().take(20) {
             println!("  .{ext:<12} {count}");
         }
+    }
+    if args.audit {
+        run_audit(&vfs);
     }
     if args.list_layouts {
         for p in vfs.filter_suffixes(&[".layout", ".layout.cmp"]) {
@@ -115,12 +127,146 @@ fn cmd_inspect(args: InspectArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_audit(vfs: &Vfs) {
+    let t0 = Instant::now();
+    let dict = HashDict::builtin();
+    println!("--- Format Audit ---");
+
+    let report = |label: &str, ok: usize, total: usize, extra: &str, errs: &[String]| {
+        let pct = if total == 0 {
+            100.0
+        } else {
+            ok as f64 * 100.0 / total as f64
+        };
+        println!("  {label:<18} {ok:>6} / {total:<6} ({pct:5.1}%){extra}");
+        for e in errs {
+            println!("    ! {e}");
+        }
+    };
+
+    // DAT / TEMPLATE / ANIMATION / HIE
+    let dats = vfs.filter_suffixes(&[".dat", ".dat.adm", ".template", ".animation", ".hie"]);
+    let (mut ok, mut errs) = (0usize, Vec::new());
+    for p in &dats {
+        match vfs.read(p).and_then(|b| dat::parse_auto(&b, Some(dict))) {
+            Ok(_) => ok += 1,
+            Err(e) if errs.len() < 5 => errs.push(format!("{p}: {e}")),
+            Err(_) => {}
+        }
+    }
+    report("DAT/TPL/ANIM/HIE", ok, dats.len(), "", &errs);
+
+    // LAYOUT
+    let layouts = vfs.filter_suffixes(&[".layout", ".layout.cmp"]);
+    let (mut ok, mut objs, mut errs) = (0usize, 0usize, Vec::new());
+    for p in &layouts {
+        match vfs
+            .read(p)
+            .and_then(|b| layout::parse_layout_bytes(&b, p, Some(dict)))
+        {
+            Ok(s) => {
+                ok += 1;
+                objs += s.flatten_enabled().len();
+            }
+            Err(e) if errs.len() < 5 => errs.push(format!("{p}: {e}")),
+            Err(_) => {}
+        }
+    }
+    report(
+        "LAYOUT",
+        ok,
+        layouts.len(),
+        &format!("  ({objs} objects)"),
+        &errs,
+    );
+
+    // MESH
+    let meshes = vfs.filter_suffixes(&[".mesh"]);
+    let (mut ok, mut subs, mut errs) = (0usize, 0usize, Vec::new());
+    for p in &meshes {
+        match vfs.read(p).and_then(|b| ogre_mesh::parse_mesh(&b)) {
+            Ok(m) => {
+                ok += 1;
+                subs += m.submeshes.len();
+            }
+            Err(e) if errs.len() < 5 => errs.push(format!("{p}: {e}")),
+            Err(_) => {}
+        }
+    }
+    report(
+        "OGRE MESH",
+        ok,
+        meshes.len(),
+        &format!("  ({subs} submeshes)"),
+        &errs,
+    );
+
+    // SKELETON
+    let skels = vfs.filter_suffixes(&[".skeleton"]);
+    let (mut ok, mut bones, mut anims, mut errs) = (0usize, 0usize, 0usize, Vec::new());
+    for p in &skels {
+        match vfs.read(p).and_then(|b| ogre_skeleton::parse_skeleton(&b)) {
+            Ok(s) => {
+                ok += 1;
+                bones += s.bones.len();
+                anims += s.animations.len();
+            }
+            Err(e) if errs.len() < 5 => errs.push(format!("{p}: {e}")),
+            Err(_) => {}
+        }
+    }
+    report(
+        "OGRE SKELETON",
+        ok,
+        skels.len(),
+        &format!("  ({bones} bones, {anims} anims)"),
+        &errs,
+    );
+
+    // MATERIAL
+    let mats = vfs.filter_suffixes(&[".material"]);
+    let (mut ok, mut errs) = (0usize, Vec::new());
+    let mut lib = MaterialLibrary::new();
+    for p in &mats {
+        match vfs.read(p) {
+            Ok(b) => {
+                let txt = dat::decode_text(&b);
+                lib.parse_script(&txt);
+                ok += 1;
+            }
+            Err(e) if errs.len() < 5 => errs.push(format!("{p}: {e}")),
+            Err(_) => {}
+        }
+    }
+    report(
+        "OGRE MATERIAL",
+        ok,
+        mats.len(),
+        &format!("  ({} unique mats)", lib.len()),
+        &errs,
+    );
+
+    // DDS / PNG / TGA (max_dim=16 skips top DDS mips for fast audit)
+    let texs = vfs.filter_suffixes(&[".dds", ".png", ".tga"]);
+    let (mut ok, mut errs) = (0usize, Vec::new());
+    for p in &texs {
+        match vfs.read(p).and_then(|b| texture::decode_texture(&b, p, 16)) {
+            Ok(_) => ok += 1,
+            Err(e) if errs.len() < 5 => errs.push(format!("{p}: {e}")),
+            Err(_) => {}
+        }
+    }
+    report("DDS/PNG/TGA", ok, texs.len(), "", &errs);
+    println!("Audit completed in {:.2}s", t0.elapsed().as_secs_f32());
+}
+
 fn cmd_pack(args: PackArgs) -> Result<(), String> {
     let vfs = Vfs::open_game_dir(&args.input).map_err(|e| e.to_string())?;
     let cfg = PackConfig {
         max_tex: args.max_tex,
         lod_ratio: args.lod_ratio,
         max_textures: args.max_textures,
+        max_meshes: args.max_meshes,
     };
     let t0 = Instant::now();
     let st = pack_dataset(&vfs, &args.output, &cfg).map_err(|e| e.to_string())?;
@@ -129,23 +275,34 @@ fn cmd_pack(args: PackArgs) -> Result<(), String> {
         args.output.display(),
         t0.elapsed().as_secs_f32()
     );
+    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
     println!(
-        "  textures: {} packed ({} failed), {:.2} MiB",
+        "  textures: {} packed ({} failed), {:.2} MiB -> {:.2} MiB",
         st.textures_packed,
         st.textures_failed,
-        st.texture_bytes_out as f64 / (1024.0 * 1024.0)
+        mib(st.texture_bytes_in),
+        mib(st.texture_bytes_out)
     );
     println!(
-        "  meshes:   {} packed ({} failed), {} -> {} tris, {:.2} MiB",
+        "  meshes:   {} packed ({} failed), {} -> {} tris, {:.2} MiB -> {:.2} MiB",
         st.meshes_packed,
         st.meshes_failed,
         st.mesh_tris_in,
         st.mesh_tris_out,
-        st.mesh_bytes_out as f64 / (1024.0 * 1024.0)
+        mib(st.mesh_bytes_in),
+        mib(st.mesh_bytes_out)
     );
     println!(
         "  index:    {} layouts, {} units, {} materials, {} skeletons",
         st.layouts_indexed, st.units_indexed, st.materials_indexed, st.skeletons_indexed
+    );
+    // Verify the produced archive opens cleanly via PackedDataset.
+    let verified =
+        PackedDataset::open(&args.output).map_err(|e| format!("pack verify failed: {e}"))?;
+    println!(
+        "  verified: PackedDataset opened ({} layouts, {} meshes indexed)",
+        verified.index.layouts.len(),
+        verified.index.meshes.len()
     );
     Ok(())
 }
@@ -160,12 +317,23 @@ fn wants_headless_vulkan(args: &RunArgs) -> bool {
 }
 
 fn cmd_run(args: RunArgs) -> Result<(), String> {
+    let resolved_root = args.data.as_deref().map(resolve_game_root);
     let vfs = if let Some(ref dir) = args.data {
-        Some(Vfs::open_game_dir(dir).map_err(|e| e.to_string())?)
+        let t_vfs = Instant::now();
+        let v = Vfs::open_game_dir(dir).map_err(|e| e.to_string())?;
+        for w in v.warnings() {
+            eprintln!("warn: {w}");
+        }
+        eprintln!(
+            "[vfs] mounted {} files in {:.0} ms",
+            v.len(),
+            t_vfs.elapsed().as_secs_f32() * 1000.0
+        );
+        Some(v)
     } else {
         None
     };
-    let pack = args.data.as_deref().and_then(PackedDataset::detect);
+    let pack = resolved_root.as_deref().and_then(PackedDataset::detect);
 
     let mut world = if args.demo_scene {
         build_demo_world()
@@ -184,7 +352,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         wcfg.hidden = args.screenshot.is_some();
         wcfg.high_dpi = args.screenshot.is_none();
         wcfg.vsync = Some(args.screenshot.is_none() && !args.bench);
-        let (win, dev) = GfxDevice::create_window_and_device(&wcfg, BackendPreference::Auto)?;
+        let (win, mut dev) = GfxDevice::create_window_and_device(&wcfg, BackendPreference::Auto)?;
+        let (dw, dh) = win.drawable_size();
+        if dw > 0 && dh > 0 {
+            dev.resize(dw as u32, dh as u32);
+        }
         (Some(win), dev)
     };
 
@@ -213,6 +385,25 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         (Some(win), false) => AudioEngine::try_open(win),
         _ => AudioEngine::disabled(),
     };
+    if audio.is_active() {
+        if let Some(ref v) = vfs {
+            let bgm = world
+                .scene
+                .music_tracks
+                .iter()
+                .find_map(|t| v.resolve(t).or_else(|| v.resolve_by_basename(t)))
+                .or_else(|| v.resolve("music/1day.ogg"))
+                .or_else(|| {
+                    v.filter_suffixes(&[".ogg"])
+                        .into_iter()
+                        .find(|p| p.starts_with("music/"))
+                });
+            if let Some(track) = bgm {
+                audio.play_bgm_vfs(v, &track, 0.35, true);
+                eprintln!("[audio] playing BGM: {track}");
+            }
+        }
+    }
     let mut input_host = InputHost::new();
 
     let max_frames = args.frames.or_else(|| args.screenshot.as_ref().map(|_| 1));
@@ -223,6 +414,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     let mut bench_frames = 0u32;
     let mut fps_est = 60.0f32;
     let mut rmb_down = false;
+    let mut logical_w = args.width.max(1) as f32;
+    let mut logical_h = args.height.max(1) as f32;
 
     loop {
         let now = Instant::now();
@@ -248,7 +441,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             while let Some(ev) = win.poll_event() {
                 match ev {
                     SdlEvent::Quit => quit = true,
-                    SdlEvent::WindowResized(w, h) => gpu.resize(w as u32, h as u32),
+                    SdlEvent::WindowResized(w, h) => {
+                        logical_w = (w.max(1)) as f32;
+                        logical_h = (h.max(1)) as f32;
+                        let (ndw, ndh) = win.drawable_size();
+                        gpu.resize(ndw.max(1) as u32, ndh.max(1) as u32);
+                    }
                     SdlEvent::KeyDown { scancode, repeat } => {
                         if scancode == SCANCODE_ESCAPE {
                             quit = true;
@@ -263,7 +461,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             .unwrap_or(world.collision.default_ground_y);
                         sim_in.click_ground = world
                             .camera
-                            .pick_ground(x as f32, y as f32, dw as f32, dh as f32, gy);
+                            .pick_ground(x as f32, y as f32, logical_w, logical_h, gy);
                     }
                     SdlEvent::MouseButtonDown { button: 3, .. } => rmb_down = true,
                     SdlEvent::MouseButtonUp { button: 3, .. } => rmb_down = false,
@@ -293,17 +491,17 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 quit = true;
             }
 
-            // Direct WASD / Q / E desktop bindings
-            if win.key_down(SCANCODE_A) {
+            // Direct WASD / Arrow / Q / E desktop bindings
+            if win.key_down(SCANCODE_A) || win.key_down(SCANCODE_LEFT) {
                 sim_in.move_axis[0] -= 1.0;
             }
-            if win.key_down(SCANCODE_D) {
+            if win.key_down(SCANCODE_D) || win.key_down(SCANCODE_RIGHT) {
                 sim_in.move_axis[0] += 1.0;
             }
-            if win.key_down(SCANCODE_W) {
+            if win.key_down(SCANCODE_W) || win.key_down(SCANCODE_UP) {
                 sim_in.move_axis[1] += 1.0;
             }
-            if win.key_down(SCANCODE_S) {
+            if win.key_down(SCANCODE_S) || win.key_down(SCANCODE_DOWN) {
                 sim_in.move_axis[1] -= 1.0;
             }
             if win.key_down(SCANCODE_Q) {
@@ -342,14 +540,15 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 out_path,
             )?;
             println!(
-                "saved {} ({}x{}, scale={:.2}, backend={}, draws={}, tris={})",
+                "saved {} ({}x{}, scale={:.2}, backend={}, draws={}, tris={}, missing_tex={})",
                 out_path.display(),
                 args.width,
                 args.height,
                 args.render_scale,
                 st.backend_tag,
                 st.draw_calls,
-                st.triangles
+                st.triangles,
+                renderer.missing_texture_count()
             );
             break;
         }

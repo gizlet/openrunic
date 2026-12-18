@@ -78,6 +78,7 @@ pub struct FrameStats {
 pub enum MaterialBucket {
     Opaque,
     AlphaTest,
+    Modulate,
     AlphaBlend,
     Additive,
 }
@@ -90,8 +91,10 @@ pub struct PipelineKey {
 
 pub fn classify_material(mat: &SceneMaterial) -> PipelineKey {
     let bucket = match mat.blend {
+        BlendMode::Modulate => MaterialBucket::Modulate,
         BlendMode::Additive => MaterialBucket::Additive,
-        BlendMode::AlphaBlend | BlendMode::Modulate => MaterialBucket::AlphaBlend,
+        _ if mat.alpha_rejection > 0.0 && mat.depth_write => MaterialBucket::AlphaTest,
+        BlendMode::AlphaBlend => MaterialBucket::AlphaBlend,
         BlendMode::Opaque => {
             if mat.alpha_rejection > 0.0 {
                 MaterialBucket::AlphaTest
@@ -211,23 +214,45 @@ impl Renderer {
         let sh_blit = gpu.create_shader(&shader::BLIT)?;
 
         let mut world_pipes = HashMap::new();
+        let modulate_blend = BlendState {
+            src_rgb: BlendFactor::DstColor,
+            dst_rgb: BlendFactor::Zero,
+            op_rgb: BlendOp::Add,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::Zero,
+            op_alpha: BlendOp::Add,
+        };
         for bucket in [
             MaterialBucket::Opaque,
             MaterialBucket::AlphaTest,
+            MaterialBucket::Modulate,
             MaterialBucket::AlphaBlend,
             MaterialBucket::Additive,
         ] {
             for cull in [CullMode::Back, CullMode::Front, CullMode::None] {
-                let (sh, depth, blend) = match bucket {
-                    MaterialBucket::Opaque => (sh_opaque, DepthState::LESS_WRITE, None),
-                    MaterialBucket::AlphaTest => (sh_alpha, DepthState::LESS_WRITE, None),
-                    MaterialBucket::AlphaBlend => {
-                        (sh_alpha, DepthState::LEQUAL_READ, Some(BlendState::ALPHA))
-                    }
+                let (sh, depth, blend, polygon_offset) = match bucket {
+                    MaterialBucket::Opaque => (sh_opaque, DepthState::LESS_WRITE, None, None),
+                    MaterialBucket::AlphaTest => (sh_alpha, DepthState::LESS_WRITE, None, None),
+                    MaterialBucket::Modulate => (
+                        sh_alpha,
+                        DepthState::LEQUAL_READ,
+                        Some(modulate_blend),
+                        Some(PolygonOffset {
+                            factor: -1.0,
+                            units: -2.0,
+                        }),
+                    ),
+                    MaterialBucket::AlphaBlend => (
+                        sh_alpha,
+                        DepthState::LEQUAL_READ,
+                        Some(BlendState::ALPHA),
+                        None,
+                    ),
                     MaterialBucket::Additive => (
                         sh_alpha,
                         DepthState::LEQUAL_READ,
                         Some(BlendState::ADDITIVE),
+                        None,
                     ),
                 };
                 let pid = gpu.create_pipeline(&PipelineDesc {
@@ -237,6 +262,7 @@ impl Renderer {
                     front_face: FrontFace::Ccw,
                     depth,
                     blend,
+                    polygon_offset,
                     has_depth_attachment: true,
                     label: "world",
                     ..Default::default()
@@ -375,8 +401,8 @@ impl Renderer {
                 label,
             })
         };
-        let shadow_vbo = mk_stream(gpu, BufferKind::Vertex, 4096, "shadow_vbo")?;
-        let shadow_ibo = mk_stream(gpu, BufferKind::Index, 2048, "shadow_ibo")?;
+        let shadow_vbo = mk_stream(gpu, BufferKind::Vertex, 32768, "shadow_vbo")?;
+        let shadow_ibo = mk_stream(gpu, BufferKind::Index, 16384, "shadow_ibo")?;
         let part_alpha_vbo = mk_stream(gpu, BufferKind::Vertex, 16384, "pa_vbo")?;
         let part_alpha_ibo = mk_stream(gpu, BufferKind::Index, 8192, "pa_ibo")?;
         let part_add_vbo = mk_stream(gpu, BufferKind::Vertex, 65536, "padd_vbo")?;
@@ -436,6 +462,10 @@ impl Renderer {
         self.backend_tag
     }
 
+    pub fn missing_texture_count(&self) -> usize {
+        self.missing_textures.len()
+    }
+
     pub fn preload_texture(
         &mut self,
         gpu: &mut GfxDevice,
@@ -473,12 +503,27 @@ impl Renderer {
             return self.white_tex;
         };
         let key = normalize_path(raw_name);
+        // Fast path for preloaded / synthetic keys (e.g. `demo://...`).
         if let Some(entry) = self.textures.get_mut(&key) {
             entry.last_used = self.frame_index;
             return entry.id;
         }
-        if self.missing_textures.contains_key(&key) {
+        let dir_str = mat.texture_dir.as_deref().unwrap_or("");
+        let miss_key = if dir_str.is_empty() {
+            key.clone()
+        } else {
+            format!("{dir_str}|{key}")
+        };
+        if self.missing_textures.contains_key(&miss_key) {
             return self.white_tex;
+        }
+
+        let resolved_key = vfs
+            .and_then(|v| v.resolve_texture(raw_name, mat.texture_dir.as_deref()))
+            .unwrap_or_else(|| key.clone());
+        if let Some(entry) = self.textures.get_mut(&resolved_key) {
+            entry.last_used = self.frame_index;
+            return entry.id;
         }
 
         let sampler = SamplerDesc {
@@ -491,13 +536,17 @@ impl Renderer {
 
         // Try pre-packed ETC2 first, then VFS (DDS/PNG/TGA).
         if let Some(pk) = pack {
-            if let Ok(etc2) = pk.read_texture(&key) {
-                if let Ok((id, bytes)) =
-                    upload_etc2_texture(gpu, &etc2, sampler, self.cfg.compact_textures, &key)
-                {
+            if let Ok(etc2) = pk.read_texture(&resolved_key) {
+                if let Ok((id, bytes)) = upload_etc2_texture(
+                    gpu,
+                    &etc2,
+                    sampler,
+                    self.cfg.compact_textures,
+                    &resolved_key,
+                ) {
                     self.vram_bytes += bytes;
                     self.textures.insert(
-                        key,
+                        resolved_key,
                         CachedTexture {
                             id,
                             bytes,
@@ -510,25 +559,19 @@ impl Renderer {
             }
         }
         if let Some(v) = vfs {
-            let bytes_res = v.read(&key).or_else(|_| {
-                let matches = v.search(&key);
-                matches
-                    .first()
-                    .ok_or_else(|| openrunic_formats::FormatError::NotFound(key.clone()))
-                    .and_then(|m| v.read(m))
-            });
-            if let Ok(raw) = bytes_res {
-                if let Ok(decoded) = texture::decode_texture(&raw, &key, self.cfg.max_tex) {
+            if let Ok(raw) = v.read(&resolved_key) {
+                if let Ok(decoded) = texture::decode_texture(&raw, &resolved_key, self.cfg.max_tex)
+                {
                     if let Ok((id, bytes)) = upload_decoded_texture(
                         gpu,
                         &decoded,
                         sampler,
                         self.cfg.compact_textures,
-                        &key,
+                        &resolved_key,
                     ) {
                         self.vram_bytes += bytes;
                         self.textures.insert(
-                            key,
+                            resolved_key,
                             CachedTexture {
                                 id,
                                 bytes,
@@ -542,7 +585,7 @@ impl Renderer {
             }
         }
 
-        self.missing_textures.insert(key, self.frame_index);
+        self.missing_textures.insert(miss_key, self.frame_index);
         self.white_tex
     }
 
@@ -829,8 +872,15 @@ impl Renderer {
                 .unwrap_or_else(|| self.default_mat.clone());
             let (vbo, ibo, ic) = self.ensure_static_batch(gpu, batch)?;
             let tex = self.resolve_texture(gpu, &mat, vfs, pack);
+            let pkey = classify_material(&mat);
+            let fog_mode = match pkey.bucket {
+                MaterialBucket::Modulate => 1.0,
+                MaterialBucket::Additive => 2.0,
+                _ => 0.0,
+            };
+            let is_mod = pkey.bucket == MaterialBucket::Modulate;
             self.scratch_draws.push(PreparedDraw {
-                key: classify_material(&mat),
+                key: pkey,
                 vbo,
                 ibo,
                 index_count: ic,
@@ -839,12 +889,25 @@ impl Renderer {
                     model: Mat4::IDENTITY.to_cols_array(),
                     params: [
                         mat.alpha_rejection,
-                        if mat.unlit { 1.0 } else { 0.0 },
-                        mat.rim_strength,
-                        0.0,
+                        if mat.unlit || is_mod { 1.0 } else { 0.0 },
+                        if is_mod { 0.0 } else { mat.rim_strength },
+                        fog_mode,
                     ],
-                    tint: mat.diffuse,
-                    emissive: [mat.emissive[0], mat.emissive[1], mat.emissive[2], 0.0],
+                    tint: if is_mod { [1.0; 4] } else { mat.diffuse },
+                    emissive: if is_mod {
+                        [0.0; 4]
+                    } else {
+                        [
+                            mat.emissive[0],
+                            mat.emissive[1],
+                            mat.emissive[2],
+                            if mat.emissive_modulates_albedo {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                        ]
+                    },
                     uv_scroll: [
                         (mat.scroll_anim[0] * time).fract(),
                         (mat.scroll_anim[1] * time).fract(),
@@ -911,8 +974,14 @@ impl Renderer {
                 } else {
                     self.ensure_static_entity_submesh(gpu, &ent.mesh_key, si, bind, &sm.indices)?
                 };
+                let pkey = classify_material(&mat);
+                let fog_mode = match pkey.bucket {
+                    MaterialBucket::Modulate => 1.0,
+                    MaterialBucket::Additive => 2.0,
+                    _ => 0.0,
+                };
                 self.scratch_draws.push(PreparedDraw {
-                    key: classify_material(&mat),
+                    key: pkey,
                     vbo,
                     ibo,
                     index_count: ic,
@@ -923,14 +992,18 @@ impl Renderer {
                             mat.alpha_rejection,
                             if mat.unlit { 1.0 } else { 0.0 },
                             mat.rim_strength.max(0.32),
-                            0.0,
+                            fog_mode,
                         ],
                         tint: mat.diffuse,
                         emissive: [
                             mat.emissive[0] + flash * 0.9,
                             mat.emissive[1] + flash * 0.45,
                             mat.emissive[2] + flash * 0.35,
-                            0.0,
+                            if mat.emissive_modulates_albedo {
+                                1.0
+                            } else {
+                                0.0
+                            },
                         ],
                         uv_scroll: [
                             (mat.scroll_anim[0] * time).fract(),
@@ -950,11 +1023,20 @@ impl Renderer {
             if ent.shadow_radius <= 0.01 {
                 continue;
             }
+            if self.scratch_shadow_v.len() >= 900 {
+                break;
+            }
             let r = ent.shadow_radius;
-            let gy = world
-                .collision
-                .sample_ground_y(ent.transform.position.x, ent.transform.position.z)
-                + 0.03;
+            let sampled_gy = world.collision.sample_ground_y_near(
+                ent.transform.position.x,
+                ent.transform.position.z,
+                ent.transform.position.y,
+            );
+            let gy = if (sampled_gy - ent.transform.position.y).abs() <= 0.25 {
+                sampled_gy
+            } else {
+                ent.transform.position.y
+            } + 0.03;
             let cx = ent.transform.position.x;
             let cz = ent.transform.position.z;
             let col = [0.02, 0.02, 0.06, if ent.is_alive() { 0.62 } else { 0.32 }];
@@ -1168,8 +1250,12 @@ impl Renderer {
             pass.draw_indexed(0, self.scratch_shadow_i.len() as u32, 1);
         }
 
-        // Alpha-blend & additive world geometry (e.g. portals, stained glass)
-        for bucket in [MaterialBucket::AlphaBlend, MaterialBucket::Additive] {
+        // Multiplicative decals (e.g. baked shadow meshes), alpha-blend & additive world geometry
+        for bucket in [
+            MaterialBucket::Modulate,
+            MaterialBucket::AlphaBlend,
+            MaterialBucket::Additive,
+        ] {
             self.draw_bucket(pass, bucket, frame_u);
         }
 

@@ -83,6 +83,7 @@ pub struct OgreMaterial {
     pub name: String,
     pub is_abstract: bool,
     pub parent: Option<String>,
+    pub source_dir: Option<String>,
     pub aliases: HashMap<String, String>,
     pub pass: MaterialPass,
     pub has_explicit_pass: bool,
@@ -114,6 +115,11 @@ impl MaterialLibrary {
 
     /// Parse an OGRE `.material` script and merge all definitions into the library.
     pub fn parse_script(&mut self, script: &str) {
+        self.parse_script_with_dir(script, None);
+    }
+
+    /// Parse an OGRE `.material` script, recording `source_dir` for relative texture lookups.
+    pub fn parse_script_with_dir(&mut self, script: &str, source_dir: Option<&str>) {
         let mut lines = script
             .lines()
             .map(strip_comment)
@@ -155,7 +161,8 @@ impl MaterialLibrary {
                         body.push(bl);
                     }
                 }
-                let mat = parse_material_body(name, is_abstract, parent, &body);
+                let mut mat = parse_material_body(name, is_abstract, parent, &body);
+                mat.source_dir = source_dir.filter(|s| !s.is_empty()).map(str::to_string);
                 self.insert(mat);
             } else if line.contains('{') || lines.peek().is_some_and(|l| l.starts_with('{')) {
                 // Skip top-level vertex_program / fragment_program / etc.
@@ -203,6 +210,9 @@ impl MaterialLibrary {
             resolved.name = derived.name.clone();
             resolved.is_abstract = derived.is_abstract;
             resolved.parent = derived.parent.clone();
+            if derived.source_dir.is_some() {
+                resolved.source_dir = derived.source_dir.clone();
+            }
             for (k, v) in &derived.aliases {
                 resolved.aliases.insert(k.clone(), v.clone());
             }
@@ -353,6 +363,20 @@ fn parse_material_body(
                     "alpha_blend" => BlendMode::AlphaBlend,
                     "add" => BlendMode::Additive,
                     "modulate" => BlendMode::Modulate,
+                    "dst_color"
+                        if tokens
+                            .get(2)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("zero")) =>
+                    {
+                        BlendMode::Modulate
+                    }
+                    "zero"
+                        if tokens
+                            .get(2)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("src_color")) =>
+                    {
+                        BlendMode::Modulate
+                    }
                     "src_alpha" if tokens.get(2).is_some_and(|t| t.eq_ignore_ascii_case("one")) => {
                         BlendMode::Additive
                     }

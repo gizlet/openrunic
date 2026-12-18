@@ -37,6 +37,7 @@ pub struct PackConfig {
     pub max_tex: u32,
     pub lod_ratio: f32,
     pub max_textures: Option<usize>,
+    pub max_meshes: Option<usize>,
 }
 
 impl Default for PackConfig {
@@ -45,6 +46,7 @@ impl Default for PackConfig {
             max_tex: 256,
             lod_ratio: 0.65,
             max_textures: None,
+            max_meshes: None,
         }
     }
 }
@@ -53,9 +55,11 @@ impl Default for PackConfig {
 pub struct PackStats {
     pub textures_packed: usize,
     pub textures_failed: usize,
+    pub texture_bytes_in: u64,
     pub texture_bytes_out: u64,
     pub meshes_packed: usize,
     pub meshes_failed: usize,
+    pub mesh_bytes_in: u64,
     pub mesh_tris_in: usize,
     pub mesh_tris_out: usize,
     pub mesh_bytes_out: u64,
@@ -215,10 +219,12 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
     };
     let mut tex_writer = StreamingTexWriter::create(&out_dir.join("textures.ortex"))?;
     for path in tex_paths {
-        match vfs
-            .read(path)
-            .and_then(|raw| texture::decode_texture(&raw, path, cfg.max_tex))
-        {
+        let Ok(raw) = vfs.read(path) else {
+            stats.textures_failed += 1;
+            continue;
+        };
+        let raw_len = raw.len() as u64;
+        match texture::decode_texture(&raw, path, cfg.max_tex) {
             Ok(decoded) => {
                 let etc2 = encode_etc2_mipchain(
                     &decoded.rgba,
@@ -228,6 +234,7 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
                 );
                 tex_writer.push(path, &etc2)?;
                 stats.textures_packed += 1;
+                stats.texture_bytes_in += raw_len;
             }
             Err(_) => {
                 stats.textures_failed += 1;
@@ -236,14 +243,24 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
     }
     stats.texture_bytes_out = tex_writer.finish()?;
 
-    let mesh_paths = vfs.filter_suffixes(&[".mesh"]);
+    let all_meshes = vfs.filter_suffixes(&[".mesh"]);
+    let mesh_paths = match cfg.max_meshes {
+        Some(limit) => &all_meshes[..all_meshes.len().min(limit)],
+        None => &all_meshes[..],
+    };
     let mut mesh_writer = meshpack::StreamingMeshWriter::create(&out_dir.join("meshes.ormsh"))?;
-    for path in &mesh_paths {
-        match vfs.read(path).and_then(|raw| ogre_mesh::parse_mesh(&raw)) {
+    for path in mesh_paths {
+        let Ok(raw) = vfs.read(path) else {
+            stats.meshes_failed += 1;
+            continue;
+        };
+        let raw_len = raw.len() as u64;
+        match ogre_mesh::parse_mesh(&raw) {
             Ok(mesh) => {
                 let (opt, in_tris, out_tris) = meshpack::optimize_mesh(&mesh, cfg.lod_ratio);
                 mesh_writer.push(path, &opt)?;
                 stats.meshes_packed += 1;
+                stats.mesh_bytes_in += raw_len;
                 stats.mesh_tris_in += in_tris;
                 stats.mesh_tris_out += out_tris;
             }
@@ -256,7 +273,7 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
 
     let index = PackIndex {
         layouts: vfs.filter_suffixes(&[".layout", ".layout.cmp"]),
-        meshes: mesh_paths,
+        meshes: all_meshes,
         units: vfs
             .filter_suffixes(&[".dat", ".dat.adm"])
             .into_iter()

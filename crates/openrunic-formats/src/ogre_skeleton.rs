@@ -114,18 +114,142 @@ impl OgreSkeleton {
 
     pub fn find_animation(&self, name: &str) -> Option<usize> {
         let lower = name.to_ascii_lowercase();
-        self.animations
-            .iter()
-            .position(|a| a.name.to_ascii_lowercase() == lower)
-            .or_else(|| {
-                self.animations
-                    .iter()
-                    .position(|a| a.name.to_ascii_lowercase().contains(&lower))
-            })
+        let find_one = |needle: &str| {
+            self.animations
+                .iter()
+                .position(|a| a.name.to_ascii_lowercase() == needle)
+                .or_else(|| {
+                    self.animations
+                        .iter()
+                        .position(|a| a.name.to_ascii_lowercase().contains(needle))
+                })
+        };
+        if let Some(i) = find_one(&lower) {
+            return Some(i);
+        }
+        match lower.as_str() {
+            "walk" => find_one("run"),
+            "run" => find_one("walk"),
+            "die" => find_one("death"),
+            "death" => find_one("die"),
+            _ => None,
+        }
     }
 
     pub fn bone_index_by_handle(&self, handle: u16) -> Option<usize> {
         self.bones.iter().position(|b| b.handle == handle)
+    }
+
+    pub fn bone_handle_by_name(&self, name: &str) -> Option<u16> {
+        self.bones
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(name))
+            .map(|b| b.handle)
+    }
+
+    /// Merge animations from an external Torchlight II animation `.skeleton` file (e.g.
+    /// `idle.skeleton`, `run.skeleton`), remapping tracks by bone name when handles differ.
+    pub fn merge_animations_from(&mut self, other: &OgreSkeleton, fallback_name: &str) {
+        for anim in &other.animations {
+            let trimmed = anim.name.trim();
+            let is_generic = trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("my_animation")
+                || trimmed.eq_ignore_ascii_case("default")
+                || trimmed.to_ascii_lowercase().starts_with("take ");
+            let name = if is_generic
+                || self
+                    .animations
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case(trimmed))
+            {
+                fallback_name.to_string()
+            } else {
+                trimmed.to_string()
+            };
+            if self
+                .animations
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            // Torchlight II exports each animation `.skeleton` with its own reference bone bind
+            // pose (e.g. arms lowered into idle stance) and stores only small per-frame deltas in
+            // keyframes. Rebase both animated tracks and static posed bones onto `self`'s bind pose.
+            let mut remapped_handles = std::collections::HashSet::with_capacity(anim.tracks.len());
+            let mut tracks = Vec::with_capacity(self.bones.len());
+            let safe_div = |a: f32, b: f32| if b.abs() > 1e-6 { a / b } else { 1.0 };
+            for tr in &anim.tracks {
+                let Some(obi) = other.bone_index_by_handle(tr.bone_handle) else {
+                    continue;
+                };
+                let ob = &other.bones[obi];
+                let Some(target_handle) = self.bone_handle_by_name(&ob.name) else {
+                    continue;
+                };
+                let Some(sbi) = self.bone_index_by_handle(target_handle) else {
+                    continue;
+                };
+                let sb = &self.bones[sbi];
+                let sb_inv = sb.bind_local.rotation.conjugate();
+                let dp = ob.bind_local.position - sb.bind_local.position;
+                let dq = (sb_inv * ob.bind_local.rotation).normalize();
+                let ds = Vec3::new(
+                    safe_div(ob.bind_local.scale.x, sb.bind_local.scale.x),
+                    safe_div(ob.bind_local.scale.y, sb.bind_local.scale.y),
+                    safe_div(ob.bind_local.scale.z, sb.bind_local.scale.z),
+                );
+                let keyframes = tr
+                    .keyframes
+                    .iter()
+                    .map(|kf| Keyframe {
+                        time: kf.time,
+                        rotate: (dq * kf.rotate).normalize(),
+                        translate: dp + kf.translate,
+                        scale: Vec3::new(ds.x * kf.scale.x, ds.y * kf.scale.y, ds.z * kf.scale.z),
+                    })
+                    .collect();
+                remapped_handles.insert(target_handle);
+                tracks.push(AnimationTrack {
+                    bone_handle: target_handle,
+                    keyframes,
+                });
+            }
+            for ob in &other.bones {
+                let Some(target_handle) = self.bone_handle_by_name(&ob.name) else {
+                    continue;
+                };
+                if remapped_handles.contains(&target_handle) {
+                    continue;
+                }
+                let Some(sbi) = self.bone_index_by_handle(target_handle) else {
+                    continue;
+                };
+                let sb = &self.bones[sbi];
+                let dp = ob.bind_local.position - sb.bind_local.position;
+                let dq = (sb.bind_local.rotation.conjugate() * ob.bind_local.rotation).normalize();
+                if dp.length_sq() > 1e-8 || (1.0 - dq.w.abs()) > 1e-6 {
+                    tracks.push(AnimationTrack {
+                        bone_handle: target_handle,
+                        keyframes: vec![Keyframe {
+                            time: 0.0,
+                            rotate: dq,
+                            translate: dp,
+                            scale: Vec3::new(
+                                safe_div(ob.bind_local.scale.x, sb.bind_local.scale.x),
+                                safe_div(ob.bind_local.scale.y, sb.bind_local.scale.y),
+                                safe_div(ob.bind_local.scale.z, sb.bind_local.scale.z),
+                            ),
+                        }],
+                    });
+                }
+            }
+            self.animations.push(SkeletonAnimation {
+                name,
+                length: anim.length,
+                tracks,
+            });
+        }
     }
 
     /// Sample animation `anim_idx` at `time` seconds (wrapping if `looping`).
@@ -305,19 +429,28 @@ impl<'a> Reader<'a> {
         Ok(f32::from_bits(self.u32(limit, ctx)?))
     }
 
-    fn read_chunk(&mut self, limit: usize) -> Result<Option<(u16, usize)>> {
+    fn peek_chunk_header(&self, limit: usize) -> Option<(u16, usize)> {
         if self.pos + 6 > limit {
-            return Ok(None);
+            return None;
         }
-        let start = self.pos;
-        let id = self.u16(limit, "skel chunk id")?;
-        let len = self.u32(limit, "skel chunk len")? as usize;
-        if len < 6 {
-            return Err(FormatError::InvalidData(format!(
-                "invalid OGRE skeleton chunk 0x{id:04x} len {len} at 0x{start:x}"
-            )));
+        let id = u16::from_le_bytes([self.data[self.pos], self.data[self.pos + 1]]);
+        let len = u32::from_le_bytes([
+            self.data[self.pos + 2],
+            self.data[self.pos + 3],
+            self.data[self.pos + 4],
+            self.data[self.pos + 5],
+        ]) as usize;
+        Some((id, len))
+    }
+
+    fn peek_u16(&self, limit: usize) -> Option<u16> {
+        if self.pos + 2 > limit {
+            return None;
         }
-        Ok(Some((id, start.saturating_add(len).min(limit))))
+        Some(u16::from_le_bytes([
+            self.data[self.pos],
+            self.data[self.pos + 1],
+        ]))
     }
 
     fn read_string_nl(&mut self, limit: usize) -> String {
@@ -360,32 +493,56 @@ pub fn parse_skeleton(data: &[u8]) -> Result<OgreSkeleton> {
     };
     let mut parent_links: Vec<(u16, u16)> = Vec::new();
 
-    while let Some((id, end)) = r.read_chunk(len)? {
+    // Sequential chunk stream: OgreMax v1.10 exporters (used by Torchlight II) emit
+    // `SKELETON_BONE` chunk lengths of 36 (excluding the variable-length bone name)
+    // and occasionally short container lengths on `SKELETON_ANIMATION` / `TRACK`.
+    while let Some((id, clen)) = r.peek_chunk_header(len) {
+        let chunk_start = r.pos;
+        r.pos += 6;
         match id {
-            SKELETON_BLENDMODE if r.pos + 2 <= end => {
-                skel.blend_mode = r.u16(end, "blend_mode")?;
+            SKELETON_BLENDMODE if r.pos + 2 <= len => {
+                skel.blend_mode = r.u16(len, "blend_mode")?;
             }
             SKELETON_BONE => {
-                let name = r.read_string_nl(end);
-                let handle = r.u16(end, "bone handle")?;
+                let name_start = r.pos;
+                let name = r.read_string_nl(len);
+                let name_bytes = r.pos - name_start;
+                let handle = r.u16(len, "bone handle")?;
                 let pos = Vec3::new(
-                    r.f32(end, "bp.x")?,
-                    r.f32(end, "bp.y")?,
-                    r.f32(end, "bp.z")?,
+                    r.f32(len, "bp.x")?,
+                    r.f32(len, "bp.y")?,
+                    r.f32(len, "bp.z")?,
                 );
                 // OGRE serializes quaternions as (x, y, z, w).
                 let rot = Quat::from_xyzw(
-                    r.f32(end, "br.x")?,
-                    r.f32(end, "br.y")?,
-                    r.f32(end, "br.z")?,
-                    r.f32(end, "br.w")?,
+                    r.f32(len, "br.x")?,
+                    r.f32(len, "br.y")?,
+                    r.f32(len, "br.z")?,
+                    r.f32(len, "br.w")?,
                 )
                 .normalize();
-                let scale = if r.pos + 12 <= end {
+                // Standard OGRE: 36 + name_bytes (no scale) or 48 + name_bytes (with scale).
+                // OgreMax quirk: 36 (no scale) or 48 (with scale), omitting name_bytes.
+                // Disambiguate clen == 48 when name_bytes == 12 by checking the next u16 chunk ID.
+                let next_is_chunk = r.pos == len
+                    || matches!(
+                        r.peek_u16(len),
+                        Some(
+                            SKELETON_BLENDMODE
+                                | SKELETON_BONE
+                                | SKELETON_BONE_PARENT
+                                | SKELETON_ANIMATION
+                                | SKELETON_ANIMATION_LINK
+                        )
+                    );
+                let has_scale = r.pos + 12 <= len
+                    && (clen == 48 + name_bytes
+                        || (clen == 48 && (name_bytes != 12 || !next_is_chunk)));
+                let scale = if has_scale {
                     Vec3::new(
-                        r.f32(end, "bs.x")?,
-                        r.f32(end, "bs.y")?,
-                        r.f32(end, "bs.z")?,
+                        r.f32(len, "bs.x")?,
+                        r.f32(len, "bs.y")?,
+                        r.f32(len, "bs.z")?,
                     )
                 } else {
                     Vec3::ONE
@@ -401,79 +558,91 @@ pub fn parse_skeleton(data: &[u8]) -> Result<OgreSkeleton> {
                     },
                 });
             }
-            SKELETON_BONE_PARENT if r.pos + 4 <= end => {
-                let child = r.u16(end, "child handle")?;
-                let parent = r.u16(end, "parent handle")?;
+            SKELETON_BONE_PARENT if r.pos + 4 <= len => {
+                let child = r.u16(len, "child handle")?;
+                let parent = r.u16(len, "parent handle")?;
                 parent_links.push((child, parent));
             }
             SKELETON_ANIMATION => {
-                let name = r.read_string_nl(end);
-                let length = r.f32(end, "anim length")?;
-                let mut tracks = Vec::new();
-                while let Some((cid, cend)) = r.read_chunk(end)? {
-                    match cid {
-                        SKELETON_ANIMATION_BASEINFO => {}
-                        SKELETON_ANIMATION_TRACK => {
-                            let bone_handle = r.u16(cend, "track bone")?;
-                            let mut keyframes = Vec::new();
-                            while let Some((kid, kend)) = r.read_chunk(cend)? {
-                                if kid == SKELETON_ANIMATION_TRACK_KEYFRAME {
-                                    let time = r.f32(kend, "kf time")?;
-                                    let rotate = Quat::from_xyzw(
-                                        r.f32(kend, "kf r.x")?,
-                                        r.f32(kend, "kf r.y")?,
-                                        r.f32(kend, "kf r.z")?,
-                                        r.f32(kend, "kf r.w")?,
-                                    )
-                                    .normalize();
-                                    let translate = Vec3::new(
-                                        r.f32(kend, "kf t.x")?,
-                                        r.f32(kend, "kf t.y")?,
-                                        r.f32(kend, "kf t.z")?,
-                                    );
-                                    let scale = if r.pos + 12 <= kend {
-                                        Vec3::new(
-                                            r.f32(kend, "kf s.x")?,
-                                            r.f32(kend, "kf s.y")?,
-                                            r.f32(kend, "kf s.z")?,
-                                        )
-                                    } else {
-                                        Vec3::ONE
-                                    };
-                                    keyframes.push(Keyframe {
-                                        time,
-                                        rotate,
-                                        translate,
-                                        scale,
-                                    });
-                                }
-                                r.pos = kend;
-                            }
-                            keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
-                            tracks.push(AnimationTrack {
-                                bone_handle,
-                                keyframes,
-                            });
-                        }
-                        _ => {}
-                    }
-                    r.pos = cend;
-                }
+                let name = r.read_string_nl(len);
+                let length = r.f32(len, "anim length")?;
                 skel.animations.push(SkeletonAnimation {
                     name,
                     length,
-                    tracks,
+                    tracks: Vec::new(),
                 });
             }
+            SKELETON_ANIMATION_BASEINFO => {
+                let _base_name = r.read_string_nl(len);
+                if r.pos + 4 <= len {
+                    let _base_time = r.f32(len, "anim base time")?;
+                }
+            }
+            SKELETON_ANIMATION_TRACK => {
+                let bone_handle = r.u16(len, "track bone")?;
+                if let Some(anim) = skel.animations.last_mut() {
+                    anim.tracks.push(AnimationTrack {
+                        bone_handle,
+                        keyframes: Vec::new(),
+                    });
+                }
+            }
+            SKELETON_ANIMATION_TRACK_KEYFRAME => {
+                let time = r.f32(len, "kf time")?;
+                let rotate = Quat::from_xyzw(
+                    r.f32(len, "kf r.x")?,
+                    r.f32(len, "kf r.y")?,
+                    r.f32(len, "kf r.z")?,
+                    r.f32(len, "kf r.w")?,
+                )
+                .normalize();
+                let translate = Vec3::new(
+                    r.f32(len, "kf t.x")?,
+                    r.f32(len, "kf t.y")?,
+                    r.f32(len, "kf t.z")?,
+                );
+                // 6 header + 4 time + 16 rot + 12 trans = 38; + 12 scale = 50.
+                let scale = if clen >= 50 && r.pos + 12 <= len {
+                    Vec3::new(
+                        r.f32(len, "kf s.x")?,
+                        r.f32(len, "kf s.y")?,
+                        r.f32(len, "kf s.z")?,
+                    )
+                } else {
+                    Vec3::ONE
+                };
+                if let Some(track) = skel.animations.last_mut().and_then(|a| a.tracks.last_mut()) {
+                    track.keyframes.push(Keyframe {
+                        time,
+                        rotate,
+                        translate,
+                        scale,
+                    });
+                }
+            }
             SKELETON_ANIMATION_LINK => {
-                let link = r.read_string_nl(end);
+                let link = r.read_string_nl(len);
+                if r.pos + 4 <= len {
+                    let _scale = r.f32(len, "link scale")?;
+                }
                 if !link.is_empty() {
                     skel.links.push(link);
                 }
             }
-            _ => {}
+            _ => {
+                if clen >= 6 && chunk_start.saturating_add(clen) <= len {
+                    r.pos = chunk_start + clen;
+                } else {
+                    break;
+                }
+            }
         }
-        r.pos = end;
+    }
+
+    for anim in &mut skel.animations {
+        for track in &mut anim.tracks {
+            track.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+        }
     }
 
     for (child_h, parent_h) in parent_links {
@@ -568,5 +737,72 @@ mod tests {
         assert!((skinned[0].pos[0] - 0.0).abs() < 1e-4);
         assert!((skinned[0].pos[1] - 3.0).abs() < 1e-4);
         assert!((skinned[0].pos[2] + 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parse_ogremax_short_bone_chunk_len() {
+        let mut file = Vec::new();
+        file.extend_from_slice(&SKELETON_HEADER.to_le_bytes());
+        file.extend_from_slice(b"[Serializer_v1.10]\n");
+        // Write two bones with OgreMax-style clen = 36 (omitting name length).
+        for (name, handle, y) in [("Bip01 Pelvis", 0u16, 0.5f32), ("Bip01 Spine", 1, 1.0)] {
+            file.extend_from_slice(&SKELETON_BONE.to_le_bytes());
+            file.extend_from_slice(&36u32.to_le_bytes());
+            file.extend_from_slice(name.as_bytes());
+            file.push(b'\n');
+            file.extend_from_slice(&handle.to_le_bytes());
+            for f in [0.0f32, y, 0.0, 0.0, 0.0, 0.0, 1.0] {
+                file.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut parent = Vec::new();
+        parent.extend_from_slice(&1u16.to_le_bytes());
+        parent.extend_from_slice(&0u16.to_le_bytes());
+        file.extend(chunk(SKELETON_BONE_PARENT, &parent));
+
+        let skel = parse_skeleton(&file).unwrap();
+        assert_eq!(skel.bones.len(), 2);
+        assert_eq!(skel.bones[0].name, "Bip01 Pelvis");
+        assert_eq!(skel.bones[1].name, "Bip01 Spine");
+        assert_eq!(skel.bones[1].parent, Some(0));
+    }
+
+    #[test]
+    fn merge_animations_rebases_different_bind_pose() {
+        let mut base = OgreSkeleton {
+            bones: vec![Bone {
+                name: "Arm".into(),
+                handle: 0,
+                parent: None,
+                bind_local: Transform::IDENTITY,
+            }],
+            ..Default::default()
+        };
+        base.finalize();
+
+        let q90 = Quat::from_rotation_y(FRAC_PI_2);
+        let clip = OgreSkeleton {
+            bones: vec![Bone {
+                name: "Arm".into(),
+                handle: 0,
+                parent: None,
+                bind_local: Transform {
+                    position: Vec3::new(0.0, 1.0, 0.0),
+                    rotation: q90,
+                    scale: Vec3::ONE,
+                },
+            }],
+            animations: vec![SkeletonAnimation {
+                name: "Idle".into(),
+                length: 1.0,
+                tracks: Vec::new(), // Static posed bone with no explicit track.
+            }],
+            ..Default::default()
+        };
+        base.merge_animations_from(&clip, "Idle");
+        let idx = base.find_animation("Idle").unwrap();
+        let pose = base.sample_animation(idx, 0.0, true);
+        assert!((pose.locals[0].position - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-4);
+        assert!((pose.locals[0].rotation.w.abs() - q90.w.abs()).abs() < 1e-4);
     }
 }

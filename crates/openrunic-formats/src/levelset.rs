@@ -1,11 +1,91 @@
 //! `.RULESET` / `.LEVELSET` / `MEDIA/DUNGEONS/*.DAT` parser and deterministic seeded room-piece
 //! stitcher.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::dat::DatNode;
+use crate::dat::{self, DatNode, HashDict};
 use crate::math::{Quat, Transform, Vec3};
 use crate::normalize_path;
+use crate::vfs::Vfs;
+
+/// Mesh variants and optional collision mesh for a Torchlight II `MEDIA/LEVELSETS/*.DAT` `[PIECE]`.
+#[derive(Clone, Debug, Default)]
+pub struct RoomPieceEntry {
+    pub files: Vec<String>,
+    pub collision: Option<String>,
+}
+
+/// Catalog mapping signed 64-bit room-piece GUIDs to `.mesh` paths, loaded from the top-level
+/// `media/levelsets/*.dat` files in the VFS.
+#[derive(Clone, Debug, Default)]
+pub struct RoomPieceCatalog {
+    pub pieces: HashMap<i64, RoomPieceEntry>,
+    pub files_loaded: usize,
+}
+
+impl RoomPieceCatalog {
+    pub fn load(vfs: &Vfs) -> Self {
+        let mut cat = Self::default();
+        let dict = HashDict::builtin();
+        for path in vfs.files_in_dir("media/levelsets", ".dat") {
+            let Ok(raw) = vfs.read(&path) else {
+                continue;
+            };
+            let Ok(root) = dat::parse_auto(&raw, Some(dict)) else {
+                continue;
+            };
+            cat.files_loaded += 1;
+            cat.ingest_node(&root);
+        }
+        cat
+    }
+
+    fn ingest_node(&mut self, node: &DatNode) {
+        if node.name.eq_ignore_ascii_case("PIECE") {
+            if let Some(guid) = node.prop_i64("GUID") {
+                let mut files: Vec<String> = node
+                    .props_named("FILE")
+                    .filter_map(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(normalize_path)
+                    .collect();
+                if files.is_empty() {
+                    if let Some(m) = node.prop_str("MESH").or_else(|| node.prop_str("MESHFILE")) {
+                        if !m.trim().is_empty() {
+                            files.push(normalize_path(m));
+                        }
+                    }
+                }
+                let collision = node
+                    .prop_str("COLLISIONFILE")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(normalize_path);
+                if !files.is_empty() || collision.is_some() {
+                    self.pieces
+                        .insert(guid, RoomPieceEntry { files, collision });
+                }
+            }
+        }
+        for c in &node.children {
+            self.ingest_node(c);
+        }
+    }
+
+    /// Resolve a room-piece GUID and variant index to its primary `.mesh` path.
+    pub fn resolve_mesh(&self, guid: i64, variant: usize) -> Option<&str> {
+        let entry = self.pieces.get(&guid)?;
+        entry
+            .files
+            .get(variant)
+            .or_else(|| entry.files.first())
+            .map(String::as_str)
+    }
+
+    /// Resolve a room-piece GUID to its optional collision `.mesh` path.
+    pub fn resolve_collision(&self, guid: i64) -> Option<&str> {
+        self.pieces.get(&guid)?.collision.as_deref()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct RoomPieceDef {

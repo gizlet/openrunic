@@ -70,6 +70,7 @@ pub struct InspectArgs {
     pub list_meshes: bool,
     pub list_units: bool,
     pub stats: bool,
+    pub audit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +80,7 @@ pub struct PackArgs {
     pub max_tex: u32,
     pub lod_ratio: f32,
     pub max_textures: Option<usize>,
+    pub max_meshes: Option<usize>,
 }
 
 impl Default for PackArgs {
@@ -89,6 +91,7 @@ impl Default for PackArgs {
             max_tex: 256,
             lod_ratio: 0.65,
             max_textures: None,
+            max_meshes: None,
         }
     }
 }
@@ -99,12 +102,12 @@ openrunic — Clean-room pure-Rust isometric ARPG engine for Runic/OGRE formats
 USAGE:
   openrunic --demo-scene [OPTIONS]
   openrunic --data <DIR> [--layout <PATH> | --levelset <PATH> [--seed <N>] | --mesh <PATH> | --unit <PATH>] [OPTIONS]
-  openrunic inspect --data <DIR> [--stats] [--filter <SUBSTR>] [--list-layouts] [--list-meshes] [--list-units] [--dump-dat <PATH>] [--extract <PATH> --out <FILE>]
-  openrunic pack --input <DIR> --output <OUT> [--max-tex 256] [--lod-ratio 0.65] [--max-textures <N>]
+  openrunic inspect --data <DIR> [--stats] [--audit] [--filter <SUBSTR>] [--list-layouts] [--list-meshes] [--list-units] [--dump-dat <PATH>] [--extract <PATH> --out <FILE>]
+  openrunic pack --input <DIR> --output <OUT> [--max-tex 256] [--lod-ratio 0.65] [--max-textures <N>] [--max-meshes <N>]
 
 RUN OPTIONS:
   --demo-scene            Launch built-in zero-asset procedural courtyard showcase
-  --data <DIR>            Game data directory (PAKS/*.PAK, *.zip, MODS/, MEDIA/, TRANSLATIONS/)
+  --data <DIR>            Game data dir or macOS .app (PAKS/*.PAK, *.zip, music/, MODS/, MEDIA/)
   --layout <PATH>         VFS path to a .LAYOUT file to load
   --levelset <PATH>       VFS path to a .LEVELSET/.RULESET dungeon file to stitch
   --seed <N>              Deterministic RNG seed for --levelset (default: 42)
@@ -223,6 +226,7 @@ fn parse_inspect(args: &[String]) -> Result<InspectArgs, String> {
             "--list-meshes" => out.list_meshes = true,
             "--list-units" => out.list_units = true,
             "--stats" => out.stats = true,
+            "--audit" => out.audit = true,
             other => return Err(format!("unknown inspect argument: {other}")),
         }
         i += 1;
@@ -256,6 +260,13 @@ fn parse_pack(args: &[String]) -> Result<PackArgs, String> {
                     next_val(args, &mut i, "--max-textures")?
                         .parse()
                         .map_err(|_| "invalid --max-textures")?,
+                );
+            }
+            "--max-meshes" => {
+                out.max_meshes = Some(
+                    next_val(args, &mut i, "--max-meshes")?
+                        .parse()
+                        .map_err(|_| "invalid --max-meshes")?,
                 );
             }
             other => return Err(format!("unknown pack argument: {other}")),

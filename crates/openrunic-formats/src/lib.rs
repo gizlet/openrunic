@@ -81,23 +81,20 @@ impl From<game_kit_pack::PackError> for FormatError {
 pub type Result<T> = std::result::Result<T, FormatError>;
 
 /// Normalize a virtual asset path to lowercase forward-slash form with leading `./` and `/`
-/// stripped and duplicate slashes collapsed.
+/// stripped, duplicate slashes collapsed, and `..` / `.` segments resolved.
 pub fn normalize_path(path: &str) -> String {
     let raw = game_kit_pack::normalize_asset_path(path);
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_slash = false;
-    for ch in raw.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                out.push('/');
-                prev_slash = true;
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
             }
-        } else {
-            out.push(ch);
-            prev_slash = false;
+            other => parts.push(other),
         }
     }
-    out
+    parts.join("/")
 }
 
 /// Format up to 16 bytes around `offset` as hex for diagnostic parser errors.
@@ -128,6 +125,10 @@ mod tests {
             "media/units/players/hero.dat"
         );
         assert_eq!(normalize_path("./MEDIA/Foo.mesh\0"), "media/foo.mesh");
+        assert_eq!(
+            normalize_path("media/levelsets/z1town/../building_01.png"),
+            "media/levelsets/building_01.png"
+        );
     }
 
     #[test]

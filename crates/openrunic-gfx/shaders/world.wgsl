@@ -17,9 +17,10 @@ struct WorldFrame {
 
 struct WorldDraw {
     model: mat4x4<f32>,
-    // (alpha_ref, unlit, rim_strength, 0.0)
+    // (alpha_ref, unlit, rim_strength, fog_mode: 0=scene, 1=white/modulate, 2=black/additive)
     params: vec4<f32>,
     tint: vec4<f32>,
+    // rgb + w (w > 0.5: multiply emissive by albedo for OgreMax self-illumination)
     emissive: vec4<f32>,
     uv_scroll: vec4<f32>,
 };
@@ -102,12 +103,23 @@ fn vs_desktop(inp: VertexIn) -> DesktopOut {
     return out;
 }
 
+fn apply_fog(lit: vec3<f32>, fog: f32) -> vec3<f32> {
+    if (u_draw.params.w > 1.5) {
+        return mix(lit, vec3<f32>(0.0), fog);
+    }
+    if (u_draw.params.w > 0.5) {
+        return mix(lit, vec3<f32>(1.0), fog);
+    }
+    return mix(lit, u_frame.fog_color.xyz, fog);
+}
+
 fn shade_desktop(inp: DesktopOut, front_facing: bool, tex: vec4<f32>) -> vec4<f32> {
     let alpha = tex.a * inp.color.a;
     let albedo = tex.rgb * inp.color.rgb;
+    let em = select(u_draw.emissive.rgb, albedo * u_draw.emissive.rgb, u_draw.emissive.w > 0.5);
     var lit: vec3<f32>;
     if (u_draw.params.y > 0.5) {
-        lit = albedo + u_draw.emissive.rgb;
+        lit = albedo + em;
     } else {
         let len_n = length(inp.normal);
         var n = select(vec3<f32>(0.0, 1.0, 0.0), inp.normal / max(len_n, 1e-6), len_n > 1e-6);
@@ -118,14 +130,14 @@ fn shade_desktop(inp: DesktopOut, front_facing: bool, tex: vec4<f32>) -> vec4<f3
         let ndv = clamp(dot(n, view_dir), 0.0, 1.0);
         let rim = pow(1.0 - ndv, 2.6) * u_draw.params.z;
         let rim_col = mix(u_frame.sky_color.xyz, u_frame.sun_color.xyz, 0.55) * rim;
-        lit = albedo * eval_lighting(n, inp.rel_pos, 8, true) + u_draw.emissive.rgb + rim_col;
+        lit = albedo * eval_lighting(n, inp.rel_pos, 8, true) + em + rim_col;
     }
     let fog = clamp(
         (inp.dist - u_frame.fog_params.x) / max(u_frame.fog_params.y - u_frame.fog_params.x, 1.0),
         0.0,
         1.0,
     );
-    return vec4<f32>(mix(lit, u_frame.fog_color.xyz, fog), alpha);
+    return vec4<f32>(apply_fog(lit, fog), alpha);
 }
 
 @fragment
@@ -183,7 +195,7 @@ fn vs_handheld(inp: VertexIn) -> HandheldOut {
     out.clip_pos = u_frame.view_proj * world_p;
     out.uv = inp.uv + u_draw.uv_scroll.xy;
     out.light = light;
-    out.emissive = u_draw.emissive.rgb;
+    out.emissive = select(u_draw.emissive.rgb, col.rgb * u_draw.emissive.rgb, u_draw.emissive.w > 0.5);
     out.alpha = col.a;
     out.fog = clamp(
         (dist - u_frame.fog_params.x) / max(u_frame.fog_params.y - u_frame.fog_params.x, 1.0),
@@ -196,8 +208,9 @@ fn vs_handheld(inp: VertexIn) -> HandheldOut {
 @fragment
 fn fs_handheld_opaque(inp: HandheldOut) -> @location(0) vec4<f32> {
     let tex = textureSample(u_tex, u_smp, inp.uv);
-    let lit = tex.rgb * inp.light + inp.emissive;
-    return vec4<f32>(mix(lit, u_frame.fog_color.xyz, inp.fog), tex.a * inp.alpha);
+    let em = select(inp.emissive, tex.rgb * inp.emissive, u_draw.emissive.w > 0.5);
+    let lit = tex.rgb * inp.light + em;
+    return vec4<f32>(apply_fog(lit, inp.fog), tex.a * inp.alpha);
 }
 
 @fragment
@@ -207,6 +220,7 @@ fn fs_handheld_alpha(inp: HandheldOut) -> @location(0) vec4<f32> {
     if (u_draw.params.x > 0.0 && alpha < u_draw.params.x) {
         discard;
     }
-    let lit = tex.rgb * inp.light + inp.emissive;
-    return vec4<f32>(mix(lit, u_frame.fog_color.xyz, inp.fog), alpha);
+    let em = select(inp.emissive, tex.rgb * inp.emissive, u_draw.emissive.w > 0.5);
+    let lit = tex.rgb * inp.light + em;
+    return vec4<f32>(apply_fog(lit, inp.fog), alpha);
 }

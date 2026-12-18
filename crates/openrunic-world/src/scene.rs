@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use openrunic_formats::layout::{LayoutObjectKind, LayoutScene};
+use openrunic_formats::levelset::RoomPieceCatalog;
 use openrunic_formats::math::{Aabb, Mat4, Transform, Vec3};
 use openrunic_formats::ogre_material::{AddressMode, BlendMode, CullHardware, OgreMaterial};
 use openrunic_formats::ogre_mesh::{OgreMesh, OgreVertex};
@@ -13,6 +14,7 @@ pub const CHUNK_SIZE: f32 = 16.0;
 pub struct SceneMaterial {
     pub name: String,
     pub texture: Option<String>,
+    pub texture_dir: Option<String>,
     pub blend: BlendMode,
     pub alpha_rejection: f32,
     pub cull: CullHardware,
@@ -21,6 +23,7 @@ pub struct SceneMaterial {
     pub unlit: bool,
     pub diffuse: [f32; 4],
     pub emissive: [f32; 3],
+    pub emissive_modulates_albedo: bool,
     pub rim_strength: f32,
     pub scroll_anim: [f32; 2],
     pub address_u: AddressMode,
@@ -32,6 +35,7 @@ impl Default for SceneMaterial {
         Self {
             name: "default".into(),
             texture: None,
+            texture_dir: None,
             blend: BlendMode::Opaque,
             alpha_rejection: 0.0,
             cull: CullHardware::Clockwise,
@@ -40,6 +44,7 @@ impl Default for SceneMaterial {
             unlit: false,
             diffuse: [1.0; 4],
             emissive: [0.0; 3],
+            emissive_modulates_albedo: false,
             rim_strength: 0.0,
             scroll_anim: [0.0; 2],
             address_u: AddressMode::Wrap,
@@ -51,17 +56,29 @@ impl Default for SceneMaterial {
 impl From<&OgreMaterial> for SceneMaterial {
     fn from(m: &OgreMaterial) -> Self {
         let p = &m.pass;
+        // 3ds Max / OgreMax writes `diffuse 0.588 0.588 0.588` as its default neutral tint.
+        let mut diffuse = p.diffuse;
+        let is_max_gray = (diffuse[0] - diffuse[1]).abs() < 0.02
+            && (diffuse[1] - diffuse[2]).abs() < 0.02
+            && (0.50..=0.66).contains(&diffuse[0]);
+        if is_max_gray {
+            diffuse[0] = 1.0;
+            diffuse[1] = 1.0;
+            diffuse[2] = 1.0;
+        }
         Self {
             name: m.name.clone(),
             texture: p.texture.clone(),
+            texture_dir: m.source_dir.clone(),
             blend: p.blend,
             alpha_rejection: p.alpha_rejection,
             cull: p.cull,
             depth_write: p.depth_write,
             depth_check: p.depth_check,
             unlit: !p.lighting,
-            diffuse: p.diffuse,
+            diffuse,
             emissive: p.emissive,
+            emissive_modulates_albedo: true,
             rim_strength: 0.0,
             scroll_anim: p.scroll_anim,
             address_u: p.address_u,
@@ -162,9 +179,21 @@ pub struct WorldScene {
     pub point_lights: Vec<PointLight>,
     pub spawns: Vec<SpawnPoint>,
     pub warps: Vec<WarpZone>,
+    pub music_tracks: Vec<String>,
     pub bounds: Aabb,
     batch_lookup: HashMap<([i32; 2], String), usize>,
     next_batch_id: u64,
+}
+
+/// Extracted references from a `.LAYOUT` for deferred mesh/actor/collision loading.
+#[derive(Clone, Debug, Default)]
+pub struct LayoutIngest {
+    pub static_meshes: Vec<(Transform, String, bool)>,
+    pub collision_meshes: Vec<(Transform, String)>,
+    pub unit_actors: Vec<(Transform, String, LayoutObjectKind)>,
+    pub mesh_actors: Vec<(Transform, String, String, Option<String>, LayoutObjectKind)>,
+    pub collision_boxes: Vec<(Vec3, Vec3)>,
+    pub collision_circles: Vec<(Vec3, f32)>,
 }
 
 /// References extracted from a `.LAYOUT` for deferred mesh/unit loading.
@@ -279,6 +308,22 @@ impl WorldScene {
     /// Populate environment, lights, spawns, and warps from a parsed `.LAYOUT` scene.
     /// Static meshes are returned via `mesh_instances` so the caller can load them from VFS/pack.
     pub fn ingest_layout_metadata(&mut self, layout: &LayoutScene) -> LayoutRefs {
+        let ing = self.ingest_layout_with_catalog(layout, None);
+        let statics = ing
+            .static_meshes
+            .into_iter()
+            .map(|(t, m, _)| (t, m))
+            .collect();
+        (statics, ing.unit_actors)
+    }
+
+    /// Populate environment, lights, spawns, warps, and music from a parsed `.LAYOUT`, resolving
+    /// binary `RoomPiece` GUIDs through `catalog` when provided.
+    pub fn ingest_layout_with_catalog(
+        &mut self,
+        layout: &LayoutScene,
+        catalog: Option<&RoomPieceCatalog>,
+    ) -> LayoutIngest {
         self.name = layout.source_path.clone();
         if let Some(a) = layout.ambient_color {
             self.env.ambient_color = a;
@@ -293,14 +338,42 @@ impl WorldScene {
             self.env.fog_far = f;
         }
 
-        let mut static_meshes = Vec::new();
-        let mut actors = Vec::new();
+        let mut out = LayoutIngest::default();
         for (world, obj) in layout.flatten_enabled() {
             match obj.kind {
-                LayoutObjectKind::RoomPiece | LayoutObjectKind::Model => {
+                LayoutObjectKind::RoomPiece => {
+                    if let (Some(guid), Some(cat)) = (obj.room_piece_guid, catalog) {
+                        if let Some(m) = cat.resolve_mesh(guid, obj.room_piece_variant) {
+                            if m.ends_with(".mesh") {
+                                out.static_meshes.push((world, m.to_string(), false));
+                            }
+                        }
+                        if let Some(cm) = cat.resolve_collision(guid) {
+                            if cm.ends_with(".mesh") {
+                                out.collision_meshes.push((world, cm.to_string()));
+                            }
+                        }
+                    } else if let Some(m) = obj.mesh.as_ref().or(obj.file.as_ref()) {
+                        if m.ends_with(".mesh") {
+                            out.static_meshes.push((world, m.clone(), false));
+                        }
+                    }
+                }
+                LayoutObjectKind::Model => {
                     if let Some(m) = obj.mesh.as_ref().or(obj.file.as_ref()) {
                         if m.ends_with(".mesh") {
-                            static_meshes.push((world, m.clone()));
+                            if let Some(ref anim) = obj.anim {
+                                out.mesh_actors.push((
+                                    world,
+                                    obj.name.clone(),
+                                    m.clone(),
+                                    Some(anim.clone()),
+                                    LayoutObjectKind::Model,
+                                ));
+                            } else {
+                                out.static_meshes
+                                    .push((world, m.clone(), obj.is_shadow_decal));
+                            }
                         }
                     }
                 }
@@ -325,6 +398,13 @@ impl WorldScene {
                         obj.color[2] * obj.intensity,
                     ];
                 }
+                LayoutObjectKind::Sound => {
+                    if let Some(ref track) = obj.music {
+                        if !self.music_tracks.contains(track) {
+                            self.music_tracks.push(track.clone());
+                        }
+                    }
+                }
                 LayoutObjectKind::PlayerSpawn => {
                     self.spawns.push(SpawnPoint {
                         name: obj.name.clone(),
@@ -339,14 +419,47 @@ impl WorldScene {
                         target_layout: obj.file.clone().unwrap_or_default(),
                     });
                 }
+                LayoutObjectKind::Collision => {
+                    let shape = obj
+                        .collision_shape
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if shape.contains("circle") && obj.range > 0.05 && obj.range < 50.0 {
+                        out.collision_circles.push((world.position, obj.range));
+                    } else if shape.contains("box") {
+                        let ex = obj.extents.x * 0.5;
+                        let ez = obj.extents.z * 0.5;
+                        if ex > 0.05 && ez > 0.05 && ex < 50.0 && ez < 50.0 {
+                            out.collision_boxes
+                                .push((world.position, Vec3::new(ex, obj.extents.y * 0.5, ez)));
+                        }
+                    }
+                }
                 LayoutObjectKind::Monster | LayoutObjectKind::Npc => {
-                    if let Some(f) = &obj.file {
-                        actors.push((world, f.clone(), obj.kind.clone()));
+                    if let Some(m) = &obj.mesh {
+                        if m.ends_with(".mesh") {
+                            let label = obj
+                                .props
+                                .get("UNITNAME")
+                                .cloned()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| obj.name.clone());
+                            out.mesh_actors.push((
+                                world,
+                                label,
+                                m.clone(),
+                                obj.anim.clone(),
+                                obj.kind.clone(),
+                            ));
+                        }
+                    } else if let Some(f) = &obj.file {
+                        out.unit_actors.push((world, f.clone(), obj.kind.clone()));
                     }
                 }
                 _ => {}
             }
         }
-        (static_meshes, actors)
+        out
     }
 }
