@@ -108,6 +108,14 @@ impl AnimController {
     }
 }
 
+/// Rigid mesh (weapon, shield, armor prop) mounted to a named skeleton bone.
+#[derive(Clone, Debug)]
+pub struct BoneAttachment {
+    pub bone_name: String,
+    pub mesh_key: String,
+    pub local_offset: Transform,
+}
+
 #[derive(Clone, Debug)]
 pub struct Entity {
     pub id: u32,
@@ -134,10 +142,13 @@ pub struct Entity {
     pub hit_flash: f32,
     pub mesh_key: String,
     pub skeleton_key: Option<String>,
+    pub attachments: Vec<BoneAttachment>,
     pub template: Option<UnitTemplate>,
     pub anim: AnimController,
     pub ai_home: Vec3,
     pub ai_phase: f32,
+    pub ai_path: Vec<Vec3>,
+    pub ai_repath_timer: f32,
 }
 
 impl Entity {
@@ -167,10 +178,13 @@ impl Entity {
             hit_flash: 0.0,
             mesh_key: String::new(),
             skeleton_key: None,
+            attachments: Vec::new(),
             template: None,
             anim: AnimController::default(),
             ai_home: pos,
             ai_phase: 0.0,
+            ai_path: Vec::new(),
+            ai_repath_timer: 0.0,
         }
     }
 

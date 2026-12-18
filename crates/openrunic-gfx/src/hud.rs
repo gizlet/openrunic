@@ -237,6 +237,11 @@ impl HudBatch {
     }
 }
 
+#[inline]
+fn map_sz_hint(s: f32) -> f32 {
+    82.0 * s
+}
+
 /// Build the full styled ARPG HUD (telemetry badge, top-right minimap radar, bottom HP/MP orbs
 /// & bronze action bar).
 pub fn build_arpg_hud(
@@ -253,8 +258,20 @@ pub fn build_arpg_hud(
     let bronze = [0.64, 0.49, 0.25, 0.92];
     let panel_bg = [0.05, 0.06, 0.11, 0.72];
 
-    // 1. Top-left telemetry & scene badge
-    let bw = 208.0 * s;
+    // 1. Top-left telemetry & scene badge (sized to fit measured telemetry text with padding)
+    let line1 = format!(
+        "{} | {:>3.0} FPS | {} dc | {} tri",
+        stats.backend_tag, stats.fps, stats.draw_calls, stats.triangles
+    );
+    let vram_mb = stats.vram_bytes as f32 / (1024.0 * 1024.0);
+    let line2 = format!("VRAM {:.1} MiB | Start:Menu Sel:Bag", vram_mb);
+    let text_w = atlas
+        .measure_text(&line1, 0.72 * s)
+        .max(atlas.measure_text(&line2, 0.68 * s));
+    let bw = (text_w + 18.0 * s).clamp(
+        240.0 * s,
+        (width - map_sz_hint(s) - 3.0 * pad).max(200.0 * s),
+    );
     let bh = 54.0 * s;
     batch.rect(atlas, pad, pad, bw, bh, panel_bg);
     batch.border_rect(atlas, pad, pad, bw, bh, (1.2 * s).max(1.0), bronze);
@@ -267,10 +284,6 @@ pub fn build_arpg_hud(
         [0.96, 0.86, 0.56, 1.0],
         &title,
     );
-    let line1 = format!(
-        "{} | {:>3.0} FPS | {} dc | {} tri",
-        stats.backend_tag, stats.fps, stats.draw_calls, stats.triangles
-    );
     batch.text(
         atlas,
         pad + 7.0 * s,
@@ -279,8 +292,6 @@ pub fn build_arpg_hud(
         [0.84, 0.89, 0.96, 0.95],
         &line1,
     );
-    let vram_mb = stats.vram_bytes as f32 / (1024.0 * 1024.0);
-    let line2 = format!("VRAM {:.1} MiB | WASD / Click / Space", vram_mb);
     batch.text(
         atlas,
         pad + 7.0 * s,
@@ -400,7 +411,7 @@ pub fn build_arpg_hud(
         );
 
         let slots = [
-            ("LMB", [0.85, 0.62, 0.22, 0.9]),
+            ("A/X", [0.85, 0.62, 0.22, 0.9]),
             ("1", [0.22, 0.68, 0.92, 0.85]),
             ("2", [0.88, 0.34, 0.18, 0.85]),
             ("3", [0.58, 0.36, 0.92, 0.85]),

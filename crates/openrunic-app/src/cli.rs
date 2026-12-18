@@ -25,12 +25,16 @@ pub struct RunArgs {
     pub render_scale: f32,
     pub max_tex: u32,
     pub compact_tex: bool,
+    pub handheld: bool,
     pub free_cam: bool,
     pub no_audio: bool,
     pub no_hud: bool,
     pub font_path: Option<PathBuf>,
     pub system_font: bool,
     pub screenshot: Option<PathBuf>,
+    pub save_dir: Option<PathBuf>,
+    pub title_screen: bool,
+    pub ui_screen: Option<String>,
     pub frames: Option<u64>,
     pub bench: bool,
 }
@@ -51,12 +55,16 @@ impl Default for RunArgs {
             render_scale: 1.0,
             max_tex: 512,
             compact_tex: true,
+            handheld: false,
             free_cam: false,
             no_audio: false,
             no_hud: false,
             font_path: None,
             system_font: false,
             screenshot: None,
+            save_dir: None,
+            title_screen: false,
+            ui_screen: None,
             frames: None,
             bench: false,
         }
@@ -85,6 +93,7 @@ pub struct PackArgs {
     pub lod_ratio: f32,
     pub max_textures: Option<usize>,
     pub max_meshes: Option<usize>,
+    pub filter: Option<String>,
 }
 
 impl Default for PackArgs {
@@ -93,9 +102,10 @@ impl Default for PackArgs {
             input: PathBuf::new(),
             output: PathBuf::new(),
             max_tex: 256,
-            lod_ratio: 0.65,
+            lod_ratio: 0.60,
             max_textures: None,
             max_meshes: None,
+            filter: None,
         }
     }
 }
@@ -123,12 +133,16 @@ RUN OPTIONS:
   --render-scale <S>      3D render resolution scale 0.5..=1.0 (default: 1.0)
   --max-tex <D>           Maximum texture dimension in pixels (default: 512)
   --no-compact-tex        Disable RGB565 compaction for opaque textures
+  --handheld              Force handheld shader path & distance detail culling
   --free-cam              Start in free orbit/fly camera mode
   --no-audio              Disable audio output
   --no-hud                Hide HUD overlay and minimap
   --font <FILE>           Load an explicit TTF/OTF/TTC HUD font (default: embedded 8x8 bitmap)
   --system-font           Auto-discover a system/CJK HUD font via fontdue
   --screenshot <OUT.ppm>  Render offscreen and write a binary P6 PPM screenshot
+  --save-dir <DIR>        Directory for save files (default: $GIZLET_SAVE_DIR)
+  --title-screen          Start on the interactive title screen over the live scene
+  --ui-screen <NAME>      Open a specific UI screen (title|class|zones|pause|bag|dialog)
   --frames <N>            Exit automatically after N frames
   --bench                 Print per-second frame timing telemetry
 
@@ -194,6 +208,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                     .map_err(|_| "invalid --max-tex")?;
             }
             "--no-compact-tex" => out.compact_tex = false,
+            "--handheld" => out.handheld = true,
             "--free-cam" => out.free_cam = true,
             "--no-audio" => out.no_audio = true,
             "--no-hud" => out.no_hud = true,
@@ -201,6 +216,13 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--system-font" => out.system_font = true,
             "--screenshot" => {
                 out.screenshot = Some(PathBuf::from(next_val(args, &mut i, "--screenshot")?));
+            }
+            "--save-dir" => {
+                out.save_dir = Some(PathBuf::from(next_val(args, &mut i, "--save-dir")?));
+            }
+            "--title-screen" => out.title_screen = true,
+            "--ui-screen" => {
+                out.ui_screen = Some(next_val(args, &mut i, "--ui-screen")?.to_ascii_lowercase());
             }
             "--frames" => {
                 out.frames = Some(
@@ -276,6 +298,9 @@ fn parse_pack(args: &[String]) -> Result<PackArgs, String> {
                         .parse()
                         .map_err(|_| "invalid --max-meshes")?,
                 );
+            }
+            "--filter" => {
+                out.filter = Some(next_val(args, &mut i, "--filter")?.to_string());
             }
             other => return Err(format!("unknown pack argument: {other}")),
         }

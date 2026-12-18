@@ -2,13 +2,13 @@
 
 use std::collections::HashMap;
 
-use openrunic_formats::layout::{LayoutObjectKind, LayoutScene};
+use openrunic_formats::layout::{LayoutObjectKind, LayoutScene, TimeOfDayEntry};
 use openrunic_formats::levelset::RoomPieceCatalog;
 use openrunic_formats::math::{Aabb, Mat4, Transform, Vec3};
 use openrunic_formats::ogre_material::{AddressMode, BlendMode, CullHardware, OgreMaterial};
 use openrunic_formats::ogre_mesh::{OgreMesh, OgreVertex};
 
-pub const CHUNK_SIZE: f32 = 16.0;
+pub const CHUNK_SIZE: f32 = 24.0;
 
 #[derive(Clone, Debug)]
 pub struct SceneMaterial {
@@ -103,9 +103,19 @@ pub struct StaticBatch {
     pub id: u64,
     pub chunk: [i32; 2],
     pub material_key: String,
+    pub is_shadow_decal: bool,
     pub vertices: Vec<StaticVertex>,
     pub indices: Vec<u32>,
     pub bounds: Aabb,
+}
+
+impl StaticBatch {
+    /// Drop CPU-side vertex/index buffers after the renderer has uploaded them to immutable GPU
+    /// buffers, freeing host RAM while preserving `bounds`, `id`, and `material_key`.
+    pub fn release_cpu_geometry(&mut self) {
+        self.vertices = Vec::new();
+        self.indices = Vec::new();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -180,19 +190,84 @@ pub struct WarpZone {
     pub target_layout: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct WeldKey {
+    pos: [i32; 3],
+    norm: [i16; 3],
+    uv: [i32; 2],
+    color: [u8; 4],
+}
+
+impl WeldKey {
+    #[inline]
+    fn from_vert(v: &StaticVertex) -> Self {
+        Self {
+            pos: [
+                (v.pos[0] * 500.0).round() as i32,
+                (v.pos[1] * 500.0).round() as i32,
+                (v.pos[2] * 500.0).round() as i32,
+            ],
+            norm: [
+                (v.normal[0] * 127.0).round().clamp(-127.0, 127.0) as i16,
+                (v.normal[1] * 127.0).round().clamp(-127.0, 127.0) as i16,
+                (v.normal[2] * 127.0).round().clamp(-127.0, 127.0) as i16,
+            ],
+            uv: [
+                (v.uv[0] * 2048.0).round() as i32,
+                (v.uv[1] * 2048.0).round() as i32,
+            ],
+            color: v.color,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Interactable {
+    pub id: u64,
+    pub label: String,
+    pub action: String,
+    pub target: String,
+    pub position: Vec3,
+    pub radius: f32,
+    pub used: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WorldScene {
     pub name: String,
+    pub source_path: String,
     pub env: EnvironmentState,
     pub materials: HashMap<String, SceneMaterial>,
     pub static_batches: Vec<StaticBatch>,
     pub point_lights: Vec<PointLight>,
     pub spawns: Vec<SpawnPoint>,
     pub warps: Vec<WarpZone>,
+    pub interactables: Vec<Interactable>,
     pub music_tracks: Vec<String>,
     pub bounds: Aabb,
-    batch_lookup: HashMap<([i32; 2], String), usize>,
+    batch_lookup: HashMap<([i32; 2], String, bool), usize>,
+    batch_welds: Vec<HashMap<WeldKey, u32>>,
     next_batch_id: u64,
+}
+
+/// Parsed interactive prop / portal sign (`0x04` Triggerable) from a `.LAYOUT`.
+#[derive(Clone, Debug)]
+pub struct LayoutTriggerable {
+    pub id: u64,
+    pub transform: Transform,
+    pub action: String,
+    pub display_name: String,
+    pub target: String,
+    pub unit: String,
+}
+
+/// Parsed monster/prop spawner (`0x05` Spawner) from a `.LAYOUT`.
+#[derive(Clone, Debug)]
+pub struct LayoutSpawner {
+    pub id: u64,
+    pub transform: Transform,
+    pub spawn_class: String,
+    pub extents: Vec3,
 }
 
 /// Extracted references from a `.LAYOUT` for deferred mesh/actor/collision loading.
@@ -204,6 +279,11 @@ pub struct LayoutIngest {
     pub mesh_actors: Vec<(Transform, String, String, Option<String>, LayoutObjectKind)>,
     pub collision_boxes: Vec<(Vec3, Vec3)>,
     pub collision_circles: Vec<(Vec3, f32)>,
+    pub particles: Vec<(Transform, String)>,
+    pub triggers: Vec<(u64, String, Vec3, Vec3)>,
+    pub logic_groups: Vec<(u64, String)>,
+    pub triggerables: Vec<LayoutTriggerable>,
+    pub spawners: Vec<LayoutSpawner>,
 }
 
 /// References extracted from a `.LAYOUT` for deferred mesh/unit loading.
@@ -231,6 +311,17 @@ impl WorldScene {
         vertices: &[OgreVertex],
         indices: &[u32],
         world: &Mat4,
+    ) {
+        self.push_static_geometry_tagged(material_key, vertices, indices, world, false);
+    }
+
+    pub fn push_static_geometry_tagged(
+        &mut self,
+        material_key: &str,
+        vertices: &[OgreVertex],
+        indices: &[u32],
+        world: &Mat4,
+        is_shadow_decal: bool,
     ) {
         if vertices.is_empty() || indices.is_empty() {
             return;
@@ -300,7 +391,10 @@ impl WorldScene {
             (center.z / CHUNK_SIZE).floor() as i32,
         ];
 
-        let idx = if let Some(&existing) = self.batch_lookup.get(&(chunk, mkey.clone())) {
+        let idx = if let Some(&existing) =
+            self.batch_lookup
+                .get(&(chunk, mkey.clone(), is_shadow_decal))
+        {
             existing
         } else {
             self.next_batch_id += 1;
@@ -310,28 +404,48 @@ impl WorldScene {
                 id,
                 chunk,
                 material_key: mkey.clone(),
+                is_shadow_decal,
                 vertices: Vec::new(),
                 indices: Vec::new(),
                 bounds: Aabb::EMPTY,
             });
-            self.batch_lookup.insert((chunk, mkey), bi);
+            self.batch_lookup.insert((chunk, mkey, is_shadow_decal), bi);
+            if self.batch_welds.len() == bi {
+                self.batch_welds.push(HashMap::new());
+            }
             bi
         };
 
         let batch = &mut self.static_batches[idx];
-        let base = batch.vertices.len() as u32;
         batch.bounds.expand(local_bounds.min);
         batch.bounds.expand(local_bounds.max);
         self.bounds.expand(local_bounds.min);
         self.bounds.expand(local_bounds.max);
-        batch.vertices.extend_from_slice(&local_verts);
         batch.indices.reserve(local_indices.len());
-        for i in local_indices {
-            batch.indices.push(base + i);
+        if let Some(weld_map) = self.batch_welds.get_mut(idx) {
+            let mut local_to_batch = vec![0u32; local_verts.len()];
+            for (li, v) in local_verts.iter().enumerate() {
+                let wk = WeldKey::from_vert(v);
+                let bi = *weld_map.entry(wk).or_insert_with(|| {
+                    let ni = batch.vertices.len() as u32;
+                    batch.vertices.push(*v);
+                    ni
+                });
+                local_to_batch[li] = bi;
+            }
+            for i in local_indices {
+                batch.indices.push(local_to_batch[i as usize]);
+            }
+        } else {
+            let base = batch.vertices.len() as u32;
+            batch.vertices.extend_from_slice(&local_verts);
+            for i in local_indices {
+                batch.indices.push(base + i);
+            }
         }
     }
 
-    /// Release excess `Vec` growth capacity and the temporary chunk-merge lookup after scene load.
+    /// Release excess `Vec` growth capacity and temporary chunk/weld lookups after scene load.
     pub fn shrink_static_batches(&mut self) {
         for b in &mut self.static_batches {
             b.vertices.shrink_to_fit();
@@ -340,9 +454,20 @@ impl WorldScene {
         self.static_batches.shrink_to_fit();
         self.batch_lookup.clear();
         self.batch_lookup.shrink_to_fit();
+        self.batch_welds.clear();
+        self.batch_welds.shrink_to_fit();
     }
 
     pub fn push_static_ogre_mesh(&mut self, mesh: &OgreMesh, world: &Mat4) {
+        self.push_static_ogre_mesh_tagged(mesh, world, false);
+    }
+
+    pub fn push_static_ogre_mesh_tagged(
+        &mut self,
+        mesh: &OgreMesh,
+        world: &Mat4,
+        is_shadow_decal: bool,
+    ) {
         for (si, sm) in mesh.submeshes.iter().enumerate() {
             let verts = mesh.submesh_vertices(si);
             let mat = if sm.material.is_empty() {
@@ -350,7 +475,7 @@ impl WorldScene {
             } else {
                 sm.material.as_str()
             };
-            self.push_static_geometry(mat, verts, &sm.indices, world);
+            self.push_static_geometry_tagged(mat, verts, &sm.indices, world, is_shadow_decal);
         }
     }
 
@@ -382,6 +507,66 @@ impl WorldScene {
         (statics, ing.unit_actors)
     }
 
+    /// Gently apply a parsed `0x59` `TimeOfDay` preset onto `self.env`, keeping outdoor/dungeon
+    /// readability intact (TL2 fog distances are target-relative and its ambient terms expect a
+    /// full deferred/shadowed pipeline).
+    pub fn apply_time_of_day(&mut self, tod: &TimeOfDayEntry, cam_distance: f32) {
+        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        };
+        if let Some(dir) = tod.sun_dir {
+            self.env.sun_dir = dir;
+        }
+        if let Some(sc) = tod.sun_color {
+            let boost = tod.sun_intensity.unwrap_or(1.0).clamp(0.75, 1.35);
+            let tinted = [
+                (sc[0] * boost).clamp(0.35, 1.25),
+                (sc[1] * boost).clamp(0.35, 1.20),
+                (sc[2] * boost).clamp(0.35, 1.20),
+            ];
+            self.env.sun_color = lerp3(self.env.sun_color, tinted, 0.45);
+        }
+        if let Some(amb) = tod.ambient_color {
+            let lifted = [
+                (amb[0] * 1.4 + 0.35).clamp(0.35, 0.95),
+                (amb[1] * 1.4 + 0.35).clamp(0.35, 0.95),
+                (amb[2] * 1.4 + 0.38).clamp(0.38, 1.00),
+            ];
+            self.env.ambient_color = lerp3(self.env.ambient_color, lifted, 0.30);
+        }
+        if let Some(gc) = tod.ground_color {
+            let lifted = [
+                (gc[0] + 0.22).clamp(0.20, 0.72),
+                (gc[1] + 0.22).clamp(0.20, 0.72),
+                (gc[2] + 0.24).clamp(0.20, 0.72),
+            ];
+            self.env.ground_color = lerp3(self.env.ground_color, lifted, 0.35);
+        }
+        if let Some(fc) = tod.fog_color {
+            // Only blend saturated sky/fog tints modestly so warm golden dusk isn't murky brown.
+            let lum = fc[0] * 0.3 + fc[1] * 0.59 + fc[2] * 0.11;
+            if lum > 0.15 {
+                let lifted = [
+                    (fc[0] * 0.7 + 0.22).clamp(0.15, 0.85),
+                    (fc[1] * 0.7 + 0.24).clamp(0.15, 0.85),
+                    (fc[2] * 0.7 + 0.28).clamp(0.18, 0.90),
+                ];
+                self.env.fog_color = lerp3(self.env.fog_color, lifted, 0.25);
+                self.env.sky_horizon = lerp3(self.env.sky_horizon, lifted, 0.20);
+            }
+        }
+        if let Some(fn_) = tod.fog_near.filter(|v| *v > 2.0) {
+            self.env.fog_near = (fn_ + cam_distance * 1.25).clamp(32.0, 68.0);
+        }
+        if let Some(ff) = tod.fog_far.filter(|v| *v > 10.0) {
+            self.env.fog_far = (ff + cam_distance * 2.2).clamp(self.env.fog_near + 28.0, 118.0);
+        }
+    }
+
     /// Populate environment, lights, spawns, warps, and music from a parsed `.LAYOUT`, resolving
     /// binary `RoomPiece` GUIDs through `catalog` when provided.
     pub fn ingest_layout_with_catalog(
@@ -390,6 +575,7 @@ impl WorldScene {
         catalog: Option<&RoomPieceCatalog>,
     ) -> LayoutIngest {
         self.name = layout.source_path.clone();
+        self.source_path = layout.source_path.clone();
         if let Some(a) = layout.ambient_color {
             self.env.ambient_color = a;
         }
@@ -442,6 +628,54 @@ impl WorldScene {
                         }
                     }
                 }
+                LayoutObjectKind::Particle => {
+                    if let Some(ref f) = obj.file {
+                        out.particles.push((world, f.clone()));
+                    }
+                }
+                LayoutObjectKind::TriggerBox => {
+                    out.triggers
+                        .push((obj.id, obj.name.clone(), world.position, obj.extents));
+                }
+                LayoutObjectKind::LogicGroup => {
+                    out.logic_groups.push((obj.id, obj.name.clone()));
+                }
+                LayoutObjectKind::Triggerable => {
+                    out.triggerables.push(LayoutTriggerable {
+                        id: obj.id,
+                        transform: world,
+                        action: obj.props.get("ACTION").cloned().unwrap_or_default(),
+                        display_name: obj
+                            .props
+                            .get("DISPLAYNAME")
+                            .cloned()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| obj.name.clone()),
+                        target: obj.props.get("TARGET").cloned().unwrap_or_default(),
+                        unit: obj
+                            .props
+                            .get("UNIT")
+                            .cloned()
+                            .or_else(|| obj.file.clone())
+                            .unwrap_or_default(),
+                    });
+                }
+                LayoutObjectKind::Spawner => {
+                    let spawn_class = obj
+                        .props
+                        .get("SPAWNCLASS")
+                        .cloned()
+                        .or_else(|| obj.file.clone())
+                        .unwrap_or_default();
+                    if !spawn_class.is_empty() {
+                        out.spawners.push(LayoutSpawner {
+                            id: obj.id,
+                            transform: world,
+                            spawn_class,
+                            extents: obj.extents,
+                        });
+                    }
+                }
                 LayoutObjectKind::PointLight => {
                     self.point_lights.push(PointLight {
                         position: world.position,
@@ -477,12 +711,34 @@ impl WorldScene {
                     });
                 }
                 LayoutObjectKind::Warp => {
+                    let target = obj.file.clone().unwrap_or_default();
+                    let radius = if obj.range > 0.1 && (obj.range - 8.0).abs() > 1e-3 {
+                        obj.range.min(4.0)
+                    } else {
+                        2.5
+                    };
                     self.warps.push(WarpZone {
                         name: obj.name.clone(),
                         position: world.position,
-                        radius: obj.range.max(1.5),
-                        target_layout: obj.file.clone().unwrap_or_default(),
+                        radius,
+                        target_layout: target.clone(),
                     });
+                    if !target.is_empty() {
+                        let label = if obj.name.trim().is_empty() {
+                            target.clone()
+                        } else {
+                            obj.name.clone()
+                        };
+                        self.interactables.push(Interactable {
+                            id: obj.id,
+                            label,
+                            action: "LeaveArea".into(),
+                            target,
+                            position: world.position,
+                            radius: radius.max(2.6),
+                            used: false,
+                        });
+                    }
                 }
                 LayoutObjectKind::Collision => {
                     let shape = obj

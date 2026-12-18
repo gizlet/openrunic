@@ -13,6 +13,8 @@ struct WorldFrame {
     light_rel_rad: array<vec4<f32>, 8>,
     // rgb + intensity (w)
     light_col_int: array<vec4<f32>, 8>,
+    // (player_world - cam_pos).xyz + cutout cylinder radius (w <= 0 disables)
+    occlude_rel_rad: vec4<f32>,
 };
 
 struct WorldDraw {
@@ -22,6 +24,7 @@ struct WorldDraw {
     tint: vec4<f32>,
     // rgb + w (w > 0.5: multiply emissive by albedo for OgreMax self-illumination)
     emissive: vec4<f32>,
+    // (u_off, v_off, occlude_dither_strength, is_identity_model)
     uv_scroll: vec4<f32>,
 };
 
@@ -49,17 +52,18 @@ fn eval_lighting(n: vec3<f32>, rel: vec3<f32>, max_lights: i32, stylized: bool) 
     var light_sum = amb + u_frame.sun_color.xyz * (ndl + back_fill);
 
     let nlights = min(i32(u_frame.fog_params.z + 0.5), max_lights);
-    for (var i: i32 = 0; i < 8; i = i + 1) {
-        if (i >= max_lights) {
-            break;
-        }
-        if (i < nlights) {
+    if (nlights > 0) {
+        for (var i: i32 = 0; i < 8; i = i + 1) {
+            if (i >= nlights) {
+                break;
+            }
             let lr = u_frame.light_rel_rad[i];
             let lc = u_frame.light_col_int[i];
             let lvec = lr.xyz - rel;
-            let dist = length(lvec);
             let rad = max(lr.w, 0.25);
-            if (dist < rad) {
+            let d2 = dot(lvec, lvec);
+            if (d2 < rad * rad) {
+                let dist = sqrt(d2);
                 let att_lin = 1.0 - dist / rad;
                 let att = att_lin * att_lin;
                 let ldir = lvec / max(dist, 0.001);
@@ -101,6 +105,31 @@ fn vs_desktop(inp: VertexIn) -> DesktopOut {
     out.rel_pos = rel;
     out.dist = length(rel);
     return out;
+}
+
+fn bayer4x4(p: vec2<f32>) -> f32 {
+    let x = u32(p.x) & 3u;
+    let y = u32(p.y) & 3u;
+    let m = ((x ^ y) & 1u) * 8u + (y & 1u) * 4u + ((x ^ y) & 2u) + ((y & 2u) >> 1u);
+    return (f32(m) + 0.5) / 16.0;
+}
+
+fn should_dither_occluder(rel: vec3<f32>, clip_xy: vec2<f32>) -> bool {
+    let strength = u_draw.uv_scroll.z;
+    let rad = u_frame.occlude_rel_rad.w;
+    if (strength <= 0.01 || rad <= 0.01) {
+        return false;
+    }
+    let p = u_frame.occlude_rel_rad.xyz;
+    let plen2 = max(dot(p, p), 1e-4);
+    let t = dot(rel, p) / plen2;
+    if (t <= 0.05 || t >= 0.94) {
+        return false;
+    }
+    let diff = rel - p * t;
+    let d = length(diff);
+    let fade = (1.0 - smoothstep(rad * 0.40, rad, d)) * strength;
+    return fade > 0.02 && bayer4x4(clip_xy) < fade;
 }
 
 fn apply_fog(lit: vec3<f32>, fog: f32) -> vec3<f32> {
@@ -148,6 +177,9 @@ fn fs_desktop_opaque(inp: DesktopOut, @builtin(front_facing) front_facing: bool)
 
 @fragment
 fn fs_desktop_alpha(inp: DesktopOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    if (should_dither_occluder(inp.rel_pos, inp.clip_pos.xy)) {
+        discard;
+    }
     let tex = textureSample(u_tex, u_smp, inp.uv);
     let alpha = tex.a * inp.color.a;
     if (u_draw.params.x > 0.0 && alpha < u_draw.params.x) {
@@ -167,11 +199,13 @@ struct HandheldOut {
     @location(2) emissive: vec3<f32>,
     @location(3) alpha: f32,
     @location(4) fog: f32,
+    @location(5) rel_pos: vec3<f32>,
 };
 
 @vertex
 fn vs_handheld(inp: VertexIn) -> HandheldOut {
-    let world_p = u_draw.model * vec4<f32>(inp.pos, 1.0);
+    let is_id = u_draw.uv_scroll.w > 0.5;
+    let world_p = select(u_draw.model * vec4<f32>(inp.pos, 1.0), vec4<f32>(inp.pos, 1.0), is_id);
     let rel = world_p.xyz - u_frame.cam_pos.xyz;
     let dist = length(rel);
     let col = inp.color * u_draw.tint;
@@ -179,6 +213,8 @@ fn vs_handheld(inp: VertexIn) -> HandheldOut {
     var light: vec3<f32>;
     if (u_draw.params.y > 0.5) {
         light = col.rgb;
+    } else if (is_id) {
+        light = col.rgb * eval_lighting(inp.normal, rel, 4, false);
     } else {
         let m3 = mat3x3<f32>(
             u_draw.model[0].xyz,
@@ -202,6 +238,7 @@ fn vs_handheld(inp: VertexIn) -> HandheldOut {
         0.0,
         1.0,
     );
+    out.rel_pos = rel;
     return out;
 }
 
@@ -215,6 +252,9 @@ fn fs_handheld_opaque(inp: HandheldOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_handheld_alpha(inp: HandheldOut) -> @location(0) vec4<f32> {
+    if (should_dither_occluder(inp.rel_pos, inp.clip_pos.xy)) {
+        discard;
+    }
     let tex = textureSample(u_tex, u_smp, inp.uv);
     let alpha = tex.a * inp.alpha;
     if (u_draw.params.x > 0.0 && alpha < u_draw.params.x) {

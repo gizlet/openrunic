@@ -21,6 +21,9 @@ pub enum LayoutObjectKind {
     Monster,
     Npc,
     TriggerBox,
+    Triggerable,
+    Spawner,
+    TimeOfDay,
     Warp,
     Collision,
     Timeline,
@@ -44,6 +47,9 @@ impl LayoutObjectKind {
             "monster" | "monster spawner" => Self::Monster,
             "npc" => Self::Npc,
             "trigger box" | "trigger" => Self::TriggerBox,
+            "triggerable" => Self::Triggerable,
+            "unit spawner" | "spawner" => Self::Spawner,
+            "time of day" | "timeofday" | "environment" => Self::TimeOfDay,
             "warp" | "warper" | "portal" => Self::Warp,
             "collision" | "collision box" | "blocker" => Self::Collision,
             "timeline" => Self::Timeline,
@@ -103,6 +109,23 @@ impl Default for LayoutObject {
     }
 }
 
+/// Environment lighting keyframe parsed from binary `0x59` `TimeOfDay` layout objects.
+#[derive(Clone, Debug, Default)]
+pub struct TimeOfDayEntry {
+    pub name: String,
+    pub hour: f32,
+    pub fog_near: Option<f32>,
+    pub fog_far: Option<f32>,
+    pub sun_dir: Option<Vec3>,
+    pub sun_intensity: Option<f32>,
+    pub sun_color: Option<[f32; 3]>,
+    pub key_color: Option<[f32; 3]>,
+    pub ambient_color: Option<[f32; 3]>,
+    pub fog_color: Option<[f32; 3]>,
+    pub ground_color: Option<[f32; 3]>,
+    pub shadow_color: Option<[f32; 3]>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LayoutScene {
     pub source_path: String,
@@ -110,6 +133,7 @@ pub struct LayoutScene {
     pub fog_color: Option<[f32; 3]>,
     pub fog_near: Option<f32>,
     pub fog_far: Option<f32>,
+    pub time_of_day: Vec<TimeOfDayEntry>,
     pub objects: Vec<LayoutObject>,
     pub link_cycles_skipped: usize,
 }
@@ -119,6 +143,22 @@ impl LayoutScene {
     pub fn load(vfs: &Vfs, path: &str, dict: Option<&HashDict>) -> Result<Self> {
         let mut visited = HashSet::new();
         load_recursive(vfs, path, dict, &mut visited, 0)
+    }
+
+    /// Pick a readable daytime `TimeOfDay` entry (preferring hours in `8..=19`, closest to 14:00).
+    pub fn preferred_daytime_env(&self) -> Option<&TimeOfDayEntry> {
+        let day = self
+            .time_of_day
+            .iter()
+            .filter(|e| {
+                (8.0..=19.0).contains(&e.hour) || e.name.to_ascii_lowercase().contains("day")
+            })
+            .min_by(|a, b| (a.hour - 14.0).abs().total_cmp(&(b.hour - 14.0).abs()));
+        day.or_else(|| {
+            self.time_of_day
+                .iter()
+                .min_by(|a, b| (a.hour - 14.0).abs().total_cmp(&(b.hour - 14.0).abs()))
+        })
     }
 
     /// Flatten all enabled objects with composed world transforms.
@@ -175,6 +215,7 @@ fn load_recursive(
     expand_links(
         vfs,
         &mut scene.objects,
+        &mut scene.time_of_day,
         dict,
         visited,
         depth + 1,
@@ -187,6 +228,7 @@ fn load_recursive(
 fn expand_links(
     vfs: &Vfs,
     objects: &mut [LayoutObject],
+    time_of_day: &mut Vec<TimeOfDayEntry>,
     dict: Option<&HashDict>,
     visited: &mut HashSet<String>,
     depth: usize,
@@ -200,12 +242,21 @@ fn expand_links(
                     *cycles += 1;
                 } else if let Ok(linked) = load_recursive(vfs, &norm, dict, visited, depth) {
                     *cycles += linked.link_cycles_skipped;
+                    time_of_day.extend(linked.time_of_day);
                     obj.children.extend(linked.objects);
                 }
             }
         }
         if !obj.children.is_empty() && obj.kind != LayoutObjectKind::LayoutLink {
-            expand_links(vfs, &mut obj.children, dict, visited, depth, cycles);
+            expand_links(
+                vfs,
+                &mut obj.children,
+                time_of_day,
+                dict,
+                visited,
+                depth,
+                cycles,
+            );
         }
     }
 }
@@ -324,6 +375,17 @@ fn prop_bool(payload: &[u8]) -> Option<bool> {
     payload.first().map(|&b| b != 0)
 }
 
+fn prop_rgba3(payload: &[u8]) -> Option<[f32; 3]> {
+    if payload.len() < 4 {
+        return None;
+    }
+    Some([
+        payload[0] as f32 / 255.0,
+        payload[1] as f32 / 255.0,
+        payload[2] as f32 / 255.0,
+    ])
+}
+
 fn prop_u32_or_i64(payload: &[u8]) -> Option<i64> {
     if payload.len() >= 8 {
         Some(i64::from_le_bytes(payload[0..8].try_into().ok()?))
@@ -385,20 +447,27 @@ pub fn parse_layout_binary(bytes: &[u8], source_path: &str) -> Result<LayoutScen
         )));
     }
     let mut objects = Vec::with_capacity(root_count.min(4096));
+    let mut time_of_day = Vec::new();
     for _ in 0..root_count {
         if r.pos >= limit {
             break;
         }
-        objects.push(parse_bin_object(&mut r, limit, 0)?);
+        objects.push(parse_bin_object(&mut r, limit, 0, &mut time_of_day)?);
     }
     Ok(LayoutScene {
         source_path: source_path.to_string(),
+        time_of_day,
         objects,
         ..Default::default()
     })
 }
 
-fn parse_bin_object(r: &mut LayoutBin<'_>, limit: usize, depth: usize) -> Result<LayoutObject> {
+fn parse_bin_object(
+    r: &mut LayoutBin<'_>,
+    limit: usize,
+    depth: usize,
+    time_of_day: &mut Vec<TimeOfDayEntry>,
+) -> Result<LayoutObject> {
     if depth > 64 {
         return Err(FormatError::InvalidData(
             "layout object nesting > 64".into(),
@@ -429,6 +498,14 @@ fn parse_bin_object(r: &mut LayoutBin<'_>, limit: usize, depth: usize) -> Result
     let mut up: Option<Vec3> = None;
     let mut scale = Vec3::ONE;
     let mut link_yaw_deg: Option<f32> = None;
+    let mut tod = if obj_type == 0x59 {
+        Some(TimeOfDayEntry {
+            name: obj.name.clone(),
+            ..Default::default()
+        })
+    } else {
+        None
+    };
 
     for _ in 0..prop_count {
         if r.pos + 3 > obj_end {
@@ -473,10 +550,38 @@ fn parse_bin_object(r: &mut LayoutBin<'_>, limit: usize, depth: usize) -> Result
                         }
                     }
                 }
-                // Triggerable / Prop
+                // Triggerable / Prop / Portal sign
+                (0x04, 0x62) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        obj.props.insert("ACTION".into(), s);
+                    }
+                }
+                (0x04, 0x69) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        obj.props.insert("DISPLAYNAME".into(), s);
+                    }
+                }
+                (0x04, 0x71) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        obj.props.insert("TARGET".into(), s);
+                    }
+                }
                 (0x04, 0x72) => {
                     if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        obj.props.insert("UNIT".into(), s.clone());
                         obj.file = Some(normalize_path(&s));
+                    }
+                }
+                // Unit Spawner
+                (0x05, 0x72) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
+                        obj.props.insert("SPAWNCLASS".into(), s.clone());
+                        obj.file = Some(normalize_path(&s));
+                    }
+                }
+                (0x05, 0x7C) => {
+                    if let Some(v) = prop_vec3(payload) {
+                        obj.extents = Vec3::new(v.x.abs(), v.y.abs(), v.z.abs());
                     }
                 }
                 // LayoutLink / LayoutLink Particle
@@ -541,10 +646,30 @@ fn parse_bin_object(r: &mut LayoutBin<'_>, limit: usize, depth: usize) -> Result
                 // Light / Shadow decal mesh
                 (0x0C, 0x61) => {
                     if let Some(s) = prop_utf16le(payload).filter(|s| !s.is_empty()) {
-                        obj.mesh = Some(normalize_path(&s));
-                        obj.is_shadow_decal = true;
+                        let norm = normalize_path(&s);
+                        let is_light_decal = !norm.contains("shadow")
+                            && (norm.contains("lightdapple")
+                                || norm.contains("glow")
+                                || norm.contains("torch")
+                                || norm.contains("lantern"));
+                        obj.is_shadow_decal = !is_light_decal;
+                        if is_light_decal {
+                            obj.props.insert("LIGHT_DECAL".into(), "1".into());
+                        }
+                        obj.mesh = Some(norm);
                     }
                 }
+                (0x0C, 0x63) => {
+                    if let Some(s) = prop_f32(payload).filter(|v| v.abs() > 1e-4) {
+                        scale.x = s.abs().clamp(0.05, 25.0);
+                    }
+                }
+                (0x0C, 0x64) => {
+                    if let Some(s) = prop_f32(payload).filter(|v| v.abs() > 1e-4) {
+                        scale.z = s.abs().clamp(0.05, 25.0);
+                    }
+                }
+                (0x0C, 0x65) => link_yaw_deg = prop_f32(payload),
                 // Sound / Music
                 (0x0D, 0x63) => {
                     if let Some(v) = prop_f32(payload) {
@@ -558,11 +683,94 @@ fn parse_bin_object(r: &mut LayoutBin<'_>, limit: usize, depth: usize) -> Result
                         obj.music = Some(normalize_path(trimmed));
                     }
                 }
-                // Trigger
-                (0x25 | 0x26, 0x61) => {
+                // Sphere Trigger (0x25) & Box Trigger (0x26)
+                (0x25, 0x61) => {
                     if let Some(v) = prop_f32(payload).filter(|v| *v > 0.0) {
                         obj.range = v;
                         obj.extents = Vec3::splat(v * 2.0);
+                    }
+                }
+                (0x26, 0x61) => {
+                    if let Some(v) = prop_vec3(payload) {
+                        let e = Vec3::new(v.x.abs(), v.y.abs(), v.z.abs());
+                        if e.x > 0.0 || e.y > 0.0 || e.z > 0.0 {
+                            obj.extents = e;
+                            obj.range = (e.length() * 0.5).max(0.5);
+                        }
+                    } else if let Some(v) = prop_f32(payload).filter(|v| *v > 0.0) {
+                        obj.range = v;
+                        obj.extents = Vec3::splat(v * 2.0);
+                    }
+                }
+                // Warp target dungeon/layout name
+                (0x29, 0x63) => {
+                    if let Some(v) = prop_f32(payload).filter(|v| *v > 0.1) {
+                        obj.range = v;
+                    }
+                }
+                (0x29, 0x64) => {
+                    if let Some(s) = prop_utf16le(payload).filter(|s| !s.trim().is_empty()) {
+                        obj.file = Some(s.trim().to_string());
+                    }
+                }
+                // TimeOfDay environment preset
+                (0x59, 0x61) => {
+                    if let Some(t) = tod.as_mut() {
+                        t.fog_near = prop_f32(payload);
+                    }
+                }
+                (0x59, 0x62) => {
+                    if let Some(t) = tod.as_mut() {
+                        t.fog_far = prop_f32(payload);
+                    }
+                }
+                (0x59, 0x63) => {
+                    if let Some(t) = tod.as_mut() {
+                        t.fog_color = prop_rgba3(payload);
+                    }
+                }
+                (0x59, 0x64) => {
+                    if let Some(t) = tod.as_mut() {
+                        t.sun_color = prop_rgba3(payload);
+                    }
+                }
+                (0x59, 0x65) => {
+                    if let Some(t) = tod.as_mut() {
+                        t.sun_dir = prop_vec3(payload)
+                            .filter(|v| v.length_sq() > 1e-4)
+                            .map(|v| v.normalize_or(Vec3::Y));
+                    }
+                }
+                (0x59, 0x66) => {
+                    if let Some(t) = tod.as_mut() {
+                        t.sun_intensity = prop_f32(payload);
+                    }
+                }
+                (0x59, 0x67) => {
+                    if let Some(t) = tod.as_mut() {
+                        t.key_color = prop_rgba3(payload);
+                    }
+                }
+                (0x59, 0x6A) => {
+                    if let Some(t) = tod.as_mut() {
+                        t.ambient_color = prop_rgba3(payload);
+                    }
+                }
+                (0x59, 0x6B) => {
+                    if let Some(t) = tod.as_mut() {
+                        t.ground_color = prop_rgba3(payload);
+                    }
+                }
+                (0x59, 0x6C) => {
+                    if let Some(t) = tod.as_mut() {
+                        t.shadow_color = prop_rgba3(payload);
+                    }
+                }
+                (0x59, 0x76) => {
+                    if let Some(t) = tod.as_mut() {
+                        if let Some(h) = prop_f32(payload) {
+                            t.hour = h;
+                        }
                     }
                 }
                 // Collision / Property Node
@@ -614,7 +822,8 @@ fn parse_bin_object(r: &mut LayoutBin<'_>, limit: usize, depth: usize) -> Result
     obj.kind = match obj_type {
         0x01 => LayoutObjectKind::Group,
         0x02 => LayoutObjectKind::Npc,
-        0x04 => LayoutObjectKind::Unknown("Triggerable".into()),
+        0x04 => LayoutObjectKind::Triggerable,
+        0x05 => LayoutObjectKind::Spawner,
         0x06 => LayoutObjectKind::LayoutLink,
         0x07 => LayoutObjectKind::Particle,
         0x0A => LayoutObjectKind::Model,
@@ -631,8 +840,12 @@ fn parse_bin_object(r: &mut LayoutBin<'_>, limit: usize, depth: usize) -> Result
                 LayoutObjectKind::Collision
             }
         }
+        0x59 => LayoutObjectKind::TimeOfDay,
         other => LayoutObjectKind::Unknown(format!("0x{other:02x}")),
     };
+    if let Some(t) = tod {
+        time_of_day.push(t);
+    }
 
     if r.pos + 4 <= obj_end {
         let extra_size = r.u32(obj_end)? as usize;
@@ -645,7 +858,8 @@ fn parse_bin_object(r: &mut LayoutBin<'_>, limit: usize, depth: usize) -> Result
             if r.pos >= obj_end {
                 break;
             }
-            obj.children.push(parse_bin_object(r, obj_end, depth + 1)?);
+            obj.children
+                .push(parse_bin_object(r, obj_end, depth + 1, time_of_day)?);
         }
     }
     r.pos = obj_end;
@@ -1054,5 +1268,112 @@ mod tests {
         assert!((rp.transform.position - Vec3::new(10.0, 2.5, -4.0)).length() < 1e-4);
         let sp = &scene.objects[0].children[1];
         assert_eq!(sp.kind, LayoutObjectKind::PlayerSpawn);
+    }
+
+    #[test]
+    fn parse_binary_env_decal_trigger_warp_and_spawner() {
+        let f32b = |v: f32| v.to_le_bytes().to_vec();
+        let vec3b = |x: f32, y: f32, z: f32| {
+            let mut b = Vec::with_capacity(12);
+            b.extend_from_slice(&x.to_le_bytes());
+            b.extend_from_slice(&y.to_le_bytes());
+            b.extend_from_slice(&z.to_le_bytes());
+            b
+        };
+        let decal = bin_obj(
+            0x0C,
+            1,
+            "TreeShadow",
+            &[
+                bin_prop(0x61, &utf16_field("MEDIA/LIGHTS/OUTDOOR/SHADOW_TREE.MESH")),
+                bin_prop(0x63, &f32b(1.8)),
+                bin_prop(0x64, &f32b(2.4)),
+                bin_prop(0x65, &f32b(90.0)),
+            ],
+            &[],
+            &[],
+        );
+        let box_trig = bin_obj(
+            0x26,
+            2,
+            "GateBox",
+            &[bin_prop(0x61, &vec3b(4.0, 3.0, 6.0))],
+            &[],
+            &[],
+        );
+        let warp = bin_obj(
+            0x29,
+            3,
+            "ExitWarp",
+            &[bin_prop(0x64, &utf16_field("CrowsPass"))],
+            &[],
+            &[],
+        );
+        let trig = bin_obj(
+            0x04,
+            4,
+            "",
+            &[
+                bin_prop(0x62, &utf16_field("LeaveArea")),
+                bin_prop(0x69, &utf16_field("To Crows Pass")),
+                bin_prop(0x71, &utf16_field("CROWSPASS")),
+            ],
+            &[],
+            &[],
+        );
+        let spawner = bin_obj(
+            0x05,
+            5,
+            "Spawn",
+            &[
+                bin_prop(0x72, &utf16_field("TUNDRA_GOBLINS")),
+                bin_prop(0x7C, &vec3b(3.0, 1.0, 3.0)),
+            ],
+            &[],
+            &[],
+        );
+        let tod_night = bin_obj(0x59, 6, "Night", &[bin_prop(0x76, &f32b(2.0))], &[], &[]);
+        let tod_day = bin_obj(
+            0x59,
+            7,
+            "Day",
+            &[
+                bin_prop(0x61, &f32b(14.0)),
+                bin_prop(0x62, &f32b(48.0)),
+                bin_prop(0x64, &[250, 240, 220, 255]),
+                bin_prop(0x65, &vec3b(40.0, 150.0, -40.0)),
+                bin_prop(0x76, &f32b(13.0)),
+            ],
+            &[],
+            &[],
+        );
+        let objs = [decal, box_trig, warp, trig, spawner, tod_night, tod_day];
+        let mut raw = vec![0x0B, 0x04];
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&(objs.len() as u16).to_le_bytes());
+        for o in objs {
+            raw.extend(o);
+        }
+        let scene = parse_layout_bytes(&raw, "test.layout", None).unwrap();
+        assert!(scene.objects[0].is_shadow_decal);
+        assert!((scene.objects[0].transform.scale.x - 1.8).abs() < 1e-4);
+        assert!((scene.objects[0].transform.scale.z - 2.4).abs() < 1e-4);
+        assert!((scene.objects[1].extents - Vec3::new(4.0, 3.0, 6.0)).length() < 1e-4);
+        assert_eq!(scene.objects[2].kind, LayoutObjectKind::Warp);
+        assert_eq!(scene.objects[2].file.as_deref(), Some("CrowsPass"));
+        assert_eq!(scene.objects[3].kind, LayoutObjectKind::Triggerable);
+        assert_eq!(
+            scene.objects[3].props.get("TARGET").map(String::as_str),
+            Some("CROWSPASS")
+        );
+        assert_eq!(scene.objects[4].kind, LayoutObjectKind::Spawner);
+        assert_eq!(
+            scene.objects[4].props.get("SPAWNCLASS").map(String::as_str),
+            Some("TUNDRA_GOBLINS")
+        );
+        let env = scene.preferred_daytime_env().unwrap();
+        assert_eq!(env.name, "Day");
+        assert_eq!(env.fog_far, Some(48.0));
+        assert!(env.sun_dir.unwrap().y > 0.8);
     }
 }

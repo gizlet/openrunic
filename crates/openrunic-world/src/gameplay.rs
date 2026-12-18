@@ -18,10 +18,95 @@ pub struct SimInput {
     pub click_ground: Option<Vec3>,
     /// Trigger basic melee attack.
     pub attack_pressed: bool,
+    /// Trigger context interact (`A` on gamepad / `F` or `E` on keyboard) when near an NPC/prop.
+    pub interact_pressed: bool,
     /// Camera zoom delta (`+` zoom in, `-` zoom out).
     pub zoom_delta: f32,
     /// Camera orbit deltas `(yaw_rad, pitch_rad)` when dragging or in free-cam.
     pub orbit_delta: [f32; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InteractTarget {
+    Npc {
+        entity: u32,
+        name: String,
+    },
+    Prop {
+        id: u64,
+        label: String,
+        action: String,
+        target: String,
+    },
+}
+
+impl GameWorld {
+    /// Return the closest interactable prop/portal or friendly NPC within interaction range, plus
+    /// a short UI prompt string (e.g. `Enter: Crows Pass`, `Open: Weapon Rack`, `Talk: Commander`).
+    pub fn nearest_interact_prompt(&self) -> Option<(String, InteractTarget)> {
+        let p = self.player()?;
+        if !p.is_alive() {
+            return None;
+        }
+        let pp = p.transform.position;
+        let mut best_prop: Option<(f32, String, InteractTarget)> = None;
+        for it in &self.scene.interactables {
+            if it.used {
+                continue;
+            }
+            let d = pp.distance(it.position);
+            if d <= it.radius.max(2.6) && best_prop.as_ref().is_none_or(|b| d < b.0) {
+                let clean_label = it.label.replace('\n', " ");
+                let title = if clean_label.trim().is_empty() {
+                    if it.target.is_empty() {
+                        it.action.clone()
+                    } else {
+                        it.target.clone()
+                    }
+                } else {
+                    clean_label
+                };
+                let verb = if it.action.eq_ignore_ascii_case("LeaveArea") {
+                    "Enter"
+                } else {
+                    "Open"
+                };
+                best_prop = Some((
+                    d,
+                    format!("{verb}: {title}"),
+                    InteractTarget::Prop {
+                        id: it.id,
+                        label: title,
+                        action: it.action.clone(),
+                        target: it.target.clone(),
+                    },
+                ));
+            }
+        }
+        if let Some((_, prompt, tgt)) = best_prop {
+            return Some((prompt, tgt));
+        }
+        let mut best_npc: Option<(f32, String, InteractTarget)> = None;
+        for e in &self.entities {
+            if e.id == p.id || e.kind != EntityKind::Npc || !e.is_alive() {
+                continue;
+            }
+            let d = pp.distance(e.transform.position);
+            if d <= 2.9 && best_npc.as_ref().is_none_or(|b| d < b.0) {
+                let name = if e.name.trim().is_empty() {
+                    "Villager".to_string()
+                } else {
+                    e.name.clone()
+                };
+                best_npc = Some((
+                    d,
+                    format!("Talk: {name}"),
+                    InteractTarget::Npc { entity: e.id, name },
+                ));
+            }
+        }
+        best_npc.map(|(_, prompt, tgt)| (prompt, tgt))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +121,17 @@ pub enum SimEvent {
     },
     EntityDied {
         entity: u32,
+        name: String,
+    },
+    InteractNpc {
+        entity: u32,
+        name: String,
+    },
+    InteractProp {
+        id: u64,
+        label: String,
+        action: String,
+        target: String,
     },
     WarpEntered {
         name: String,
@@ -45,6 +141,9 @@ pub enum SimEvent {
 
 pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<SimEvent> {
     let mut events = Vec::new();
+    if world.warp_cooldown > 0.0 {
+        world.warp_cooldown = (world.warp_cooldown - dt).max(0.0);
+    }
 
     if input.zoom_delta.abs() > 1e-5 {
         world.camera.zoom(input.zoom_delta);
@@ -66,12 +165,46 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
             right_xz * input.move_axis[0] + fwd_xz * input.move_axis[1] + Vec3::Y * input.fly_y;
         world.camera.target += delta * (speed * dt);
     } else if let Some(pid) = world.player_id {
+        if input.interact_pressed {
+            if let Some((_, target)) = world.nearest_interact_prompt() {
+                match target {
+                    InteractTarget::Npc { entity, name } => {
+                        events.push(SimEvent::InteractNpc { entity, name });
+                    }
+                    InteractTarget::Prop {
+                        id,
+                        label,
+                        action,
+                        target,
+                    } => {
+                        events.push(SimEvent::InteractProp {
+                            id,
+                            label,
+                            action,
+                            target,
+                        });
+                    }
+                }
+            }
+        }
         if let Some(click) = input.click_ground {
             world.move_target = Some(click);
+            if let Some(p) = world.entities.iter().find(|e| e.id == pid) {
+                let dist = p.transform.position.distance(click);
+                if world.collision.has_height_grid() && dist > 2.0 {
+                    world.move_path =
+                        world
+                            .collision
+                            .find_path(p.transform.position, click, p.radius, 384);
+                } else {
+                    world.move_path.clear();
+                }
+            }
         }
         let stick = Vec3::new(input.move_axis[0], 0.0, input.move_axis[1]);
         if stick.length() > 0.12 {
             world.move_target = None;
+            world.move_path.clear();
         }
 
         let mut pending_attack: Option<(u32, Vec3, Vec3, f32, f32)> = None;
@@ -91,6 +224,7 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                     p.attack_cooldown = 0.48;
                     p.attack_hit_applied = false;
                     world.move_target = None;
+                    world.move_path.clear();
                     p.anim.play("Attack", false, 0.08);
                     events.push(SimEvent::AttackSwing { attacker: pid });
                 }
@@ -127,7 +261,24 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                             wish = wish.normalize_or_zero();
                         }
                         if wish.length() <= 0.1 {
-                            if let Some(goal) = world.move_target {
+                            if !world.move_path.is_empty() {
+                                while let Some(&wp) = world.move_path.first() {
+                                    let to = Vec3::new(
+                                        wp.x - p.transform.position.x,
+                                        0.0,
+                                        wp.z - p.transform.position.z,
+                                    );
+                                    if to.length() < 0.42 {
+                                        world.move_path.remove(0);
+                                    } else {
+                                        wish = to.normalize_or_zero();
+                                        break;
+                                    }
+                                }
+                                if world.move_path.is_empty() {
+                                    world.move_target = None;
+                                }
+                            } else if let Some(goal) = world.move_target {
                                 let to = Vec3::new(
                                     goal.x - p.transform.position.x,
                                     0.0,
@@ -153,7 +304,7 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                                 lerp_angle(p.facing_yaw, target_yaw, (dt * 14.0).min(1.0));
                             p.sync_rotation_from_yaw();
                             p.state = EntityState::Move;
-                            p.anim.play("Walk", true, 0.12);
+                            p.anim.play("Run", true, 0.12);
                         } else {
                             p.velocity = Vec3::ZERO;
                             p.state = EntityState::Idle;
@@ -182,15 +333,9 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
             .camera
             .follow(player_pos + Vec3::new(0.0, 0.9, 0.0), dt);
 
-        // Warp proximity stub.
-        for w in &world.scene.warps {
-            if player_pos.distance(w.position) < w.radius {
-                events.push(SimEvent::WarpEntered {
-                    name: w.name.clone(),
-                    target_layout: w.target_layout.clone(),
-                });
-            }
-        }
+        // Note: `.LAYOUT` `0x29` Warp nodes are logic-driven (not passive walk-in bubbles; e.g.
+        // `act1_town` places an `EchoPass` warp node right beside `PlayerStart`), so zone exits are
+        // triggered via explicit `InteractProp` (`[A / F] Enter: ...`) rather than auto-warping.
     }
 
     // Simple monster aggro / wander / melee stub.
@@ -237,6 +382,7 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
 
         let mut goal: Option<Vec3> = None;
         let mut chase = false;
+        e.ai_repath_timer = (e.ai_repath_timer - dt).max(0.0);
         if let Some((_, ppos)) = player_info {
             let d = e.transform.position.distance(ppos);
             if d < 1.65 && e.attack_cooldown <= 0.0 {
@@ -249,9 +395,28 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                 e.attack_hit_applied = false;
                 e.anim.play("Attack", false, 0.1);
                 continue;
-            } else if d < 6.5 {
-                goal = Some(ppos);
+            } else if d < 7.5 {
                 chase = true;
+                if world.collision.has_height_grid() && d > 2.2 && e.ai_repath_timer <= 0.0 {
+                    e.ai_repath_timer = 0.40;
+                    e.ai_path =
+                        world
+                            .collision
+                            .find_path(e.transform.position, ppos, e.radius, 192);
+                }
+                while let Some(&wp) = e.ai_path.first() {
+                    let dd = ((wp.x - e.transform.position.x).powi(2)
+                        + (wp.z - e.transform.position.z).powi(2))
+                    .sqrt();
+                    if dd < 0.45 {
+                        e.ai_path.remove(0);
+                    } else {
+                        break;
+                    }
+                }
+                goal = e.ai_path.first().copied().or(Some(ppos));
+            } else {
+                e.ai_path.clear();
             }
         }
         if goal.is_none() {
@@ -316,6 +481,7 @@ fn apply_melee_arc(
     events: &mut Vec<SimEvent>,
 ) {
     let mut hit_positions = Vec::new();
+    let mut floaters: Vec<(Vec3, String, [f32; 4])> = Vec::new();
     for e in &mut world.entities {
         if e.id == attacker
             || !e.is_alive()
@@ -340,6 +506,16 @@ fn apply_melee_arc(
                 e.hp = (e.hp - damage).max(0.0);
                 e.hit_flash = 1.0;
                 hit_positions.push(e.transform.position + Vec3::new(0.0, 0.9, 0.0));
+                let col = if e.faction == Faction::Player {
+                    [1.0, 0.30, 0.28, 1.0]
+                } else {
+                    [1.0, 0.92, 0.38, 1.0]
+                };
+                floaters.push((
+                    e.transform.position + Vec3::new(0.0, 1.85, 0.0),
+                    format!("-{:.0}", damage.round()),
+                    col,
+                ));
                 events.push(SimEvent::EntityHit {
                     attacker,
                     target: e.id,
@@ -348,13 +524,19 @@ fn apply_melee_arc(
                 if e.hp <= 0.0 {
                     e.state = EntityState::Dead;
                     e.anim.play("Dead", false, 0.15);
-                    events.push(SimEvent::EntityDied { entity: e.id });
+                    events.push(SimEvent::EntityDied {
+                        entity: e.id,
+                        name: e.name.clone(),
+                    });
                 } else if e.state != EntityState::Attack {
                     e.state = EntityState::Hit;
                     e.state_timer = 0.22;
                 }
             }
         }
+    }
+    for (fp, txt, col) in floaters {
+        world.push_floating_text(fp, txt, col);
     }
     for hp in hit_positions {
         world
@@ -410,7 +592,7 @@ mod tests {
             for e in evs {
                 match e {
                     SimEvent::EntityHit { target, .. } if target == foe_id => hit = true,
-                    SimEvent::EntityDied { entity } if entity == foe_id => died = true,
+                    SimEvent::EntityDied { entity, .. } if entity == foe_id => died = true,
                     _ => {}
                 }
             }

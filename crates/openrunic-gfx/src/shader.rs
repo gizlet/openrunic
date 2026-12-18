@@ -52,6 +52,8 @@ pub struct WorldFrameUniforms {
     pub fog_params: [f32; 4],
     pub light_rel_rad: [[f32; 4]; MAX_POINT_LIGHTS],
     pub light_col_int: [[f32; 4]; MAX_POINT_LIGHTS],
+    /// `(player_world - cam_pos).xyz + cutout cylinder radius` (`w <= 0` disables).
+    pub occlude_rel_rad: [f32; 4],
 }
 
 #[repr(C)]
@@ -198,7 +200,7 @@ mod tests {
         assert_eq!(size_of::<ViewProjUniforms>(), 64);
         assert_eq!(
             size_of::<WorldFrameUniforms>(),
-            64 + 8 * 16 + 2 * MAX_POINT_LIGHTS * 16
+            64 + 8 * 16 + 2 * MAX_POINT_LIGHTS * 16 + 16
         );
         assert_eq!(size_of::<WorldDrawUniforms>(), 64 + 4 * 16);
     }

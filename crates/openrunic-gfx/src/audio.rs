@@ -5,7 +5,10 @@
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
+use std::thread;
 
 use game_kit_host::audio::{
     decode_ogg_vorbis, decode_wav_pcm, resample_stereo, AudioClip, AudioMixer, PcmSource,
@@ -109,88 +112,96 @@ impl OggReader {
     }
 }
 
-/// Incremental packet-by-packet Ogg Vorbis BGM source (avoids decoding multi-minute tracks into
-/// 100+ MiB PCM buffers on low-RAM handhelds).
+/// Background-threaded packet-by-packet Ogg Vorbis BGM source so pure-Rust `lewton` decoding
+/// runs off the main render thread (prevents frame stalls and ALSA underruns on Cortex-A35) while
+/// keeping memory bounded to ~64 KiB of queued PCM.
 struct OggStreamSource {
-    backing: OggBacking,
-    reader: OggReader,
-    sample_rate: u32,
-    channels: usize,
+    rx: Receiver<Vec<i16>>,
+    looping: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     pending: Vec<i16>,
     pending_pos: usize,
-    looping: bool,
     finished: bool,
     label: String,
 }
 
 impl OggStreamSource {
     fn open(backing: OggBacking, looping: bool, label: String) -> Option<Self> {
-        let (reader, sample_rate, channels) = OggReader::open(&backing)?;
+        let (mut reader, mut sample_rate, mut channels) = OggReader::open(&backing)?;
+        let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(10);
+        let loop_flag = Arc::new(AtomicBool::new(looping));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let loop_bg = Arc::clone(&loop_flag);
+        let stop_bg = Arc::clone(&stop_flag);
+        let _ = thread::Builder::new()
+            .name("openrunic-ogg".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let pck = match reader.read_packet() {
+                        Some(p) => p,
+                        None => {
+                            if !loop_bg.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let Some((nr, nsr, nch)) = OggReader::open(&backing) else {
+                                break;
+                            };
+                            reader = nr;
+                            sample_rate = nsr;
+                            channels = nch;
+                            match reader.read_packet() {
+                                Some(p) => p,
+                                None => break,
+                            }
+                        }
+                    };
+                    let stereo = if channels == 2 {
+                        pck
+                    } else if channels == 1 {
+                        let mut st = Vec::with_capacity(pck.len() * 2);
+                        for s in pck {
+                            st.push(s);
+                            st.push(s);
+                        }
+                        st
+                    } else {
+                        let frames = pck.len() / channels;
+                        let mut st = Vec::with_capacity(frames * 2);
+                        for f in 0..frames {
+                            let o = f * channels;
+                            st.push(pck[o]);
+                            st.push(pck[o + 1]);
+                        }
+                        st
+                    };
+                    let out = if sample_rate == OUTPUT_SAMPLE_RATE {
+                        stereo
+                    } else {
+                        resample_stereo(&stereo, sample_rate, OUTPUT_SAMPLE_RATE)
+                    };
+                    if out.is_empty() {
+                        continue;
+                    }
+                    if tx.send(out).is_err() {
+                        break;
+                    }
+                }
+            });
         Some(Self {
-            backing,
-            reader,
-            sample_rate,
-            channels,
+            rx,
+            looping: loop_flag,
+            stop: stop_flag,
             pending: Vec::new(),
             pending_pos: 0,
-            looping,
             finished: false,
             label,
         })
     }
+}
 
-    fn refill(&mut self) -> bool {
-        let pck = match self.reader.read_packet() {
-            Some(p) => p,
-            None => {
-                if !self.looping {
-                    self.finished = true;
-                    return false;
-                }
-                let Some((reader, sr, ch)) = OggReader::open(&self.backing) else {
-                    self.finished = true;
-                    return false;
-                };
-                self.reader = reader;
-                self.sample_rate = sr;
-                self.channels = ch;
-                match self.reader.read_packet() {
-                    Some(p) => p,
-                    None => {
-                        self.finished = true;
-                        return false;
-                    }
-                }
-            }
-        };
-
-        let stereo = if self.channels == 2 {
-            pck
-        } else if self.channels == 1 {
-            let mut st = Vec::with_capacity(pck.len() * 2);
-            for s in pck {
-                st.push(s);
-                st.push(s);
-            }
-            st
-        } else {
-            let frames = pck.len() / self.channels;
-            let mut st = Vec::with_capacity(frames * 2);
-            for f in 0..frames {
-                let o = f * self.channels;
-                st.push(pck[o]);
-                st.push(pck[o + 1]);
-            }
-            st
-        };
-
-        self.pending = if self.sample_rate == OUTPUT_SAMPLE_RATE {
-            stereo
-        } else {
-            resample_stereo(&stereo, self.sample_rate, OUTPUT_SAMPLE_RATE)
-        };
-        self.pending_pos = 0;
-        !self.pending.is_empty()
+impl Drop for OggStreamSource {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -202,8 +213,18 @@ impl PcmSource for OggStreamSource {
         let target = out.len() & !1;
         let mut written = 0usize;
         while written < target {
-            if self.pending_pos >= self.pending.len() && !self.refill() {
-                break;
+            if self.pending_pos >= self.pending.len() {
+                match self.rx.try_recv() {
+                    Ok(chunk) => {
+                        self.pending = chunk;
+                        self.pending_pos = 0;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.finished = true;
+                        break;
+                    }
+                }
             }
             let avail = (self.pending.len() - self.pending_pos).min(target - written);
             out[written..written + avail]
@@ -223,7 +244,7 @@ impl PcmSource for OggStreamSource {
     }
 
     fn set_looping(&mut self, looping: bool) {
-        self.looping = looping;
+        self.looping.store(looping, Ordering::Relaxed);
     }
 }
 
