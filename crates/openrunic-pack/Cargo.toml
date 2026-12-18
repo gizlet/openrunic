@@ -1,0 +1,11 @@
+[package]
+name = "openrunic-pack"
+description = "Offline handheld asset optimizer for openrunic (ETC2 mip-chained textures, welded/QEM-decimated meshes, binary index)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+game-kit-pack.workspace = true
+openrunic-formats.workspace = true

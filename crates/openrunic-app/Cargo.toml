@@ -1,0 +1,23 @@
+[package]
+name = "openrunic-app"
+description = "CLI entrypoint and runtime loop for the openrunic isometric ARPG engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "openrunic"
+path = "src/main.rs"
+
+[features]
+default = []
+evdev = ["game-kit-host/evdev"]
+
+[dependencies]
+game-kit-gfx.workspace = true
+game-kit-host.workspace = true
+openrunic-formats.workspace = true
+openrunic-pack.workspace = true
+openrunic-world.workspace = true
+openrunic-gfx.workspace = true

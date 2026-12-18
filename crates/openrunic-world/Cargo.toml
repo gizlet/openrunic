@@ -1,0 +1,10 @@
+[package]
+name = "openrunic-world"
+description = "Pure-CPU isometric ARPG world simulation, scene batching, collision, entities, particles, logic/timelines, and procedural demo courtyard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+openrunic-formats.workspace = true

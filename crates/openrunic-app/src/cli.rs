@@ -1,0 +1,339 @@
+//! Zero-dependency CLI argument parser for `openrunic`.
+
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub enum Command {
+    Run(Box<RunArgs>),
+    Inspect(InspectArgs),
+    Pack(PackArgs),
+    Help,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunArgs {
+    pub data: Option<PathBuf>,
+    pub demo_scene: bool,
+    pub layout: Option<String>,
+    pub levelset: Option<String>,
+    pub seed: u64,
+    pub mesh: Option<String>,
+    pub unit: Option<String>,
+    pub anim: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub render_scale: f32,
+    pub max_tex: u32,
+    pub compact_tex: bool,
+    pub free_cam: bool,
+    pub no_audio: bool,
+    pub no_hud: bool,
+    pub screenshot: Option<PathBuf>,
+    pub frames: Option<u64>,
+    pub bench: bool,
+}
+
+impl Default for RunArgs {
+    fn default() -> Self {
+        Self {
+            data: None,
+            demo_scene: false,
+            layout: None,
+            levelset: None,
+            seed: 42,
+            mesh: None,
+            unit: None,
+            anim: None,
+            width: 1280,
+            height: 720,
+            render_scale: 1.0,
+            max_tex: 512,
+            compact_tex: true,
+            free_cam: false,
+            no_audio: false,
+            no_hud: false,
+            screenshot: None,
+            frames: None,
+            bench: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InspectArgs {
+    pub data: PathBuf,
+    pub filter: Option<String>,
+    pub extract: Option<String>,
+    pub out: Option<PathBuf>,
+    pub dump_dat: Option<String>,
+    pub list_layouts: bool,
+    pub list_meshes: bool,
+    pub list_units: bool,
+    pub stats: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PackArgs {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub max_tex: u32,
+    pub lod_ratio: f32,
+    pub max_textures: Option<usize>,
+}
+
+impl Default for PackArgs {
+    fn default() -> Self {
+        Self {
+            input: PathBuf::new(),
+            output: PathBuf::new(),
+            max_tex: 256,
+            lod_ratio: 0.65,
+            max_textures: None,
+        }
+    }
+}
+
+pub const USAGE: &str = "\
+openrunic — Clean-room pure-Rust isometric ARPG engine for Runic/OGRE formats
+
+USAGE:
+  openrunic --demo-scene [OPTIONS]
+  openrunic --data <DIR> [--layout <PATH> | --levelset <PATH> [--seed <N>] | --mesh <PATH> | --unit <PATH>] [OPTIONS]
+  openrunic inspect --data <DIR> [--stats] [--filter <SUBSTR>] [--list-layouts] [--list-meshes] [--list-units] [--dump-dat <PATH>] [--extract <PATH> --out <FILE>]
+  openrunic pack --input <DIR> --output <OUT> [--max-tex 256] [--lod-ratio 0.65] [--max-textures <N>]
+
+RUN OPTIONS:
+  --demo-scene            Launch built-in zero-asset procedural courtyard showcase
+  --data <DIR>            Game data directory (PAKS/*.PAK, *.zip, MODS/, MEDIA/, TRANSLATIONS/)
+  --layout <PATH>         VFS path to a .LAYOUT file to load
+  --levelset <PATH>       VFS path to a .LEVELSET/.RULESET dungeon file to stitch
+  --seed <N>              Deterministic RNG seed for --levelset (default: 42)
+  --mesh <PATH>           Preview a single OGRE .MESH on an auto-framed turntable
+  --unit <PATH>           Preview a unit .DAT template (with BASEFILE inheritance)
+  --anim <NAME>           Animation clip name to play on previewed mesh/unit
+  --width <W>             Window / screenshot width (default: 1280)
+  --height <H>            Window / screenshot height (default: 720)
+  --render-scale <S>      3D render resolution scale 0.5..=1.0 (default: 1.0)
+  --max-tex <D>           Maximum texture dimension in pixels (default: 512)
+  --no-compact-tex        Disable RGB565 compaction for opaque textures
+  --free-cam              Start in free orbit/fly camera mode
+  --no-audio              Disable audio output
+  --no-hud                Hide HUD overlay and minimap
+  --screenshot <OUT.ppm>  Render offscreen and write a binary P6 PPM screenshot
+  --frames <N>            Exit automatically after N frames
+  --bench                 Print per-second frame timing telemetry
+
+ENV:
+  GAME_KIT_GFX_BACKEND    gl | vk | vk_or_gl (default: gl)
+";
+
+pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Command, String> {
+    let args: Vec<String> = iter.into_iter().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        return Ok(Command::Help);
+    }
+    match args[0].as_str() {
+        "inspect" => parse_inspect(&args[1..]).map(Command::Inspect),
+        "pack" => parse_pack(&args[1..]).map(Command::Pack),
+        _ => parse_run(&args).map(|r| Command::Run(Box::new(r))),
+    }
+}
+
+fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_run(args: &[String]) -> Result<RunArgs, String> {
+    let mut out = RunArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--demo-scene" => out.demo_scene = true,
+            "--data" => out.data = Some(PathBuf::from(next_val(args, &mut i, "--data")?)),
+            "--layout" => out.layout = Some(next_val(args, &mut i, "--layout")?.to_string()),
+            "--levelset" => out.levelset = Some(next_val(args, &mut i, "--levelset")?.to_string()),
+            "--seed" => {
+                out.seed = next_val(args, &mut i, "--seed")?
+                    .parse()
+                    .map_err(|_| "invalid --seed")?;
+            }
+            "--mesh" => out.mesh = Some(next_val(args, &mut i, "--mesh")?.to_string()),
+            "--unit" => out.unit = Some(next_val(args, &mut i, "--unit")?.to_string()),
+            "--anim" => out.anim = Some(next_val(args, &mut i, "--anim")?.to_string()),
+            "--width" => {
+                out.width = next_val(args, &mut i, "--width")?
+                    .parse()
+                    .map_err(|_| "invalid --width")?;
+            }
+            "--height" => {
+                out.height = next_val(args, &mut i, "--height")?
+                    .parse()
+                    .map_err(|_| "invalid --height")?;
+            }
+            "--render-scale" => {
+                out.render_scale = next_val(args, &mut i, "--render-scale")?
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --render-scale")?
+                    .clamp(0.5, 1.0);
+            }
+            "--max-tex" => {
+                out.max_tex = next_val(args, &mut i, "--max-tex")?
+                    .parse()
+                    .map_err(|_| "invalid --max-tex")?;
+            }
+            "--no-compact-tex" => out.compact_tex = false,
+            "--free-cam" => out.free_cam = true,
+            "--no-audio" => out.no_audio = true,
+            "--no-hud" => out.no_hud = true,
+            "--screenshot" => {
+                out.screenshot = Some(PathBuf::from(next_val(args, &mut i, "--screenshot")?));
+            }
+            "--frames" => {
+                out.frames = Some(
+                    next_val(args, &mut i, "--frames")?
+                        .parse()
+                        .map_err(|_| "invalid --frames")?,
+                );
+            }
+            "--bench" => out.bench = true,
+            other => return Err(format!("unknown argument: {other}\n\n{USAGE}")),
+        }
+        i += 1;
+    }
+    if !out.demo_scene && out.data.is_none() {
+        return Err("specify either --demo-scene or --data <DIR>".into());
+    }
+    Ok(out)
+}
+
+fn parse_inspect(args: &[String]) -> Result<InspectArgs, String> {
+    let mut out = InspectArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data" => out.data = PathBuf::from(next_val(args, &mut i, "--data")?),
+            "--filter" => out.filter = Some(next_val(args, &mut i, "--filter")?.to_string()),
+            "--extract" => out.extract = Some(next_val(args, &mut i, "--extract")?.to_string()),
+            "--out" => out.out = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            "--dump-dat" => out.dump_dat = Some(next_val(args, &mut i, "--dump-dat")?.to_string()),
+            "--list-layouts" => out.list_layouts = true,
+            "--list-meshes" => out.list_meshes = true,
+            "--list-units" => out.list_units = true,
+            "--stats" => out.stats = true,
+            other => return Err(format!("unknown inspect argument: {other}")),
+        }
+        i += 1;
+    }
+    if out.data.as_os_str().is_empty() {
+        return Err("inspect requires --data <DIR>".into());
+    }
+    Ok(out)
+}
+
+fn parse_pack(args: &[String]) -> Result<PackArgs, String> {
+    let mut out = PackArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => out.input = PathBuf::from(next_val(args, &mut i, "--input")?),
+            "--output" => out.output = PathBuf::from(next_val(args, &mut i, "--output")?),
+            "--max-tex" => {
+                out.max_tex = next_val(args, &mut i, "--max-tex")?
+                    .parse()
+                    .map_err(|_| "invalid --max-tex")?;
+            }
+            "--lod-ratio" => {
+                out.lod_ratio = next_val(args, &mut i, "--lod-ratio")?
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --lod-ratio")?
+                    .clamp(0.15, 1.0);
+            }
+            "--max-textures" => {
+                out.max_textures = Some(
+                    next_val(args, &mut i, "--max-textures")?
+                        .parse()
+                        .map_err(|_| "invalid --max-textures")?,
+                );
+            }
+            other => return Err(format!("unknown pack argument: {other}")),
+        }
+        i += 1;
+    }
+    if out.input.as_os_str().is_empty() || out.output.as_os_str().is_empty() {
+        return Err("pack requires --input <DIR> and --output <OUT>".into());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(list: &[&str]) -> Vec<String> {
+        list.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn cli_parses_run_inspect_and_pack() {
+        match parse_args(s(&[
+            "openrunic",
+            "--demo-scene",
+            "--width",
+            "640",
+            "--height",
+            "360",
+            "--render-scale",
+            "0.75",
+            "--free-cam",
+            "--frames",
+            "4",
+        ]))
+        .unwrap()
+        {
+            Command::Run(r) => {
+                assert!(r.demo_scene && r.free_cam);
+                assert_eq!((r.width, r.height, r.frames), (640, 360, Some(4)));
+                assert!((r.render_scale - 0.75).abs() < 1e-5);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_args(s(&[
+            "openrunic",
+            "inspect",
+            "--data",
+            "d",
+            "--stats",
+            "--list-meshes",
+        ]))
+        .unwrap()
+        {
+            Command::Inspect(i) => assert!(i.stats && i.list_meshes),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_args(s(&[
+            "openrunic",
+            "pack",
+            "--input",
+            "in",
+            "--output",
+            "out",
+            "--max-tex",
+            "128",
+            "--lod-ratio",
+            "0.5",
+        ]))
+        .unwrap()
+        {
+            Command::Pack(p) => {
+                assert_eq!(p.max_tex, 128);
+                assert!((p.lod_ratio - 0.5).abs() < 1e-5);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}

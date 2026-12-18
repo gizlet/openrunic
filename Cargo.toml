@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/openrunic-formats",
+    "crates/openrunic-pack",
+    "crates/openrunic-world",
+    "crates/openrunic-gfx",
+    "crates/openrunic-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/gizlet/openrunic"
+
+[workspace.dependencies]
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+png = { version = "0.17", default-features = false }
+game-kit-pack = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1" }
+game-kit-host = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false, features = ["sdl", "input", "font", "audio"] }
+game-kit-gfx = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false, features = ["gl", "vk", "sdl", "font"] }
+openrunic-formats = { path = "crates/openrunic-formats" }
+openrunic-pack = { path = "crates/openrunic-pack" }
+openrunic-world = { path = "crates/openrunic-world" }
+openrunic-gfx = { path = "crates/openrunic-gfx" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,352 @@
+//! Static world geometry batching, lighting, environment state, and spawn/warp records.
+
+use std::collections::HashMap;
+
+use openrunic_formats::layout::{LayoutObjectKind, LayoutScene};
+use openrunic_formats::math::{Aabb, Mat4, Transform, Vec3};
+use openrunic_formats::ogre_material::{AddressMode, BlendMode, CullHardware, OgreMaterial};
+use openrunic_formats::ogre_mesh::{OgreMesh, OgreVertex};
+
+pub const CHUNK_SIZE: f32 = 16.0;
+
+#[derive(Clone, Debug)]
+pub struct SceneMaterial {
+    pub name: String,
+    pub texture: Option<String>,
+    pub blend: BlendMode,
+    pub alpha_rejection: f32,
+    pub cull: CullHardware,
+    pub depth_write: bool,
+    pub depth_check: bool,
+    pub unlit: bool,
+    pub diffuse: [f32; 4],
+    pub emissive: [f32; 3],
+    pub rim_strength: f32,
+    pub scroll_anim: [f32; 2],
+    pub address_u: AddressMode,
+    pub address_v: AddressMode,
+}
+
+impl Default for SceneMaterial {
+    fn default() -> Self {
+        Self {
+            name: "default".into(),
+            texture: None,
+            blend: BlendMode::Opaque,
+            alpha_rejection: 0.0,
+            cull: CullHardware::Clockwise,
+            depth_write: true,
+            depth_check: true,
+            unlit: false,
+            diffuse: [1.0; 4],
+            emissive: [0.0; 3],
+            rim_strength: 0.0,
+            scroll_anim: [0.0; 2],
+            address_u: AddressMode::Wrap,
+            address_v: AddressMode::Wrap,
+        }
+    }
+}
+
+impl From<&OgreMaterial> for SceneMaterial {
+    fn from(m: &OgreMaterial) -> Self {
+        let p = &m.pass;
+        Self {
+            name: m.name.clone(),
+            texture: p.texture.clone(),
+            blend: p.blend,
+            alpha_rejection: p.alpha_rejection,
+            cull: p.cull,
+            depth_write: p.depth_write,
+            depth_check: p.depth_check,
+            unlit: !p.lighting,
+            diffuse: p.diffuse,
+            emissive: p.emissive,
+            rim_strength: 0.0,
+            scroll_anim: p.scroll_anim,
+            address_u: p.address_u,
+            address_v: p.address_v,
+        }
+    }
+}
+
+/// Chunked, material-batched static geometry ready for frustum culling and single-draw submission.
+#[derive(Clone, Debug)]
+pub struct StaticBatch {
+    pub id: u64,
+    pub chunk: [i32; 2],
+    pub material_key: String,
+    pub vertices: Vec<OgreVertex>,
+    pub indices: Vec<u32>,
+    pub bounds: Aabb,
+}
+
+#[derive(Clone, Debug)]
+pub struct PointLight {
+    pub position: Vec3,
+    pub color: [f32; 3],
+    pub radius: f32,
+    pub base_intensity: f32,
+    pub intensity: f32,
+    pub flicker_amp: f32,
+    pub flicker_speed: f32,
+    pub phase: f32,
+}
+
+impl PointLight {
+    pub fn steady(position: Vec3, color: [f32; 3], radius: f32, intensity: f32) -> Self {
+        Self {
+            position,
+            color,
+            radius,
+            base_intensity: intensity,
+            intensity,
+            flicker_amp: 0.0,
+            flicker_speed: 0.0,
+            phase: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EnvironmentState {
+    pub sun_dir: Vec3,
+    pub sun_color: [f32; 3],
+    pub ambient_color: [f32; 3],
+    pub sky_color: [f32; 3],
+    pub ground_color: [f32; 3],
+    pub sky_top: [f32; 3],
+    pub sky_horizon: [f32; 3],
+    pub fog_color: [f32; 3],
+    pub fog_near: f32,
+    pub fog_far: f32,
+}
+
+impl Default for EnvironmentState {
+    fn default() -> Self {
+        Self {
+            sun_dir: Vec3::new(0.45, 0.78, 0.42).normalize_or(Vec3::Y),
+            sun_color: [1.0, 0.90, 0.76],
+            ambient_color: [0.58, 0.62, 0.78],
+            sky_color: [0.52, 0.64, 0.92],
+            ground_color: [0.34, 0.28, 0.26],
+            sky_top: [0.06, 0.08, 0.16],
+            sky_horizon: [0.16, 0.19, 0.30],
+            fog_color: [0.12, 0.14, 0.22],
+            fog_near: 26.0,
+            fog_far: 64.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SpawnPoint {
+    pub name: String,
+    pub transform: Transform,
+}
+
+#[derive(Clone, Debug)]
+pub struct WarpZone {
+    pub name: String,
+    pub position: Vec3,
+    pub radius: f32,
+    pub target_layout: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WorldScene {
+    pub name: String,
+    pub env: EnvironmentState,
+    pub materials: HashMap<String, SceneMaterial>,
+    pub static_batches: Vec<StaticBatch>,
+    pub point_lights: Vec<PointLight>,
+    pub spawns: Vec<SpawnPoint>,
+    pub warps: Vec<WarpZone>,
+    pub bounds: Aabb,
+    batch_lookup: HashMap<([i32; 2], String), usize>,
+    next_batch_id: u64,
+}
+
+/// References extracted from a `.LAYOUT` for deferred mesh/unit loading.
+pub type LayoutRefs = (
+    Vec<(Transform, String)>,
+    Vec<(Transform, String, LayoutObjectKind)>,
+);
+
+impl WorldScene {
+    pub fn add_material(&mut self, mat: SceneMaterial) {
+        self.materials.insert(mat.name.to_ascii_lowercase(), mat);
+    }
+
+    pub fn material(&self, key: &str) -> Option<&SceneMaterial> {
+        self.materials.get(&key.to_ascii_lowercase())
+    }
+
+    /// Append a static triangle mesh transformed by `world` into chunked `(chunk_xz, material)` batches.
+    pub fn push_static_geometry(
+        &mut self,
+        material_key: &str,
+        vertices: &[OgreVertex],
+        indices: &[u32],
+        world: &Mat4,
+    ) {
+        if vertices.is_empty() || indices.is_empty() {
+            return;
+        }
+        let mkey = material_key.to_ascii_lowercase();
+        let mut center = Vec3::ZERO;
+        for v in vertices {
+            center += world.transform_point(Vec3::from_array(v.pos));
+        }
+        center = center / (vertices.len() as f32);
+        let chunk = [
+            (center.x / CHUNK_SIZE).floor() as i32,
+            (center.z / CHUNK_SIZE).floor() as i32,
+        ];
+
+        let idx = if let Some(&existing) = self.batch_lookup.get(&(chunk, mkey.clone())) {
+            existing
+        } else {
+            self.next_batch_id += 1;
+            let id = self.next_batch_id;
+            let bi = self.static_batches.len();
+            self.static_batches.push(StaticBatch {
+                id,
+                chunk,
+                material_key: mkey.clone(),
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                bounds: Aabb::EMPTY,
+            });
+            self.batch_lookup.insert((chunk, mkey), bi);
+            bi
+        };
+
+        let batch = &mut self.static_batches[idx];
+        let base = batch.vertices.len() as u32;
+        batch.vertices.reserve(vertices.len());
+        for v in vertices {
+            let wp = world.transform_point(Vec3::from_array(v.pos));
+            let wn = world
+                .transform_vector(Vec3::from_array(v.normal))
+                .normalize_or(Vec3::Y);
+            batch.bounds.expand(wp);
+            self.bounds.expand(wp);
+            batch.vertices.push(OgreVertex {
+                pos: wp.to_array(),
+                normal: wn.to_array(),
+                uv: v.uv,
+                color: v.color,
+                tangent: v.tangent,
+                joints: [0; 4],
+                weights: [0.0; 4],
+            });
+        }
+        batch.indices.reserve(indices.len());
+        for &i in indices {
+            batch.indices.push(base + i);
+        }
+    }
+
+    pub fn push_static_ogre_mesh(&mut self, mesh: &OgreMesh, world: &Mat4) {
+        for (si, sm) in mesh.submeshes.iter().enumerate() {
+            let verts = mesh.submesh_vertices(si);
+            let mat = if sm.material.is_empty() {
+                "default"
+            } else {
+                sm.material.as_str()
+            };
+            self.push_static_geometry(mat, verts, &sm.indices, world);
+        }
+    }
+
+    /// Return up to `max_count` nearest active point lights relative to `focus`.
+    pub fn nearest_lights(&self, focus: Vec3, max_count: usize) -> Vec<&PointLight> {
+        let mut ranked: Vec<(f32, &PointLight)> = self
+            .point_lights
+            .iter()
+            .filter(|l| l.intensity > 1e-4 && l.radius > 1e-3)
+            .map(|l| {
+                let d2 = l.position.distance_sq(focus);
+                let score = d2 / (l.radius * l.radius).max(1.0);
+                (score, l)
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ranked.into_iter().take(max_count).map(|(_, l)| l).collect()
+    }
+
+    /// Populate environment, lights, spawns, and warps from a parsed `.LAYOUT` scene.
+    /// Static meshes are returned via `mesh_instances` so the caller can load them from VFS/pack.
+    pub fn ingest_layout_metadata(&mut self, layout: &LayoutScene) -> LayoutRefs {
+        self.name = layout.source_path.clone();
+        if let Some(a) = layout.ambient_color {
+            self.env.ambient_color = a;
+        }
+        if let Some(f) = layout.fog_color {
+            self.env.fog_color = f;
+        }
+        if let Some(n) = layout.fog_near {
+            self.env.fog_near = n;
+        }
+        if let Some(f) = layout.fog_far {
+            self.env.fog_far = f;
+        }
+
+        let mut static_meshes = Vec::new();
+        let mut actors = Vec::new();
+        for (world, obj) in layout.flatten_enabled() {
+            match obj.kind {
+                LayoutObjectKind::RoomPiece | LayoutObjectKind::Model => {
+                    if let Some(m) = obj.mesh.as_ref().or(obj.file.as_ref()) {
+                        if m.ends_with(".mesh") {
+                            static_meshes.push((world, m.clone()));
+                        }
+                    }
+                }
+                LayoutObjectKind::PointLight => {
+                    self.point_lights.push(PointLight {
+                        position: world.position,
+                        color: [obj.color[0], obj.color[1], obj.color[2]],
+                        radius: obj.range.max(1.0),
+                        base_intensity: obj.intensity.max(0.1),
+                        intensity: obj.intensity.max(0.1),
+                        flicker_amp: 0.0,
+                        flicker_speed: 0.0,
+                        phase: (obj.id & 0xFF) as f32 * 0.13,
+                    });
+                }
+                LayoutObjectKind::DirectionalLight => {
+                    let dir = world.rotation.rotate_vec3(Vec3::new(0.0, -1.0, -1.0));
+                    self.env.sun_dir = (-dir).normalize_or(Vec3::Y);
+                    self.env.sun_color = [
+                        obj.color[0] * obj.intensity,
+                        obj.color[1] * obj.intensity,
+                        obj.color[2] * obj.intensity,
+                    ];
+                }
+                LayoutObjectKind::PlayerSpawn => {
+                    self.spawns.push(SpawnPoint {
+                        name: obj.name.clone(),
+                        transform: world,
+                    });
+                }
+                LayoutObjectKind::Warp => {
+                    self.warps.push(WarpZone {
+                        name: obj.name.clone(),
+                        position: world.position,
+                        radius: obj.range.max(1.5),
+                        target_layout: obj.file.clone().unwrap_or_default(),
+                    });
+                }
+                LayoutObjectKind::Monster | LayoutObjectKind::Npc => {
+                    if let Some(f) = &obj.file {
+                        actors.push((world, f.clone(), obj.kind.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (static_meshes, actors)
+    }
+}
