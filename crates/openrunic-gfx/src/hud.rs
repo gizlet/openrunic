@@ -264,7 +264,7 @@ pub fn build_arpg_hud(
         stats.backend_tag, stats.fps, stats.draw_calls, stats.triangles
     );
     let vram_mb = stats.vram_bytes as f32 / (1024.0 * 1024.0);
-    let line2 = format!("VRAM {:.1} MiB | WASD / Click / Space", vram_mb);
+    let line2 = format!("VRAM {:.1} MiB | Start:Menu Sel:Bag", vram_mb);
     let text_w = atlas
         .measure_text(&line1, 0.72 * s)
         .max(atlas.measure_text(&line2, 0.68 * s));
@@ -411,7 +411,7 @@ pub fn build_arpg_hud(
         );
 
         let slots = [
-            ("LMB", [0.85, 0.62, 0.22, 0.9]),
+            ("A/X", [0.85, 0.62, 0.22, 0.9]),
             ("1", [0.22, 0.68, 0.92, 0.85]),
             ("2", [0.88, 0.34, 0.18, 0.85]),
             ("3", [0.58, 0.36, 0.92, 0.85]),

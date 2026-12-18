@@ -131,7 +131,6 @@ impl LoaderState {
 }
 
 /// Starter class archetype for character creation and M1-D UI.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct HeroClass {
     pub id: u8,
@@ -226,7 +225,6 @@ pub fn hero_class(id: u8) -> &'static HeroClass {
 }
 
 /// Curated quick-jump destinations for testing and M1-D zone selector.
-#[allow(dead_code)]
 pub const QUICK_ZONES: &[(&str, &str)] = &[
     (
         "Estherian Enclave (Act 1 Town)",

@@ -1,5 +1,4 @@
 //! Zero-dependency versioned JSON save/load stored under `$GIZLET_SAVE_DIR/openrunic_save.json`.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::fs;

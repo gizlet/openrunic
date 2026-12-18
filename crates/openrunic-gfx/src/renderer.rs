@@ -34,12 +34,13 @@ use openrunic_pack::PackedDataset;
 use openrunic_world::scene::{SceneMaterial, StaticBatch, StaticVertex};
 use openrunic_world::GameWorld;
 
-use crate::hud::{build_arpg_hud, HudBatch};
+use crate::hud::HudBatch;
 use crate::shader::{
     self, BlitUniforms, HudUniforms, QuadVertex, SkyUniforms, ViewProjUniforms, WorldDrawUniforms,
     WorldFrameUniforms, WorldVertex, HUD_VERTEX_LAYOUT, MAX_POINT_LIGHTS, QUAD_VERTEX_LAYOUT,
     WORLD_VERTEX_LAYOUT,
 };
+use crate::ui::{build_ui_frame, UiOverlay};
 
 #[derive(Clone, Debug)]
 pub struct RendererConfig {
@@ -1070,6 +1071,27 @@ impl Renderer {
         fps: f32,
         show_hud: bool,
     ) -> Result<FrameStats, String> {
+        self.render_to_target_with_ui(
+            gpu, target, width, height, world, vfs, pack, fps, show_hud, None,
+        )
+    }
+
+    /// Render one frame into `target` with an optional M1-D UI overlay (menus, overhead HP bars,
+    /// floating damage numbers, interact prompts, and toasts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_target_with_ui(
+        &mut self,
+        gpu: &mut GfxDevice,
+        target: Option<RenderTargetId>,
+        width: u32,
+        height: u32,
+        world: &GameWorld,
+        vfs: Option<&Vfs>,
+        pack: Option<&PackedDataset>,
+        fps: f32,
+        show_hud: bool,
+        ui: Option<&UiOverlay<'_>>,
+    ) -> Result<FrameStats, String> {
         self.frame_index += 1;
         let t_prep = Instant::now();
         let w = width.max(1);
@@ -1593,16 +1615,20 @@ impl Renderer {
             culled_batches,
         };
 
-        // Build HUD & upload dirty font-atlas rows BEFORE begin_pass!
-        if show_hud {
+        // Build HUD / UI overlays & upload dirty font-atlas rows BEFORE begin_pass!
+        let draw_overlay = show_hud || ui.is_some();
+        if draw_overlay {
             self.font_atlas.begin_frame();
-            build_arpg_hud(
+            build_ui_frame(
                 &mut self.hud_batch,
                 &mut self.font_atlas,
                 w as f32,
                 h as f32,
+                &vp,
+                cam_eye,
                 world,
                 &stats,
+                ui,
             );
             upload_font_atlas_dirty(gpu, &mut self.font_atlas, self.font_tex);
             if !self.hud_batch.vertices.is_empty() {
@@ -1652,7 +1678,7 @@ impl Renderer {
                     ..Default::default()
                 });
                 pass.draw(0, 3, 1);
-                if show_hud {
+                if draw_overlay {
                     self.record_hud(&mut pass, &hud_u);
                 }
             }
@@ -1661,7 +1687,7 @@ impl Renderer {
             pass.set_viewport(0, 0, w as i32, h as i32);
             pass.set_scissor(0, 0, w as i32, h as i32);
             self.record_scene_pass(&mut pass, &sky_u, &frame_u, &vp_u);
-            if show_hud {
+            if draw_overlay {
                 self.record_hud(&mut pass, &hud_u);
             }
         }
@@ -1785,6 +1811,25 @@ impl Renderer {
         show_hud: bool,
         out_path: P,
     ) -> Result<FrameStats, String> {
+        self.render_to_ppm_with_ui(
+            gpu, width, height, world, vfs, pack, fps, show_hud, None, out_path,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_ppm_with_ui<P: AsRef<Path>>(
+        &mut self,
+        gpu: &mut GfxDevice,
+        width: u32,
+        height: u32,
+        world: &GameWorld,
+        vfs: Option<&Vfs>,
+        pack: Option<&PackedDataset>,
+        fps: f32,
+        show_hud: bool,
+        ui: Option<&UiOverlay<'_>>,
+        out_path: P,
+    ) -> Result<FrameStats, String> {
         let rt = Self::ensure_rt(
             &mut self.offscreen_rt,
             gpu,
@@ -1792,7 +1837,7 @@ impl Renderer {
             height,
             "offscreen_ppm_rt",
         )?;
-        let stats = self.render_to_target(
+        let stats = self.render_to_target_with_ui(
             gpu,
             Some(rt),
             width,
@@ -1802,6 +1847,7 @@ impl Renderer {
             pack,
             fps,
             show_hud,
+            ui,
         )?;
         gpu.commit();
         gpu.save_target_ppm(rt, width, height, out_path)?;

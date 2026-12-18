@@ -13,9 +13,10 @@ use std::time::Instant;
 use game_kit_gfx::{BackendPreference, GfxDevice, SamplerDesc};
 use game_kit_host::input::{Button, InputHost};
 use game_kit_host::sdl::{
-    SdlEvent, SdlWindow, WindowConfig, SCANCODE_A, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E,
-    SCANCODE_ESCAPE, SCANCODE_F, SCANCODE_LEFT, SCANCODE_Q, SCANCODE_RIGHT, SCANCODE_S,
-    SCANCODE_SPACE, SCANCODE_UP, SCANCODE_W,
+    SdlEvent, SdlWindow, WindowConfig, SCANCODE_A, SCANCODE_BACKSPACE, SCANCODE_D, SCANCODE_DOWN,
+    SCANCODE_E, SCANCODE_ESCAPE, SCANCODE_F, SCANCODE_I, SCANCODE_LEFT, SCANCODE_Q,
+    SCANCODE_RETURN, SCANCODE_RIGHT, SCANCODE_S, SCANCODE_SPACE, SCANCODE_TAB, SCANCODE_UP,
+    SCANCODE_W,
 };
 use openrunic_formats::dat::{self, HashDict};
 use openrunic_formats::layout;
@@ -27,6 +28,7 @@ use openrunic_formats::texture;
 use openrunic_formats::vfs::{resolve_game_root, Vfs};
 use openrunic_gfx::audio::AudioEngine;
 use openrunic_gfx::renderer::{Renderer, RendererConfig};
+use openrunic_gfx::ui::{ClassCard, UiOverlay, UiScreen};
 use openrunic_pack::{pack_dataset, PackConfig, PackedDataset};
 use openrunic_world::demo_scene::{build_demo_textures, build_demo_world, TEX_RUNE_DAIS};
 use openrunic_world::gameplay::{SimEvent, SimInput};
@@ -501,7 +503,6 @@ fn resolve_save_dir(args: &RunArgs) -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
-#[allow(dead_code)]
 fn apply_save_to_world(world: &mut GameWorld, save: &SaveData) {
     world.profile.name = save.name.clone();
     world.profile.level = save.level.max(1);
@@ -527,10 +528,50 @@ fn apply_save_to_world(world: &mut GameWorld, save: &SaveData) {
     world.camera.target = grounded + Vec3::new(0.0, 1.1, 0.0);
 }
 
-#[allow(dead_code)]
 fn save_game_to_dir(world: &GameWorld, dir: &Path) -> Result<PathBuf, String> {
     let data = build_save_data(world);
     data.save(dir)
+}
+
+#[derive(Clone, Debug)]
+enum AppScreen {
+    MainMenu { cursor: usize },
+    ClassSelect { cursor: usize },
+    ZoneSelect { cursor: usize, from_pause: bool },
+    Playing,
+    Paused { cursor: usize, show_controls: bool },
+    Inventory { cursor: usize },
+    NpcDialog { speaker: String, body: String },
+}
+
+#[derive(Default)]
+struct NavInput {
+    up: bool,
+    down: bool,
+    left: bool,
+    right: bool,
+    confirm: bool,
+    cancel: bool,
+    pause: bool,
+    bag: bool,
+}
+
+fn npc_greeting(speaker: &str) -> String {
+    let lower = speaker.to_ascii_lowercase();
+    if lower.contains("commander") || lower.contains("vale") {
+        "The roads beyond the Enclave grow colder by the hour. Keep your blade ready, traveler."
+    } else if lower.contains("regent") || lower.contains("eldrayn") {
+        "The Estherian Guardians watch over this valley. Seek the shrine when you are prepared."
+    } else if lower.contains("smith") || lower.contains("vendor") || lower.contains("merchant") {
+        "Fine steel and ember-forged wares! Bring back whatever spoils you uncover in the pass."
+    } else if lower.contains("guard") || lower.contains("vanquisher") {
+        "Stay on the flagstones and beware the cliffs. We have been sighting goblins near Crows' Pass."
+    } else if lower.contains("enchanter") || lower.contains("syl") || lower.contains("alchemist") {
+        "Ember flows strongly through these ancient stones. Use your mana wisely when facing packs."
+    } else {
+        "Hail, adventurer! Press Start to save your journey or jump between discovered zones."
+    }
+    .to_string()
 }
 
 fn cmd_run(args: RunArgs) -> Result<(), String> {
@@ -625,8 +666,62 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     };
     let mut current_bgm: Option<String> = None;
     start_zone_bgm(&mut audio, vfs.as_ref(), &world, None, &mut current_bgm);
-    let _save_dir = resolve_save_dir(&args);
+    let save_dir = resolve_save_dir(&args);
+    let mut has_save = save_dir.as_deref().is_some_and(SaveData::exists);
     let mut input_host = InputHost::new();
+    let starter_layout = if !world.scene.source_path.is_empty() {
+        world.scene.source_path.clone()
+    } else {
+        loader::QUICK_ZONES[0].1.to_string()
+    };
+    let available_zones: Vec<(&'static str, &'static str)> = match &vfs {
+        Some(v) => loader::QUICK_ZONES
+            .iter()
+            .copied()
+            .filter(|(_, p)| v.exists(p))
+            .collect(),
+        None => Vec::new(),
+    };
+    let zone_labels: Vec<&'static str> = available_zones.iter().map(|(n, _)| *n).collect();
+    let class_cards: Vec<ClassCard<'static>> = loader::HERO_CLASSES
+        .iter()
+        .map(|c| ClassCard {
+            name: c.name,
+            role: c.role,
+            weapon: c.weapon_name,
+            accent: c.accent,
+            hp: c.max_hp,
+            mp: c.max_mp,
+            dmg: c.damage,
+            spd: c.move_speed,
+        })
+        .collect();
+    let mut screen = match args.ui_screen.as_deref() {
+        Some("title" | "menu") => AppScreen::MainMenu { cursor: 0 },
+        Some("class" | "classes") => AppScreen::ClassSelect { cursor: 3 },
+        Some("zones" | "zone") => AppScreen::ZoneSelect {
+            cursor: 0,
+            from_pause: false,
+        },
+        Some("pause" | "paused") => AppScreen::Paused {
+            cursor: 0,
+            show_controls: false,
+        },
+        Some("controls") => AppScreen::Paused {
+            cursor: 0,
+            show_controls: true,
+        },
+        Some("bag" | "inventory") => AppScreen::Inventory { cursor: 0 },
+        Some("dialog") => AppScreen::NpcDialog {
+            speaker: "Commander Vale".into(),
+            body: npc_greeting("Commander Vale"),
+        },
+        _ if args.title_screen => AppScreen::MainMenu { cursor: 0 },
+        _ => AppScreen::Playing,
+    };
+    let mut saved_play_yaw = world.camera.yaw;
+    let mut toast: Option<(String, f32)> = None;
+    let mut prev_stick_dir: (i8, i8) = (0, 0);
 
     let max_frames = args.frames.or_else(|| args.screenshot.as_ref().map(|_| 1));
     let mut frame_count = 0u64;
@@ -652,7 +747,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         last_tick = now;
 
         let mut sim_in = SimInput::default();
+        let mut nav = NavInput::default();
         let mut quit = false;
+        let is_playing = matches!(screen, AppScreen::Playing);
         let (dw, dh) = if let Some(ref win) = window {
             let (w, h) = win.drawable_size();
             (w as u32, h as u32)
@@ -670,19 +767,41 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         let (ndw, ndh) = win.drawable_size();
                         gpu.resize(ndw.max(1) as u32, ndh.max(1) as u32);
                     }
-                    SdlEvent::KeyDown { scancode, repeat } => {
+                    SdlEvent::KeyDown { scancode, repeat } if !repeat => {
                         if scancode == SCANCODE_ESCAPE {
-                            quit = true;
-                        } else if scancode == SCANCODE_SPACE && !repeat {
-                            sim_in.attack_pressed = true;
-                        } else if (scancode == SCANCODE_F
-                            || (scancode == SCANCODE_E && !world.camera.free_cam))
-                            && !repeat
+                            if is_playing {
+                                nav.pause = true;
+                            } else {
+                                nav.cancel = true;
+                            }
+                        } else if scancode == SCANCODE_BACKSPACE {
+                            nav.cancel = true;
+                        } else if scancode == SCANCODE_RETURN {
+                            nav.confirm = true;
+                        } else if scancode == SCANCODE_I || scancode == SCANCODE_TAB {
+                            nav.bag = true;
+                        } else if scancode == SCANCODE_UP || scancode == SCANCODE_W {
+                            nav.up = true;
+                        } else if scancode == SCANCODE_DOWN || scancode == SCANCODE_S {
+                            nav.down = true;
+                        } else if scancode == SCANCODE_LEFT || scancode == SCANCODE_A {
+                            nav.left = true;
+                        } else if scancode == SCANCODE_RIGHT || scancode == SCANCODE_D {
+                            nav.right = true;
+                        } else if scancode == SCANCODE_SPACE {
+                            if is_playing {
+                                sim_in.attack_pressed = true;
+                            } else {
+                                nav.confirm = true;
+                            }
+                        } else if is_playing
+                            && (scancode == SCANCODE_F
+                                || (scancode == SCANCODE_E && !world.camera.free_cam))
                         {
                             sim_in.interact_pressed = true;
                         }
                     }
-                    SdlEvent::MouseButtonDown { button: 1, x, y } => {
+                    SdlEvent::MouseButtonDown { button: 1, x, y } if is_playing => {
                         let gy = world
                             .player()
                             .map(|p| p.transform.position.y)
@@ -691,13 +810,13 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             .camera
                             .pick_ground(x as f32, y as f32, logical_w, logical_h, gy);
                     }
-                    SdlEvent::MouseButtonDown { button: 3, .. } => rmb_down = true,
+                    SdlEvent::MouseButtonDown { button: 3, .. } if is_playing => rmb_down = true,
                     SdlEvent::MouseButtonUp { button: 3, .. } => rmb_down = false,
-                    SdlEvent::MouseMotion { xrel, yrel, .. } if rmb_down => {
+                    SdlEvent::MouseMotion { xrel, yrel, .. } if rmb_down && is_playing => {
                         sim_in.orbit_delta[0] -= xrel as f32 * 0.008;
                         sim_in.orbit_delta[1] += yrel as f32 * 0.006;
                     }
-                    SdlEvent::MouseWheel { y, .. } => {
+                    SdlEvent::MouseWheel { y, .. } if is_playing => {
                         sim_in.zoom_delta += y as f32 * 1.4;
                     }
                     _ => {}
@@ -707,71 +826,481 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             let t_sec = now.duration_since(start).as_secs_f64();
             let gframe = input_host.read(win, t_sec);
             let (lx, ly) = gframe.mapped.sticks[0];
-            sim_in.move_axis[0] += lx;
-            sim_in.move_axis[1] -= ly;
-            if gframe.mapped.down(Button::Left) {
-                sim_in.move_axis[0] -= 1.0;
+            let sx: i8 = if lx < -0.55 {
+                -1
+            } else if lx > 0.55 {
+                1
+            } else if lx.abs() < 0.35 {
+                0
+            } else {
+                prev_stick_dir.0
+            };
+            let sy: i8 = if ly < -0.55 {
+                -1
+            } else if ly > 0.55 {
+                1
+            } else if ly.abs() < 0.35 {
+                0
+            } else {
+                prev_stick_dir.1
+            };
+            if sx == -1 && prev_stick_dir.0 != -1 {
+                nav.left = true;
             }
-            if gframe.mapped.down(Button::Right) {
-                sim_in.move_axis[0] += 1.0;
+            if sx == 1 && prev_stick_dir.0 != 1 {
+                nav.right = true;
             }
-            if gframe.mapped.down(Button::Up) {
-                sim_in.move_axis[1] += 1.0;
+            if sy == -1 && prev_stick_dir.1 != -1 {
+                nav.up = true;
             }
-            if gframe.mapped.down(Button::Down) {
-                sim_in.move_axis[1] -= 1.0;
+            if sy == 1 && prev_stick_dir.1 != 1 {
+                nav.down = true;
             }
-            let (rx, ry) = gframe.mapped.sticks[1];
-            sim_in.orbit_delta[0] -= rx * dt * 2.2;
-            sim_in.orbit_delta[1] += ry * dt * 1.5;
-            if gframe.mapped.down(Button::R1) {
-                sim_in.zoom_delta += dt * 18.0;
+            prev_stick_dir = (sx, sy);
+
+            if gframe.presses[Button::Up as usize] {
+                nav.up = true;
             }
-            if gframe.mapped.down(Button::L1) {
-                sim_in.zoom_delta -= dt * 18.0;
+            if gframe.presses[Button::Down as usize] {
+                nav.down = true;
+            }
+            if gframe.presses[Button::Left as usize] {
+                nav.left = true;
+            }
+            if gframe.presses[Button::Right as usize] {
+                nav.right = true;
             }
             if gframe.presses[Button::A as usize] {
-                if world.nearest_interact_prompt().is_some() {
-                    sim_in.interact_pressed = true;
-                } else {
-                    sim_in.attack_pressed = true;
-                }
+                nav.confirm = true;
             }
-            if gframe.presses[Button::X as usize] {
-                sim_in.attack_pressed = true;
+            if gframe.presses[Button::B as usize] {
+                nav.cancel = true;
+            }
+            if gframe.presses[Button::Start as usize] {
+                nav.pause = true;
+            }
+            if gframe.presses[Button::Select as usize] {
+                nav.bag = true;
             }
             if gframe.mapped.down(Button::Start) && gframe.mapped.down(Button::Select) {
                 quit = true;
             }
 
-            // Direct WASD / Arrow / Q / E desktop bindings
-            if win.key_down(SCANCODE_A) || win.key_down(SCANCODE_LEFT) {
-                sim_in.move_axis[0] -= 1.0;
+            if is_playing {
+                sim_in.move_axis[0] += lx;
+                sim_in.move_axis[1] -= ly;
+                if gframe.mapped.down(Button::Left) {
+                    sim_in.move_axis[0] -= 1.0;
+                }
+                if gframe.mapped.down(Button::Right) {
+                    sim_in.move_axis[0] += 1.0;
+                }
+                if gframe.mapped.down(Button::Up) {
+                    sim_in.move_axis[1] += 1.0;
+                }
+                if gframe.mapped.down(Button::Down) {
+                    sim_in.move_axis[1] -= 1.0;
+                }
+                let (rx, ry) = gframe.mapped.sticks[1];
+                sim_in.orbit_delta[0] -= rx * dt * 2.2;
+                sim_in.orbit_delta[1] += ry * dt * 1.5;
+                if gframe.mapped.down(Button::R1) {
+                    sim_in.zoom_delta += dt * 18.0;
+                }
+                if gframe.mapped.down(Button::L1) {
+                    sim_in.zoom_delta -= dt * 18.0;
+                }
+                if gframe.presses[Button::A as usize] {
+                    if world.nearest_interact_prompt().is_some() {
+                        sim_in.interact_pressed = true;
+                    } else {
+                        sim_in.attack_pressed = true;
+                    }
+                }
+                if gframe.presses[Button::X as usize] {
+                    sim_in.attack_pressed = true;
+                }
+
+                // Direct WASD / Arrow / Q / E desktop bindings
+                if win.key_down(SCANCODE_A) || win.key_down(SCANCODE_LEFT) {
+                    sim_in.move_axis[0] -= 1.0;
+                }
+                if win.key_down(SCANCODE_D) || win.key_down(SCANCODE_RIGHT) {
+                    sim_in.move_axis[0] += 1.0;
+                }
+                if win.key_down(SCANCODE_W) || win.key_down(SCANCODE_UP) {
+                    sim_in.move_axis[1] += 1.0;
+                }
+                if win.key_down(SCANCODE_S) || win.key_down(SCANCODE_DOWN) {
+                    sim_in.move_axis[1] -= 1.0;
+                }
+                if win.key_down(SCANCODE_Q) {
+                    sim_in.fly_y -= 1.0;
+                }
+                if win.key_down(SCANCODE_E) {
+                    sim_in.fly_y += 1.0;
+                }
+                sim_in.move_axis[0] = sim_in.move_axis[0].clamp(-1.0, 1.0);
+                sim_in.move_axis[1] = sim_in.move_axis[1].clamp(-1.0, 1.0);
             }
-            if win.key_down(SCANCODE_D) || win.key_down(SCANCODE_RIGHT) {
-                sim_in.move_axis[0] += 1.0;
+        }
+
+        if let Some((_, ref mut rem)) = toast {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                toast = None;
             }
-            if win.key_down(SCANCODE_W) || win.key_down(SCANCODE_UP) {
-                sim_in.move_axis[1] += 1.0;
+        }
+
+        let play_click = |audio: &mut AudioEngine, vfs: Option<&Vfs>| {
+            if let Some(v) = vfs {
+                audio.play_sfx_vfs(v, SFX_UI_CLICK, 0.35);
             }
-            if win.key_down(SCANCODE_S) || win.key_down(SCANCODE_DOWN) {
-                sim_in.move_axis[1] -= 1.0;
+        };
+
+        // Screen state-machine transitions
+        let mut menu_items_buf: Vec<&'static str> = Vec::with_capacity(4);
+        if has_save {
+            menu_items_buf.push("Continue");
+        }
+        menu_items_buf.push("New Game");
+        if !zone_labels.is_empty() {
+            menu_items_buf.push("Select Zone");
+        }
+        menu_items_buf.push("Quit");
+        let pause_items: &[&str] = if !zone_labels.is_empty() {
+            &[
+                "Resume",
+                "Save Game",
+                "Character / Bag",
+                "Select Zone",
+                "Controls",
+                "Return to Title",
+                "Quit",
+            ]
+        } else {
+            &[
+                "Resume",
+                "Save Game",
+                "Character / Bag",
+                "Controls",
+                "Return to Title",
+                "Quit",
+            ]
+        };
+
+        let mut next_screen: Option<AppScreen> = None;
+        let mut pending_new_class: Option<u8> = None;
+        let mut pending_load_save = false;
+        let mut pending_zone_idx: Option<(usize, bool)> = None;
+
+        match &mut screen {
+            AppScreen::Playing => {
+                if nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Paused {
+                        cursor: 0,
+                        show_controls: false,
+                    });
+                } else if nav.bag {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Inventory { cursor: 0 });
+                }
             }
-            if win.key_down(SCANCODE_Q) {
-                sim_in.fly_y -= 1.0;
+            AppScreen::MainMenu { cursor } => {
+                let n = menu_items_buf.len().max(1);
+                if *cursor >= n {
+                    *cursor = 0;
+                }
+                if nav.up {
+                    *cursor = (*cursor + n - 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.down {
+                    *cursor = (*cursor + 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.confirm || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    match menu_items_buf[*cursor] {
+                        "Continue" => pending_load_save = true,
+                        "New Game" => {
+                            if vfs.is_some() {
+                                next_screen = Some(AppScreen::ClassSelect { cursor: 3 });
+                            } else {
+                                world.camera.yaw = saved_play_yaw;
+                                next_screen = Some(AppScreen::Playing);
+                            }
+                        }
+                        "Select Zone" => {
+                            next_screen = Some(AppScreen::ZoneSelect {
+                                cursor: 0,
+                                from_pause: false,
+                            });
+                        }
+                        "Quit" => quit = true,
+                        _ => {}
+                    }
+                }
+                if nav.cancel {
+                    quit = true;
+                }
             }
-            if win.key_down(SCANCODE_E) {
-                sim_in.fly_y += 1.0;
+            AppScreen::ClassSelect { cursor } => {
+                if nav.left || nav.right {
+                    *cursor ^= 1;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.up || nav.down {
+                    *cursor ^= 2;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.confirm {
+                    play_click(&mut audio, vfs.as_ref());
+                    pending_new_class = Some(*cursor as u8);
+                } else if nav.cancel {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::MainMenu { cursor: 0 });
+                }
             }
-            sim_in.move_axis[0] = sim_in.move_axis[0].clamp(-1.0, 1.0);
-            sim_in.move_axis[1] = sim_in.move_axis[1].clamp(-1.0, 1.0);
+            AppScreen::ZoneSelect { cursor, from_pause } => {
+                let n = zone_labels.len();
+                if n == 0 {
+                    next_screen = Some(if *from_pause {
+                        AppScreen::Paused {
+                            cursor: 0,
+                            show_controls: false,
+                        }
+                    } else {
+                        AppScreen::MainMenu { cursor: 0 }
+                    });
+                } else {
+                    if nav.up {
+                        *cursor = (*cursor + n - 1) % n;
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.down {
+                        *cursor = (*cursor + 1) % n;
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.confirm {
+                        play_click(&mut audio, vfs.as_ref());
+                        pending_zone_idx = Some((*cursor, *from_pause));
+                    } else if nav.cancel {
+                        play_click(&mut audio, vfs.as_ref());
+                        next_screen = Some(if *from_pause {
+                            AppScreen::Paused {
+                                cursor: 0,
+                                show_controls: false,
+                            }
+                        } else {
+                            AppScreen::MainMenu { cursor: 0 }
+                        });
+                    }
+                }
+            }
+            AppScreen::Paused {
+                cursor,
+                show_controls,
+            } => {
+                if *show_controls {
+                    if nav.confirm || nav.cancel || nav.pause {
+                        *show_controls = false;
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                } else {
+                    let n = pause_items.len();
+                    if nav.up {
+                        *cursor = (*cursor + n - 1) % n;
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.down {
+                        *cursor = (*cursor + 1) % n;
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.cancel || nav.pause {
+                        play_click(&mut audio, vfs.as_ref());
+                        next_screen = Some(AppScreen::Playing);
+                    } else if nav.confirm {
+                        play_click(&mut audio, vfs.as_ref());
+                        match pause_items[*cursor] {
+                            "Resume" => next_screen = Some(AppScreen::Playing),
+                            "Save Game" => {
+                                if let Some(ref sd) = save_dir {
+                                    match save_game_to_dir(&world, sd) {
+                                        Ok(_) => {
+                                            has_save = true;
+                                            toast = Some(("Game saved!".into(), 2.2));
+                                            next_screen = Some(AppScreen::Playing);
+                                        }
+                                        Err(e) => {
+                                            eprintln!("[save] {e}");
+                                            toast = Some(("Save failed".into(), 2.2));
+                                        }
+                                    }
+                                } else {
+                                    toast = Some(("No save directory set".into(), 2.2));
+                                }
+                            }
+                            "Character / Bag" => {
+                                next_screen = Some(AppScreen::Inventory { cursor: 0 });
+                            }
+                            "Select Zone" => {
+                                next_screen = Some(AppScreen::ZoneSelect {
+                                    cursor: 0,
+                                    from_pause: true,
+                                });
+                            }
+                            "Controls" => *show_controls = true,
+                            "Return to Title" => {
+                                saved_play_yaw = world.camera.yaw;
+                                next_screen = Some(AppScreen::MainMenu { cursor: 0 });
+                            }
+                            "Quit" => quit = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            AppScreen::Inventory { cursor } => {
+                if nav.left {
+                    *cursor = (*cursor + 15) % 16;
+                }
+                if nav.right {
+                    *cursor = (*cursor + 1) % 16;
+                }
+                if nav.up {
+                    *cursor = (*cursor + 12) % 16;
+                }
+                if nav.down {
+                    *cursor = (*cursor + 4) % 16;
+                }
+                if nav.cancel || nav.bag || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
+            AppScreen::NpcDialog { .. } => {
+                if nav.confirm || nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
+        }
+        if let Some(ns) = next_screen {
+            screen = ns;
+        }
+        if let Some(cid) = pending_new_class {
+            if let Err(e) = warp_to_layout(
+                &starter_layout,
+                None,
+                false,
+                Some(cid),
+                &args,
+                vfs.as_ref(),
+                pack.as_ref(),
+                &mut renderer,
+                &mut gpu,
+                &mut audio,
+                &mut current_bgm,
+                &mut world,
+            ) {
+                eprintln!("[new] failed: {e}");
+                toast = Some(("Failed to start new game".into(), 2.5));
+            } else {
+                let cls = loader::hero_class(cid);
+                saved_play_yaw = world.camera.yaw;
+                toast = Some((format!("Welcome, {}!", cls.name), 2.5));
+                screen = AppScreen::Playing;
+            }
+        }
+        if pending_load_save {
+            if let Some(ref sd) = save_dir {
+                match SaveData::load(sd) {
+                    Ok(sd_data) => {
+                        let lp = if sd_data.layout.is_empty() {
+                            starter_layout.clone()
+                        } else {
+                            sd_data.layout.clone()
+                        };
+                        if vfs.is_some() {
+                            if let Err(e) = warp_to_layout(
+                                &lp,
+                                None,
+                                false,
+                                Some(sd_data.class_id),
+                                &args,
+                                vfs.as_ref(),
+                                pack.as_ref(),
+                                &mut renderer,
+                                &mut gpu,
+                                &mut audio,
+                                &mut current_bgm,
+                                &mut world,
+                            ) {
+                                eprintln!("[load] warp failed: {e}");
+                            }
+                        }
+                        apply_save_to_world(&mut world, &sd_data);
+                        saved_play_yaw = world.camera.yaw;
+                        toast = Some(("Loaded saved game".into(), 2.4));
+                        screen = AppScreen::Playing;
+                    }
+                    Err(e) => {
+                        eprintln!("[save] load failed: {e}");
+                        toast = Some(("Could not load save".into(), 2.4));
+                    }
+                }
+            }
+        }
+        if let Some((zi, preserve)) = pending_zone_idx {
+            if let Some(&(zname, zpath)) = available_zones.get(zi) {
+                let bgm = if zpath.contains("pass3") {
+                    Some("music/1snow.ogg")
+                } else if zpath.contains("act2") {
+                    Some("music/2day.ogg")
+                } else {
+                    Some("music/1day.ogg")
+                };
+                if let Err(e) = warp_to_layout(
+                    zpath,
+                    bgm,
+                    preserve,
+                    None,
+                    &args,
+                    vfs.as_ref(),
+                    pack.as_ref(),
+                    &mut renderer,
+                    &mut gpu,
+                    &mut audio,
+                    &mut current_bgm,
+                    &mut world,
+                ) {
+                    eprintln!("[zone] failed: {e}");
+                    toast = Some(("Zone load failed".into(), 2.4));
+                } else {
+                    saved_play_yaw = world.camera.yaw;
+                    toast = Some((format!("Entered {zname}"), 2.6));
+                    screen = AppScreen::Playing;
+                }
+            }
         }
 
         if quit {
             break;
         }
 
-        let events = world.step(dt, &sim_in);
+        let events = match screen {
+            AppScreen::Playing => world.step(dt, &sim_in),
+            AppScreen::MainMenu { .. } | AppScreen::ClassSelect { .. } => {
+                world.camera.yaw += dt * 0.14;
+                world.step(dt, &SimInput::default())
+            }
+            AppScreen::NpcDialog { .. } => world.step(dt, &SimInput::default()),
+            AppScreen::Paused { .. }
+            | AppScreen::Inventory { .. }
+            | AppScreen::ZoneSelect { .. } => Vec::new(),
+        };
         let mut pending_warp: Option<String> = None;
         for ev in events {
             match ev {
@@ -804,17 +1333,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                 }
                 SimEvent::InteractNpc { name, .. } => {
-                    if let Some(ref v) = vfs {
-                        audio.play_sfx_vfs(v, SFX_UI_CLICK, 0.40);
-                    }
-                    if let Some(p) = world.player() {
-                        let pos = p.transform.position + Vec3::new(0.0, 2.1, 0.0);
-                        world.push_floating_text(
-                            pos,
-                            format!("{name}: Stay safe!"),
-                            [0.95, 0.90, 0.62, 1.0],
-                        );
-                    }
+                    play_click(&mut audio, vfs.as_ref());
+                    let body = npc_greeting(&name);
+                    screen = AppScreen::NpcDialog {
+                        speaker: name,
+                        body,
+                    };
                 }
                 SimEvent::InteractProp {
                     id, action, target, ..
@@ -861,6 +1385,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     ) {
                         eprintln!("[warp] failed to enter '{target}' -> '{lp}': {e}");
                     } else {
+                        saved_play_yaw = world.camera.yaw;
+                        toast = Some((format!("Entered {target}"), 2.6));
                         eprintln!("[warp] entered '{target}' -> '{lp}'");
                     }
                 }
@@ -869,13 +1395,58 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         frame_count += 1;
         let is_last = max_frames.is_some_and(|m| frame_count >= m);
 
+        let interact_prompt = if matches!(screen, AppScreen::Playing) {
+            world.nearest_interact_prompt().map(|(txt, _)| txt)
+        } else {
+            None
+        };
+        let ui_screen = match &screen {
+            AppScreen::Playing => UiScreen::Playing,
+            AppScreen::MainMenu { cursor } => UiScreen::MainMenu {
+                cursor: *cursor,
+                items: &menu_items_buf,
+                subtitle: "CLEAN-ROOM ARPG ENGINE  |  M1",
+            },
+            AppScreen::ClassSelect { cursor } => UiScreen::ClassSelect {
+                cursor: *cursor,
+                classes: &class_cards,
+            },
+            AppScreen::ZoneSelect { cursor, .. } => UiScreen::ZoneSelect {
+                cursor: *cursor,
+                zones: &zone_labels,
+            },
+            AppScreen::Paused {
+                cursor,
+                show_controls,
+            } => UiScreen::Paused {
+                cursor: *cursor,
+                items: pause_items,
+                show_controls: *show_controls,
+            },
+            AppScreen::Inventory { cursor } => UiScreen::Inventory { cursor: *cursor },
+            AppScreen::NpcDialog { speaker, body } => UiScreen::NpcDialog { speaker, body },
+        };
+        let toast_ref = toast
+            .as_ref()
+            .map(|(m, rem)| (m.as_str(), (*rem / 0.45).min(1.0)));
+        let ui_overlay = UiOverlay {
+            screen: ui_screen,
+            interact_prompt: interact_prompt.as_deref(),
+            toast: toast_ref,
+        };
+        let ui_opt = if args.no_hud && matches!(screen, AppScreen::Playing) {
+            None
+        } else {
+            Some(&ui_overlay)
+        };
+
         if let (Some(ref out_path), true) = (&args.screenshot, is_last) {
             if let Some(parent) = out_path.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
             }
-            let st = renderer.render_to_ppm(
+            let st = renderer.render_to_ppm_with_ui(
                 &mut gpu,
                 args.width,
                 args.height,
@@ -884,6 +1455,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 pack.as_ref(),
                 fps_est,
                 !args.no_hud,
+                ui_opt,
                 out_path,
             )?;
             println!(
@@ -912,7 +1484,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 ..Default::default()
             }
         } else {
-            let st = renderer.render_to_target(
+            let st = renderer.render_to_target_with_ui(
                 &mut gpu,
                 None,
                 dw,
@@ -922,6 +1494,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 pack.as_ref(),
                 fps_est,
                 !args.no_hud,
+                ui_opt,
             )?;
             renderer.release_uploaded_static(&mut world.scene);
             let t_swap = Instant::now();

@@ -34,6 +34,7 @@ pub struct RunArgs {
     pub screenshot: Option<PathBuf>,
     pub save_dir: Option<PathBuf>,
     pub title_screen: bool,
+    pub ui_screen: Option<String>,
     pub frames: Option<u64>,
     pub bench: bool,
 }
@@ -63,6 +64,7 @@ impl Default for RunArgs {
             screenshot: None,
             save_dir: None,
             title_screen: false,
+            ui_screen: None,
             frames: None,
             bench: false,
         }
@@ -140,6 +142,7 @@ RUN OPTIONS:
   --screenshot <OUT.ppm>  Render offscreen and write a binary P6 PPM screenshot
   --save-dir <DIR>        Directory for save files (default: $GIZLET_SAVE_DIR)
   --title-screen          Start on the interactive title screen over the live scene
+  --ui-screen <NAME>      Open a specific UI screen (title|class|zones|pause|bag|dialog)
   --frames <N>            Exit automatically after N frames
   --bench                 Print per-second frame timing telemetry
 
@@ -218,6 +221,9 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                 out.save_dir = Some(PathBuf::from(next_val(args, &mut i, "--save-dir")?));
             }
             "--title-screen" => out.title_screen = true,
+            "--ui-screen" => {
+                out.ui_screen = Some(next_val(args, &mut i, "--ui-screen")?.to_ascii_lowercase());
+            }
             "--frames" => {
                 out.frames = Some(
                     next_val(args, &mut i, "--frames")?
