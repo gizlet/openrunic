@@ -14,7 +14,8 @@ use openrunic_formats::ogre_skeleton::{self, OgreSkeleton};
 use openrunic_formats::units::UnitTemplate;
 use openrunic_formats::vfs::Vfs;
 use openrunic_pack::PackedDataset;
-use openrunic_world::entity::{Entity, EntityKind, Faction};
+use openrunic_world::entity::{BoneAttachment, Entity, EntityKind, Faction};
+use openrunic_world::particles::{ParticleEmitter, ParticleSystem};
 use openrunic_world::scene::{EnvironmentState, PointLight, SceneMaterial};
 use openrunic_world::GameWorld;
 
@@ -135,6 +136,8 @@ pub fn load_world_from_data(
 ) -> Result<GameWorld, String> {
     let t0 = Instant::now();
     let mut world = GameWorld::new();
+    let handheld = args.handheld || cfg!(target_os = "linux");
+    world.particles = ParticleSystem::new(if handheld { 256 } else { 768 });
     let mut st = LoaderState::new(vfs);
     let dict = HashDict::builtin();
 
@@ -200,6 +203,9 @@ pub fn load_world_from_data(
         }
         world.scene.shrink_static_batches();
         finalize_world_spawn(vfs, pack, &mut st, &mut world);
+        if !world.particles.emitters.is_empty() {
+            world.particles.prewarm(0.8, 1.0 / 30.0);
+        }
         return Ok(world);
     }
 
@@ -218,6 +224,13 @@ pub fn load_world_from_data(
         let lay_ms = t_lay.elapsed().as_secs_f32() * 1000.0;
 
         apply_default_environment(&mut world, &lp);
+        if let Some(tod) = layout.preferred_daytime_env() {
+            world.scene.apply_time_of_day(tod, world.camera.distance);
+        } else if let Some(env_scene) = probe_sibling_environment(vfs, &lp, dict) {
+            if let Some(tod) = env_scene.preferred_daytime_env() {
+                world.scene.apply_time_of_day(tod, world.camera.distance);
+            }
+        }
         append_layout(
             vfs,
             pack,
@@ -230,6 +243,9 @@ pub fn load_world_from_data(
         world.scene.shrink_static_batches();
         world.scene.name = lp.rsplit('/').next().unwrap_or(&lp).to_string();
         finalize_world_spawn(vfs, pack, &mut st, &mut world);
+        if !world.particles.emitters.is_empty() {
+            world.particles.prewarm(0.8, 1.0 / 30.0);
+        }
         let sp = world.camera.target;
         let static_verts: usize = world
             .scene
@@ -316,6 +332,32 @@ fn discover_starter_layout(vfs: &Vfs, pack: Option<&PackedDataset>) -> Option<St
         }
     }
     layouts.into_iter().next()
+}
+
+fn probe_sibling_environment(vfs: &Vfs, layout_path: &str, dict: &HashDict) -> Option<LayoutScene> {
+    let norm = normalize_path(layout_path);
+    let mut dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    for _ in 0..3 {
+        if dir.is_empty() {
+            break;
+        }
+        for fname in ["environment.layout", "env.layout"] {
+            let cand = format!("{dir}/{fname}");
+            if vfs.exists(&cand) {
+                if let Ok(raw) = vfs.read(&cand) {
+                    if let Ok(scene) =
+                        openrunic_formats::layout::parse_layout_bytes(&raw, &cand, Some(dict))
+                    {
+                        if !scene.time_of_day.is_empty() {
+                            return Some(scene);
+                        }
+                    }
+                }
+            }
+        }
+        dir = dir.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    }
+    None
 }
 
 fn apply_default_environment(world: &mut GameWorld, path: &str) {
@@ -682,6 +724,133 @@ fn append_layout(
         world.collision.add_circle(wp.x, wp.z, r);
     }
 
+    let max_emitters = if world.particles.capacity() <= 300 {
+        16usize
+    } else {
+        36usize
+    };
+    let max_lights = if world.particles.capacity() <= 300 {
+        16usize
+    } else {
+        32usize
+    };
+    for (xform, pfile) in ingest.particles {
+        let lower = pfile.to_ascii_lowercase();
+        if [
+            "puddle",
+            "rain",
+            "snow",
+            "cloud",
+            "leaf",
+            "leaves",
+            "waterrings",
+            "riversparkle",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+        {
+            continue;
+        }
+        let wp = offset_m.transform_point(xform.position);
+        let is_fire = ["fire", "torch", "brazier", "flame", "ember", "camp"]
+            .iter()
+            .any(|k| lower.contains(k));
+        let is_lamp = lower.contains("lamp") || lower.contains("lantern");
+        let is_arcane = [
+            "aura", "healing", "exit", "portal", "crystal", "firefl", "glow", "rune", "warp",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+        let is_mist =
+            lower.contains("waterfall") || lower.contains("mist") || lower.contains("splash");
+        if is_fire {
+            if world.particles.emitters.len() < max_emitters {
+                let mut em = ParticleEmitter::torch_fire(wp);
+                em.rate = 14.0;
+                world.particles.emitters.push(em);
+            }
+            if world.scene.point_lights.len() < max_lights {
+                world.scene.point_lights.push(PointLight {
+                    position: wp + Vec3::new(0.0, 0.4, 0.0),
+                    color: [1.0, 0.68, 0.28],
+                    radius: 8.5,
+                    base_intensity: 1.05,
+                    intensity: 1.05,
+                    flicker_amp: 0.14,
+                    flicker_speed: 6.5,
+                    phase: wp.x * 0.37 + wp.z * 0.19,
+                });
+            }
+        } else if is_lamp {
+            if world.scene.point_lights.len() < max_lights {
+                world.scene.point_lights.push(PointLight {
+                    position: wp,
+                    color: [1.0, 0.78, 0.44],
+                    radius: 7.5,
+                    base_intensity: 0.75,
+                    intensity: 0.75,
+                    flicker_amp: 0.06,
+                    flicker_speed: 4.2,
+                    phase: wp.x * 0.23 + wp.z * 0.41,
+                });
+            }
+            if world.particles.emitters.len() < max_emitters {
+                let mut em = ParticleEmitter::arcane_wisps(wp);
+                em.rate = 3.5;
+                em.spread = 0.18;
+                em.size_start = 0.18;
+                em.size_end = 0.02;
+                em.color_start = [1.0, 0.86, 0.48, 0.55];
+                em.color_end = [1.0, 0.52, 0.14, 0.0];
+                world.particles.emitters.push(em);
+            }
+        } else if is_arcane {
+            if world.particles.emitters.len() < max_emitters {
+                let mut em = ParticleEmitter::arcane_wisps(wp);
+                em.rate = 8.0;
+                if lower.contains("healing") {
+                    em.color_start = [0.35, 1.0, 0.58, 0.85];
+                    em.color_end = [0.18, 0.72, 0.42, 0.0];
+                } else if lower.contains("regent") {
+                    em.color_start = [1.0, 0.88, 0.42, 0.75];
+                    em.color_end = [0.95, 0.62, 0.18, 0.0];
+                }
+                world.particles.emitters.push(em);
+            }
+            if world.scene.point_lights.len() < max_lights
+                && (lower.contains("crystal") || lower.contains("exit") || lower.contains("portal"))
+            {
+                world.scene.point_lights.push(PointLight::steady(
+                    wp + Vec3::new(0.0, 0.6, 0.0),
+                    [0.36, 0.84, 1.0],
+                    9.0,
+                    0.85,
+                ));
+            }
+        } else if is_mist
+            && world.particles.capacity() > 300
+            && world.particles.emitters.len() < max_emitters
+        {
+            world.particles.emitters.push(ParticleEmitter {
+                position: wp,
+                rate: 6.0,
+                accum: 0.0,
+                spread: 1.2,
+                base_vel: Vec3::new(0.0, 0.55, 0.0),
+                vel_jitter: Vec3::new(0.5, 0.35, 0.5),
+                lifetime_min: 0.9,
+                lifetime_max: 1.7,
+                size_start: 0.9,
+                size_end: 1.8,
+                color_start: [0.80, 0.88, 0.96, 0.22],
+                color_end: [0.80, 0.88, 0.96, 0.0],
+                gravity: -0.05,
+                additive: false,
+                enabled: true,
+            });
+        }
+    }
+
     let mut actor_count = 0usize;
     for (xform, label, mpath, anim, kind) in ingest.mesh_actors {
         let norm = normalize_path(&mpath);
@@ -781,14 +950,22 @@ fn finalize_world_spawn(
         .spawns
         .first()
         .map(|s| s.transform.position)
-        .unwrap_or_else(|| {
-            if world.scene.bounds.is_valid() {
-                let c = world.scene.bounds.center();
-                Vec3::new(c.x, world.scene.bounds.min.y, c.z)
-            } else {
-                Vec3::ZERO
-            }
-        });
+        .or_else(|| world.scene.warps.first().map(|w| w.position))
+        .or_else(|| {
+            world
+                .entities
+                .iter()
+                .find(|e| e.kind == EntityKind::Npc)
+                .map(|e| e.transform.position)
+        })
+        .or_else(|| {
+            world
+                .entities
+                .iter()
+                .find(|e| e.transform.position.y > -20.0 && e.transform.position.y < 80.0)
+                .map(|e| e.transform.position)
+        })
+        .unwrap_or(Vec3::ZERO);
     world.collision.default_ground_y = spawn_pos.y;
     let grounded = Vec3::new(
         spawn_pos.x,
@@ -799,8 +976,10 @@ fn finalize_world_spawn(
     );
     world.camera.target = grounded + Vec3::new(0.0, 1.1, 0.0);
     if world.scene.bounds.is_valid() && world.scene.spawns.is_empty() {
-        let r = world.scene.bounds.radius().clamp(8.0, 60.0);
-        world.camera.distance = r * 0.75;
+        let r = world.scene.bounds.radius();
+        if r < 24.0 {
+            world.camera.distance = (r * 0.85).clamp(10.0, 22.0);
+        }
     }
 
     let mut player = Entity::new("Hero", EntityKind::Player, Faction::Player, grounded);
@@ -830,7 +1009,53 @@ fn finalize_world_spawn(
                 }
             }
         }
+        attach_weapon_mesh(
+            vfs,
+            pack,
+            st,
+            world,
+            &mut player,
+            "media/models/weapons/_axes/axe01.mesh",
+            &["tag_righthand", "Bip01 R Hand", "R_Hand", "RightHand"],
+        );
         break;
     }
     world.spawn_entity(player);
+}
+
+pub fn attach_weapon_mesh(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    st: &mut LoaderState,
+    world: &mut GameWorld,
+    entity: &mut Entity,
+    weapon_path: &str,
+    bone_candidates: &[&str],
+) {
+    let Some(ref sk) = entity.skeleton_key else {
+        return;
+    };
+    let bone_name = world.skeletons.get(sk).and_then(|skel| {
+        bone_candidates
+            .iter()
+            .find(|&&b| skel.bone_index_by_name(b).is_some())
+            .map(|&b| b.to_string())
+    });
+    let Some(bone_name) = bone_name else {
+        return;
+    };
+    let norm = normalize_path(weapon_path);
+    if !world.meshes.contains_key(&norm) {
+        let Ok(mesh) = load_mesh(vfs, pack, &norm) else {
+            return;
+        };
+        let dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        st.register_mesh_materials(vfs, world, dir, &mesh);
+        world.meshes.insert(norm.clone(), mesh);
+    }
+    entity.attachments.push(BoneAttachment {
+        bone_name,
+        mesh_key: norm,
+        local_offset: Transform::IDENTITY,
+    });
 }

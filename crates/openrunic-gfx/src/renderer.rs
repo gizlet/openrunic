@@ -202,6 +202,7 @@ pub struct Renderer {
     entity_meshes: HashMap<String, Vec<Option<GpuMesh>>>,
     skinned_meshes: HashMap<(u32, usize), GpuMesh>,
     skinned_pose_key: HashMap<u32, (String, u32)>,
+    entity_bone_worlds: HashMap<u32, Vec<Mat4>>,
     shadow_vbo: StreamBuf,
     shadow_ibo: StreamBuf,
     part_alpha_vbo: StreamBuf,
@@ -493,6 +494,7 @@ impl Renderer {
             entity_meshes: HashMap::new(),
             skinned_meshes: HashMap::new(),
             skinned_pose_key: HashMap::new(),
+            entity_bone_worlds: HashMap::new(),
             shadow_vbo,
             shadow_ibo,
             part_alpha_vbo,
@@ -558,6 +560,7 @@ impl Renderer {
         self.static_draw_cache.clear();
         self.material_draw_cache.clear();
         self.skinned_pose_key.clear();
+        self.entity_bone_worlds.clear();
         self.missing_textures.clear();
         let mut kept_tex_bytes = 0usize;
         self.textures.retain(|k, t| {
@@ -1082,7 +1085,7 @@ impl Renderer {
             .map(|p| p.transform.position + Vec3::new(0.0, 1.05, 0.0));
         let occlude_rel_rad = if let Some(pf) = player_focus {
             let rel = pf - cam_eye;
-            [rel.x, rel.y, rel.z, 2.85]
+            [rel.x, rel.y, rel.z, 3.25]
         } else {
             [0.0, 0.0, 0.0, 0.0]
         };
@@ -1257,20 +1260,29 @@ impl Renderer {
             } else {
                 false
             };
-            let skin_mats = if reuse_skin {
+            let has_attachments = !ent.attachments.is_empty();
+            let skel_ref = ent
+                .skeleton_key
+                .as_ref()
+                .and_then(|sk| world.skeletons.get(sk));
+            let need_bone_worlds = has_attachments
+                && skel_ref.is_some()
+                && (!reuse_skin || !self.entity_bone_worlds.contains_key(&ent.id));
+            let skin_mats = if reuse_skin && !need_bone_worlds {
                 None
             } else {
-                ent.skeleton_key
-                    .as_ref()
-                    .and_then(|sk| world.skeletons.get(sk))
-                    .map(|skel| {
-                        let pose = ent.anim.evaluate(skel);
-                        if has_any_skinned {
-                            self.skinned_pose_key
-                                .insert(ent.id, (ent.anim.current.clone(), quantized_t));
-                        }
-                        skel.compute_skin_matrices(&pose)
-                    })
+                skel_ref.map(|skel| {
+                    let pose = ent.anim.evaluate(skel);
+                    if has_any_skinned {
+                        self.skinned_pose_key
+                            .insert(ent.id, (ent.anim.current.clone(), quantized_t));
+                    }
+                    if has_attachments {
+                        self.entity_bone_worlds
+                            .insert(ent.id, skel.compute_world_matrices(&pose));
+                    }
+                    skel.compute_skin_matrices(&pose)
+                })
             };
             let flash = ent.hit_flash;
 
@@ -1330,6 +1342,70 @@ impl Renderer {
                     tex: cached.tex,
                     uniform,
                 });
+            }
+
+            // Rigid bone-mounted attachments (weapons, shields, armor props).
+            if has_attachments {
+                if let Some(skel) = skel_ref {
+                    for att in &ent.attachments {
+                        let Some(att_mesh) = world.meshes.get(&att.mesh_key) else {
+                            continue;
+                        };
+                        let Some(bone_idx) = skel.bone_index_by_name(&att.bone_name) else {
+                            continue;
+                        };
+                        let Some(bone_mat) = self
+                            .entity_bone_worlds
+                            .get(&ent.id)
+                            .and_then(|bw| bw.get(bone_idx))
+                            .copied()
+                        else {
+                            continue;
+                        };
+                        let att_model = model * bone_mat * att.local_offset.to_mat4();
+                        for (si, sm) in att_mesh.submeshes.iter().enumerate() {
+                            if sm.indices.is_empty() {
+                                continue;
+                            }
+                            let cached = self.resolve_cached_material(
+                                gpu,
+                                &world.scene,
+                                &sm.material,
+                                true,
+                                vfs,
+                                pack,
+                            );
+                            let bind = att_mesh.submesh_vertices(si);
+                            let (vbo, ibo, index_type, ic) = self.ensure_static_entity_submesh(
+                                gpu,
+                                &att.mesh_key,
+                                si,
+                                bind,
+                                &sm.indices,
+                            )?;
+                            let mut uniform = cached.uniform;
+                            uniform.model = att_model.to_cols_array();
+                            if flash > 0.0 {
+                                uniform.emissive[0] += flash * 0.6;
+                                uniform.emissive[1] += flash * 0.3;
+                                uniform.emissive[2] += flash * 0.2;
+                            }
+                            if cached.has_scroll {
+                                uniform.uv_scroll[0] = (cached.scroll_anim[0] * time).fract();
+                                uniform.uv_scroll[1] = (cached.scroll_anim[1] * time).fract();
+                            }
+                            self.scratch_draws.push(PreparedDraw {
+                                key: cached.key,
+                                vbo,
+                                ibo,
+                                index_type,
+                                index_count: ic,
+                                tex: cached.tex,
+                                uniform,
+                            });
+                        }
+                    }
+                }
             }
         }
 

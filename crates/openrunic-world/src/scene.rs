@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use openrunic_formats::layout::{LayoutObjectKind, LayoutScene};
+use openrunic_formats::layout::{LayoutObjectKind, LayoutScene, TimeOfDayEntry};
 use openrunic_formats::levelset::RoomPieceCatalog;
 use openrunic_formats::math::{Aabb, Mat4, Transform, Vec3};
 use openrunic_formats::ogre_material::{AddressMode, BlendMode, CullHardware, OgreMaterial};
@@ -237,6 +237,26 @@ pub struct WorldScene {
     next_batch_id: u64,
 }
 
+/// Parsed interactive prop / portal sign (`0x04` Triggerable) from a `.LAYOUT`.
+#[derive(Clone, Debug)]
+pub struct LayoutTriggerable {
+    pub id: u64,
+    pub transform: Transform,
+    pub action: String,
+    pub display_name: String,
+    pub target: String,
+    pub unit: String,
+}
+
+/// Parsed monster/prop spawner (`0x05` Spawner) from a `.LAYOUT`.
+#[derive(Clone, Debug)]
+pub struct LayoutSpawner {
+    pub id: u64,
+    pub transform: Transform,
+    pub spawn_class: String,
+    pub extents: Vec3,
+}
+
 /// Extracted references from a `.LAYOUT` for deferred mesh/actor/collision loading.
 #[derive(Clone, Debug, Default)]
 pub struct LayoutIngest {
@@ -246,6 +266,11 @@ pub struct LayoutIngest {
     pub mesh_actors: Vec<(Transform, String, String, Option<String>, LayoutObjectKind)>,
     pub collision_boxes: Vec<(Vec3, Vec3)>,
     pub collision_circles: Vec<(Vec3, f32)>,
+    pub particles: Vec<(Transform, String)>,
+    pub triggers: Vec<(u64, String, Vec3, Vec3)>,
+    pub logic_groups: Vec<(u64, String)>,
+    pub triggerables: Vec<LayoutTriggerable>,
+    pub spawners: Vec<LayoutSpawner>,
 }
 
 /// References extracted from a `.LAYOUT` for deferred mesh/unit loading.
@@ -469,6 +494,66 @@ impl WorldScene {
         (statics, ing.unit_actors)
     }
 
+    /// Gently apply a parsed `0x59` `TimeOfDay` preset onto `self.env`, keeping outdoor/dungeon
+    /// readability intact (TL2 fog distances are target-relative and its ambient terms expect a
+    /// full deferred/shadowed pipeline).
+    pub fn apply_time_of_day(&mut self, tod: &TimeOfDayEntry, cam_distance: f32) {
+        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        };
+        if let Some(dir) = tod.sun_dir {
+            self.env.sun_dir = dir;
+        }
+        if let Some(sc) = tod.sun_color {
+            let boost = tod.sun_intensity.unwrap_or(1.0).clamp(0.75, 1.35);
+            let tinted = [
+                (sc[0] * boost).clamp(0.35, 1.25),
+                (sc[1] * boost).clamp(0.35, 1.20),
+                (sc[2] * boost).clamp(0.35, 1.20),
+            ];
+            self.env.sun_color = lerp3(self.env.sun_color, tinted, 0.45);
+        }
+        if let Some(amb) = tod.ambient_color {
+            let lifted = [
+                (amb[0] * 1.4 + 0.35).clamp(0.35, 0.95),
+                (amb[1] * 1.4 + 0.35).clamp(0.35, 0.95),
+                (amb[2] * 1.4 + 0.38).clamp(0.38, 1.00),
+            ];
+            self.env.ambient_color = lerp3(self.env.ambient_color, lifted, 0.30);
+        }
+        if let Some(gc) = tod.ground_color {
+            let lifted = [
+                (gc[0] + 0.22).clamp(0.20, 0.72),
+                (gc[1] + 0.22).clamp(0.20, 0.72),
+                (gc[2] + 0.24).clamp(0.20, 0.72),
+            ];
+            self.env.ground_color = lerp3(self.env.ground_color, lifted, 0.35);
+        }
+        if let Some(fc) = tod.fog_color {
+            // Only blend saturated sky/fog tints modestly so warm golden dusk isn't murky brown.
+            let lum = fc[0] * 0.3 + fc[1] * 0.59 + fc[2] * 0.11;
+            if lum > 0.15 {
+                let lifted = [
+                    (fc[0] * 0.7 + 0.22).clamp(0.15, 0.85),
+                    (fc[1] * 0.7 + 0.24).clamp(0.15, 0.85),
+                    (fc[2] * 0.7 + 0.28).clamp(0.18, 0.90),
+                ];
+                self.env.fog_color = lerp3(self.env.fog_color, lifted, 0.25);
+                self.env.sky_horizon = lerp3(self.env.sky_horizon, lifted, 0.20);
+            }
+        }
+        if let Some(fn_) = tod.fog_near.filter(|v| *v > 2.0) {
+            self.env.fog_near = (fn_ + cam_distance * 1.25).clamp(32.0, 68.0);
+        }
+        if let Some(ff) = tod.fog_far.filter(|v| *v > 10.0) {
+            self.env.fog_far = (ff + cam_distance * 2.2).clamp(self.env.fog_near + 28.0, 118.0);
+        }
+    }
+
     /// Populate environment, lights, spawns, warps, and music from a parsed `.LAYOUT`, resolving
     /// binary `RoomPiece` GUIDs through `catalog` when provided.
     pub fn ingest_layout_with_catalog(
@@ -527,6 +612,54 @@ impl WorldScene {
                                     .push((world, m.clone(), obj.is_shadow_decal));
                             }
                         }
+                    }
+                }
+                LayoutObjectKind::Particle => {
+                    if let Some(ref f) = obj.file {
+                        out.particles.push((world, f.clone()));
+                    }
+                }
+                LayoutObjectKind::TriggerBox => {
+                    out.triggers
+                        .push((obj.id, obj.name.clone(), world.position, obj.extents));
+                }
+                LayoutObjectKind::LogicGroup => {
+                    out.logic_groups.push((obj.id, obj.name.clone()));
+                }
+                LayoutObjectKind::Triggerable => {
+                    out.triggerables.push(LayoutTriggerable {
+                        id: obj.id,
+                        transform: world,
+                        action: obj.props.get("ACTION").cloned().unwrap_or_default(),
+                        display_name: obj
+                            .props
+                            .get("DISPLAYNAME")
+                            .cloned()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| obj.name.clone()),
+                        target: obj.props.get("TARGET").cloned().unwrap_or_default(),
+                        unit: obj
+                            .props
+                            .get("UNIT")
+                            .cloned()
+                            .or_else(|| obj.file.clone())
+                            .unwrap_or_default(),
+                    });
+                }
+                LayoutObjectKind::Spawner => {
+                    let spawn_class = obj
+                        .props
+                        .get("SPAWNCLASS")
+                        .cloned()
+                        .or_else(|| obj.file.clone())
+                        .unwrap_or_default();
+                    if !spawn_class.is_empty() {
+                        out.spawners.push(LayoutSpawner {
+                            id: obj.id,
+                            transform: world,
+                            spawn_class,
+                            extents: obj.extents,
+                        });
                     }
                 }
                 LayoutObjectKind::PointLight => {

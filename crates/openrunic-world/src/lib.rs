@@ -22,7 +22,7 @@ use openrunic_formats::ogre_skeleton::OgreSkeleton;
 
 pub use camera::ArpgCamera;
 pub use collision::CollisionWorld;
-pub use entity::{AnimController, Entity, EntityKind, EntityState, Faction};
+pub use entity::{AnimController, BoneAttachment, Entity, EntityKind, EntityState, Faction};
 pub use gameplay::{SimEvent, SimInput};
 pub use logic::{Affix, LogicGroup, LogicRuntime, SkillEvent, Timeline, TriggerBox};
 pub use particles::{Particle, ParticleEmitter, ParticleSystem};
