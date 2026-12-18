@@ -20,6 +20,10 @@ pub struct SimInput {
     pub attack_pressed: bool,
     /// Trigger context interact (`A` on gamepad / `F` or `E` on keyboard) when near an NPC/prop.
     pub interact_pressed: bool,
+    /// Drink a health potion (`L2` / `1`).
+    pub use_hp_potion: bool,
+    /// Drink a mana potion (`R2` / `2`).
+    pub use_mp_potion: bool,
     /// Camera zoom delta (`+` zoom in, `-` zoom out).
     pub zoom_delta: f32,
     /// Camera orbit deltas `(yaw_rad, pitch_rad)` when dragging or in free-cam.
@@ -88,7 +92,7 @@ impl GameWorld {
         }
         let mut best_npc: Option<(f32, String, InteractTarget)> = None;
         for e in &self.entities {
-            if e.id == p.id || e.kind != EntityKind::Npc || !e.is_alive() {
+            if e.id == p.id || e.kind != EntityKind::Npc || !e.can_talk || !e.is_alive() {
                 continue;
             }
             let d = pp.distance(e.transform.position);
@@ -137,6 +141,9 @@ pub enum SimEvent {
         name: String,
         target_layout: String,
     },
+    PotionUsed {
+        is_hp: bool,
+    },
 }
 
 pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<SimEvent> {
@@ -158,6 +165,10 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
     }
 
     let (fwd_xz, right_xz) = world.camera.move_basis_xz();
+
+    if world.showcase_mode {
+        return events;
+    }
 
     if world.camera.free_cam {
         let speed = 10.0;
@@ -215,6 +226,18 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
             p.mp = (p.mp + dt * 4.0).min(p.max_mp);
 
             if p.is_alive() {
+                if input.use_hp_potion && world.profile.potions_hp > 0 && p.hp < p.max_hp - 0.5 {
+                    world.profile.potions_hp -= 1;
+                    let heal = (p.max_hp * 0.45).max(35.0);
+                    p.hp = (p.hp + heal).min(p.max_hp);
+                    events.push(SimEvent::PotionUsed { is_hp: true });
+                }
+                if input.use_mp_potion && world.profile.potions_mp > 0 && p.mp < p.max_mp - 0.5 {
+                    world.profile.potions_mp -= 1;
+                    let restore = (p.max_mp * 0.55).max(30.0);
+                    p.mp = (p.mp + restore).min(p.max_mp);
+                    events.push(SimEvent::PotionUsed { is_hp: false });
+                }
                 if input.attack_pressed
                     && p.attack_cooldown <= 0.0
                     && p.state != EntityState::Attack
@@ -338,6 +361,112 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
         // triggered via explicit `InteractProp` (`[A / F] Enter: ...`) rather than auto-warping.
     }
 
+    // Pet companion AI: stay near the player and engage nearby hostile monsters.
+    let pet_owner = world
+        .player()
+        .filter(|p| p.is_alive())
+        .map(|p| (p.id, p.transform.position));
+    if let Some(pet_id) = world.pet_id {
+        if let Some((_, ppos)) = pet_owner {
+            let nearest_foe = world
+                .entities
+                .iter()
+                .filter(|e| e.kind == EntityKind::Monster && e.is_alive() && e.damage > 0.0)
+                .map(|e| (e.transform.position.distance(ppos), e.transform.position))
+                .filter(|(d, _)| *d < 6.8)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, pos)| pos);
+            let mut pet_attack: Option<(u32, Vec3, Vec3, f32, f32)> = None;
+            if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pet_id) {
+                pet.attack_cooldown = (pet.attack_cooldown - dt).max(0.0);
+                pet.hp = (pet.hp + dt * 2.0).min(pet.max_hp);
+                if pet.is_alive() {
+                    let dist_owner = pet.transform.position.distance(ppos);
+                    if dist_owner > 16.0 {
+                        // Catch up smoothly if the player warped or outran the pet.
+                        let gy = world.collision.sample_ground_y_near(
+                            ppos.x + 1.4,
+                            ppos.z - 1.2,
+                            ppos.y,
+                        );
+                        pet.transform.position = Vec3::new(ppos.x + 1.4, gy, ppos.z - 1.2);
+                    } else if let Some(fpos) = nearest_foe {
+                        let df = pet.transform.position.distance(fpos);
+                        if df < 1.55 && pet.attack_cooldown <= 0.0 {
+                            let to = fpos - pet.transform.position;
+                            pet.facing_yaw = to.x.atan2(to.z);
+                            pet.sync_rotation_from_yaw();
+                            pet.attack_cooldown = 1.1;
+                            pet.anim.play("Attack", false, 0.08);
+                            pet_attack = Some((
+                                pet.id,
+                                pet.transform.position,
+                                pet.forward_xz(),
+                                1.8,
+                                pet.damage,
+                            ));
+                        } else if df >= 1.3 {
+                            let dir = Vec3::new(
+                                fpos.x - pet.transform.position.x,
+                                0.0,
+                                fpos.z - pet.transform.position.z,
+                            )
+                            .normalize_or_zero();
+                            pet.transform.position = world.collision.move_and_slide(
+                                pet.transform.position,
+                                [dir.x * pet.move_speed * dt, dir.z * pet.move_speed * dt],
+                                pet.radius,
+                            );
+                            pet.facing_yaw = lerp_angle(
+                                pet.facing_yaw,
+                                dir.x.atan2(dir.z),
+                                (dt * 10.0).min(1.0),
+                            );
+                            pet.sync_rotation_from_yaw();
+                            pet.anim.play("Run", true, 0.12);
+                        }
+                    } else if dist_owner > 2.6 {
+                        let follow_goal = ppos + Vec3::new(-1.8, 0.0, -1.6);
+                        let dir = Vec3::new(
+                            follow_goal.x - pet.transform.position.x,
+                            0.0,
+                            follow_goal.z - pet.transform.position.z,
+                        )
+                        .normalize_or_zero();
+                        let spd = if dist_owner > 5.0 {
+                            pet.move_speed * 1.15
+                        } else {
+                            pet.move_speed * 0.85
+                        };
+                        pet.transform.position = world.collision.move_and_slide(
+                            pet.transform.position,
+                            [dir.x * spd * dt, dir.z * spd * dt],
+                            pet.radius,
+                        );
+                        pet.facing_yaw =
+                            lerp_angle(pet.facing_yaw, dir.x.atan2(dir.z), (dt * 9.0).min(1.0));
+                        pet.sync_rotation_from_yaw();
+                        pet.anim.play("Run", true, 0.12);
+                    } else {
+                        pet.anim.play("Idle", true, 0.16);
+                    }
+                }
+            }
+            if let Some((aid, origin, fwd, range, dmg)) = pet_attack {
+                apply_melee_arc(
+                    world,
+                    aid,
+                    Faction::Player,
+                    origin,
+                    fwd,
+                    range,
+                    dmg,
+                    &mut events,
+                );
+            }
+        }
+    }
+
     // Simple monster aggro / wander / melee stub.
     let player_info = world
         .player()
@@ -350,6 +479,10 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
             continue;
         }
         let e = &mut world.entities[i];
+        if e.move_speed <= 0.01 && e.damage <= 0.01 {
+            // Stationary training dummy: never chases or attacks.
+            continue;
+        }
         e.attack_cooldown = (e.attack_cooldown - dt).max(0.0);
         e.ai_phase += dt;
 

@@ -23,6 +23,7 @@ use game_kit_gfx::{
 };
 use game_kit_host::font::{FontAtlas, FontConfig};
 use game_kit_pack::etc2::{decode_etc2_rgba, EncodedEtc2Texture, Etc2Format};
+use openrunic_formats::imageset::ImagesetCatalog;
 use openrunic_formats::math::{Aabb, Mat4, Vec3};
 use openrunic_formats::normalize_path;
 use openrunic_formats::ogre_material::{AddressMode, BlendMode, CullHardware};
@@ -40,7 +41,7 @@ use crate::shader::{
     WorldFrameUniforms, WorldVertex, HUD_VERTEX_LAYOUT, MAX_POINT_LIGHTS, QUAD_VERTEX_LAYOUT,
     WORLD_VERTEX_LAYOUT,
 };
-use crate::ui::{build_ui_frame, UiOverlay};
+use crate::ui::{build_ui_frame, SpriteRef, UiArt, UiOverlay};
 
 #[derive(Clone, Debug)]
 pub struct RendererConfig {
@@ -195,6 +196,7 @@ pub struct Renderer {
     font_atlas: FontAtlas,
     font_tex: TextureId,
     hud_batch: HudBatch,
+    ui_textures: HashMap<String, (TextureId, u32, u32, usize)>,
     textures: HashMap<String, CachedTexture>,
     missing_textures: HashMap<String, u64>,
     static_meshes: HashMap<u64, GpuMesh>,
@@ -487,6 +489,7 @@ impl Renderer {
             font_atlas,
             font_tex,
             hud_batch: HudBatch::default(),
+            ui_textures: HashMap::new(),
             textures: HashMap::new(),
             missing_textures: HashMap::new(),
             static_meshes: HashMap::new(),
@@ -532,6 +535,227 @@ impl Renderer {
         self.missing_textures.len()
     }
 
+    /// Replace the active HUD/UI font atlas at runtime (e.g. when switching English ↔ Chinese).
+    pub fn reload_font(
+        &mut self,
+        gpu: &mut GfxDevice,
+        font_path: Option<PathBuf>,
+    ) -> Result<(), String> {
+        let old_dims = self.font_atlas.atlas_dims();
+        let old_bytes = old_dims.0 * old_dims.1 * 4;
+        let new_atlas = if font_path.is_some() || self.cfg.use_system_font {
+            FontAtlas::from_config(&FontConfig {
+                explicit_path: font_path.clone(),
+                force_bitmap: false,
+            })
+        } else {
+            FontAtlas::bitmap_only()
+        };
+        let (fw, fh) = new_atlas.atlas_dims();
+        let rgba = new_atlas.initial_rgba();
+        let new_tex = gpu.create_texture(&TextureDesc {
+            width: fw as u32,
+            height: fh as u32,
+            format: TextureFormat::Rgba8,
+            sampler: if new_atlas.is_ttf() {
+                SamplerDesc::linear_clamp()
+            } else {
+                SamplerDesc::nearest_clamp()
+            },
+            mips: &[TextureMip {
+                width: fw as u32,
+                height: fh as u32,
+                data: &rgba,
+            }],
+            label: "font_atlas",
+            ..Default::default()
+        })?;
+        gpu.destroy_texture(self.font_tex);
+        let new_bytes = fw * fh * 4;
+        self.font_tex = new_tex;
+        self.font_atlas = new_atlas;
+        self.cfg.font_path = font_path;
+        self.base_vram_bytes = self.base_vram_bytes.saturating_sub(old_bytes) + new_bytes;
+        self.vram_bytes = self.vram_bytes.saturating_sub(old_bytes) + new_bytes;
+        Ok(())
+    }
+
+    /// Load a persistent UI texture (preserved across `clear_scene` zone warps), returning
+    /// `(TextureId, orig_width, orig_height)` so `.imageset` pixel rectangles map to exact UVs
+    /// even when downscaled on handhelds.
+    fn load_ui_texture(
+        &mut self,
+        gpu: &mut GfxDevice,
+        vfs: &Vfs,
+        raw_path: &str,
+    ) -> Option<(TextureId, u32, u32)> {
+        let key = normalize_path(raw_path);
+        if let Some(&(id, ow, oh, _)) = self.ui_textures.get(&key) {
+            return Some((id, ow, oh));
+        }
+        let resolved = vfs.resolve(&key)?;
+        let raw = vfs.read(&resolved).ok()?;
+        let (hdr_w, hdr_h) = peek_image_dims(&raw);
+        let max_dim = if self.handheld { 512 } else { 1024 };
+        let decoded = texture::decode_texture(&raw, &resolved, max_dim).ok()?;
+        let ow = if hdr_w > 0 { hdr_w } else { decoded.width };
+        let oh = if hdr_h > 0 { hdr_h } else { decoded.height };
+        let id = gpu
+            .create_texture(&TextureDesc {
+                width: decoded.width,
+                height: decoded.height,
+                format: TextureFormat::Rgba8,
+                sampler: SamplerDesc::linear_clamp(),
+                mips: &[TextureMip {
+                    width: decoded.width,
+                    height: decoded.height,
+                    data: &decoded.rgba,
+                }],
+                generate_mipmaps: false,
+                label: "ui_tex",
+            })
+            .ok()?;
+        let bytes = (decoded.width * decoded.height * 4) as usize;
+        self.ui_textures.insert(key, (id, ow, oh, bytes));
+        self.base_vram_bytes += bytes;
+        self.vram_bytes += bytes;
+        Some((id, ow, oh))
+    }
+
+    fn sprite_from_catalog(
+        &mut self,
+        gpu: &mut GfxDevice,
+        vfs: &Vfs,
+        cat: &ImagesetCatalog,
+        name: &str,
+    ) -> Option<SpriteRef> {
+        let (file, rect) = cat.get(name)?;
+        let (tex, ow, oh) = self.load_ui_texture(gpu, vfs, file)?;
+        let fw = ow.max(1) as f32;
+        let fh = oh.max(1) as f32;
+        Some(SpriteRef {
+            tex,
+            uv: [
+                rect.x as f32 / fw,
+                rect.y as f32 / fh,
+                (rect.x + rect.width) as f32 / fw,
+                (rect.y + rect.height) as f32 / fh,
+            ],
+            w: rect.width as f32,
+            h: rect.height as f32,
+        })
+    }
+
+    fn full_ui_sprite(&mut self, gpu: &mut GfxDevice, vfs: &Vfs, path: &str) -> Option<SpriteRef> {
+        let (tex, ow, oh) = self.load_ui_texture(gpu, vfs, path)?;
+        Some(SpriteRef {
+            tex,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            w: ow as f32,
+            h: oh as f32,
+        })
+    }
+
+    /// Load curated official UI sprites & loading screens from the game VFS (graceful `None` on
+    /// `--demo-scene` or if any sheet is absent).
+    pub fn load_ui_art(&mut self, gpu: &mut GfxDevice, vfs: &Vfs) -> UiArt {
+        let cat = ImagesetCatalog::load_paths(
+            vfs,
+            &[
+                "media/ui/hud/mainmenutexturesheets.imageset",
+                "media/ui/hud/ingametexturesheets.imageset",
+                "media/ui/hud/ingametexturesheets5.imageset",
+                "media/ui/hud/ingametexturesheets6.imageset",
+                "media/ui/icons/characters/characters.imageset",
+                "media/ui/icons/characters/characters1.imageset",
+                "media/ui/icons/pets/pets.imageset",
+                "media/ui/icons/pets/pets1.imageset",
+                "media/ui/icons/potions/potions.imageset",
+                "media/ui/icons/misc/misc.imageset",
+                "media/ui/icons/gems/gems.imageset",
+            ],
+        );
+        let class_keys = [
+            (
+                "engineericonmale",
+                "engineericonfemale",
+                "engineericonselectedmale",
+                "engineericonselectedfemale",
+            ),
+            (
+                "wanderericonmale",
+                "wanderericonfemale",
+                "wanderericonselectedmale",
+                "wanderericonselectedfemale",
+            ),
+            (
+                "arbitericonmale",
+                "arbitericonfemale",
+                "arbitericonselectedmale",
+                "arbitericonselectedfemale",
+            ),
+            (
+                "berserkericonmale",
+                "berserkericonfemale",
+                "berserkericonselectedmale",
+                "berserkericonselectedfemale",
+            ),
+        ];
+        let mut class_icons = [[None; 2]; 4];
+        let mut class_icons_sel = [[None; 2]; 4];
+        for (i, (m, f, ms, fs)) in class_keys.iter().enumerate() {
+            class_icons[i][0] = self.sprite_from_catalog(gpu, vfs, &cat, m);
+            class_icons[i][1] = self.sprite_from_catalog(gpu, vfs, &cat, f);
+            class_icons_sel[i][0] = self.sprite_from_catalog(gpu, vfs, &cat, ms);
+            class_icons_sel[i][1] = self.sprite_from_catalog(gpu, vfs, &cat, fs);
+        }
+        let pet_keys = [
+            "dogiconselected",
+            "lynxiconselected",
+            "bulldogiconselected",
+            "ferreticonselected",
+            "hawkiconselected",
+            "owliconselected",
+            "pandaiconselected",
+            "alpacaiconselected",
+        ];
+        let pet_icons = pet_keys
+            .iter()
+            .map(|k| self.sprite_from_catalog(gpu, vfs, &cat, k))
+            .collect();
+        UiArt {
+            runic_logo: self.sprite_from_catalog(gpu, vfs, &cat, "runiclogolarge"),
+            mainmenu_logo: self.sprite_from_catalog(gpu, vfs, &cat, "mainmenu_logo"),
+            letterbox_top: self.sprite_from_catalog(
+                gpu,
+                vfs,
+                &cat,
+                "mainmenu_letterboxing_top_2x1_0",
+            ),
+            letterbox_bot: self.sprite_from_catalog(
+                gpu,
+                vfs,
+                &cat,
+                "mainmenu_letterboxing_bottom_2x1_0",
+            ),
+            class_icons,
+            class_icons_sel,
+            pet_icons,
+            icon_hp_potion: self.sprite_from_catalog(gpu, vfs, &cat, "icons_potions_health_small"),
+            icon_mp_potion: self.sprite_from_catalog(gpu, vfs, &cat, "icons_potions_mana_small"),
+            icon_tp_scroll: self.sprite_from_catalog(gpu, vfs, &cat, "icons_scroll_portal"),
+            icon_id_scroll: self.sprite_from_catalog(gpu, vfs, &cat, "icons_scroll_identify"),
+            icon_ember: self.sprite_from_catalog(gpu, vfs, &cat, "icons_void_ember3"),
+            icon_quest_sigil: self.sprite_from_catalog(gpu, vfs, &cat, "ig_question_sigil_main"),
+            loading_intro: self.full_ui_sprite(gpu, vfs, "media/ui/loading/darkalchemist.dds"),
+            loading_town: self.full_ui_sprite(gpu, vfs, "media/ui/loading/esterian/city.dds"),
+            loading_pass: self.full_ui_sprite(gpu, vfs, "media/ui/loading/screens.dds"),
+            loading_grell: self.full_ui_sprite(gpu, vfs, "media/ui/loading/grell/grell.dds"),
+            sheets_loaded: cat.sheets_loaded(),
+            sprites_indexed: cat.len(),
+        }
+    }
+
     /// Release CPU-side vertex/index vectors for static batches already uploaded to the GPU.
     pub fn release_uploaded_static(&self, scene: &mut openrunic_world::scene::WorldScene) {
         for batch in &mut scene.static_batches {
@@ -542,6 +766,22 @@ impl Renderer {
     }
 
     /// Destroy all per-scene GPU meshes, cached draw descriptors, and non-demo textures (call
+    /// Free cached skinned GPU buffers for a single removed entity (e.g. live hero/pet swap).
+    pub fn evict_entity(&mut self, gpu: &mut GfxDevice, entity_id: u32) {
+        self.skinned_meshes.retain(|&(eid, _), m| {
+            if eid == entity_id {
+                gpu.destroy_buffer(m.vbo);
+                gpu.destroy_buffer(m.ibo);
+                false
+            } else {
+                true
+            }
+        });
+        self.skinned_pose_key.remove(&entity_id);
+        self.entity_bone_worlds.remove(&entity_id);
+    }
+
+    /// Release scene-specific GPU buffers/textures while preserving UI art & font atlas
     /// before swapping to a newly loaded layout/zone via a warp portal).
     pub fn clear_scene(&mut self, gpu: &mut GfxDevice) {
         for (_, m) in self.static_meshes.drain() {
@@ -1788,13 +2028,29 @@ impl Renderer {
         }
         pass.set_pipeline(self.pipe_hud);
         pass.set_uniform(0, hud_u);
-        pass.set_bindings(&Bindings {
-            vertex_buffers: &[self.hud_vbo.id],
-            index_buffer: Some((self.hud_ibo.id, IndexType::U32, 0)),
-            textures: &[self.font_tex],
-            ..Default::default()
-        });
-        pass.draw_indexed(0, self.hud_batch.indices.len() as u32, 1);
+        if self.hud_batch.spans.is_empty() {
+            pass.set_bindings(&Bindings {
+                vertex_buffers: &[self.hud_vbo.id],
+                index_buffer: Some((self.hud_ibo.id, IndexType::U32, 0)),
+                textures: &[self.font_tex],
+                ..Default::default()
+            });
+            pass.draw_indexed(0, self.hud_batch.indices.len() as u32, 1);
+            return;
+        }
+        for span in &self.hud_batch.spans {
+            if span.index_count == 0 {
+                continue;
+            }
+            let tex = span.tex.unwrap_or(self.font_tex);
+            pass.set_bindings(&Bindings {
+                vertex_buffers: &[self.hud_vbo.id],
+                index_buffer: Some((self.hud_ibo.id, IndexType::U32, 0)),
+                textures: &[tex],
+                ..Default::default()
+            });
+            pass.draw_indexed(span.index_start, span.index_count, 1);
+        }
     }
 
     /// Render offscreen and save as a binary `P6` PPM image.
@@ -1855,6 +2111,9 @@ impl Renderer {
     }
 
     pub fn destroy(self, gpu: &mut GfxDevice) {
+        for (_, (id, _, _, _)) in self.ui_textures {
+            gpu.destroy_texture(id);
+        }
         for (_, t) in self.textures {
             gpu.destroy_texture(t.id);
         }
@@ -1967,6 +2226,22 @@ fn pack_world_verts(src: &[OgreVertex], dst: &mut Vec<WorldVertex>) {
             color: v.color,
         });
     }
+}
+
+fn peek_image_dims(raw: &[u8]) -> (u32, u32) {
+    // DDS: magic "DDS ", header height @ 12, width @ 16 (little-endian).
+    if raw.len() >= 20 && &raw[0..4] == b"DDS " {
+        let h = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        let w = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        return (w, h);
+    }
+    // PNG: 8-byte sig + IHDR len/type (8 bytes) + width @ 16, height @ 20 (big-endian).
+    if raw.len() >= 24 && &raw[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        let h = u32::from_be_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        return (w, h);
+    }
+    (0, 0)
 }
 
 fn map_wrap(mode: AddressMode) -> Wrap {

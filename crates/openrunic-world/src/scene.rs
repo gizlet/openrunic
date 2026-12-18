@@ -241,6 +241,9 @@ pub struct WorldScene {
     pub static_batches: Vec<StaticBatch>,
     pub point_lights: Vec<PointLight>,
     pub spawns: Vec<SpawnPoint>,
+    pub pet_spawn: Option<Transform>,
+    pub camera_pos: Option<Vec3>,
+    pub camera_target: Option<Vec3>,
     pub warps: Vec<WarpZone>,
     pub interactables: Vec<Interactable>,
     pub music_tracks: Vec<String>,
@@ -612,7 +615,17 @@ impl WorldScene {
                 }
                 LayoutObjectKind::Model => {
                     if let Some(m) = obj.mesh.as_ref().or(obj.file.as_ref()) {
-                        if m.ends_with(".mesh") {
+                        let ml = m.to_ascii_lowercase();
+                        let hidden_marker = [
+                            "invisible",
+                            "collider",
+                            "scale_dummy",
+                            "placeholder",
+                            "editor_marker",
+                        ]
+                        .iter()
+                        .any(|k| ml.contains(k));
+                        if m.ends_with(".mesh") && !hidden_marker {
                             if let Some(ref anim) = obj.anim {
                                 out.mesh_actors.push((
                                     world,
@@ -746,7 +759,15 @@ impl WorldScene {
                         .as_deref()
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if shape.contains("circle") && obj.range > 0.05 && obj.range < 50.0 {
+                    if shape == "camera position" || obj.name.eq_ignore_ascii_case("Camera") {
+                        self.camera_pos = Some(world.position);
+                    } else if shape == "camera target"
+                        || obj.name.eq_ignore_ascii_case("Camera Target")
+                    {
+                        self.camera_target = Some(world.position);
+                    } else if shape == "point of interest" && self.pet_spawn.is_none() {
+                        self.pet_spawn = Some(world);
+                    } else if shape.contains("circle") && obj.range > 0.05 && obj.range < 50.0 {
                         out.collision_circles.push((world.position, obj.range));
                     } else if shape.contains("box") {
                         let ex = obj.extents.x * 0.5;

@@ -1,22 +1,56 @@
-//! Console-first ARPG UI screens, world-space overhead HP bars, floating combat text, and
-//! context prompts rendered through [`HudBatch`] and [`FontAtlas`] (ASCII-clean for fast startup).
+//! Console-first ARPG UI screens backed by official `.imageset` sprites (with clean fallback
+//! geometry when running `--demo-scene`), English & Simplified Chinese localization, world-space
+//! overhead HP bars, floating combat text, pet corner widget, quest tracker, and tutorial cards.
 
+use game_kit_gfx::TextureId;
 use game_kit_host::font::FontAtlas;
 use openrunic_formats::math::{Mat4, Vec3};
 use openrunic_world::entity::{EntityKind, Faction};
 use openrunic_world::GameWorld;
 
-use crate::hud::{build_arpg_hud, HudBatch};
+use crate::hud::{build_arpg_hud_ex, HudBatch};
 use crate::renderer::FrameStats;
 
 const BRONZE: [f32; 4] = [0.68, 0.52, 0.26, 0.96];
 const GOLD: [f32; 4] = [0.98, 0.86, 0.52, 1.0];
 const GOLD_HI: [f32; 4] = [1.0, 0.94, 0.68, 1.0];
-const TEXT_MAIN: [f32; 4] = [0.90, 0.92, 0.96, 0.98];
-const TEXT_DIM: [f32; 4] = [0.64, 0.70, 0.80, 0.92];
+const TEXT_MAIN: [f32; 4] = [0.92, 0.93, 0.97, 0.98];
+const TEXT_DIM: [f32; 4] = [0.68, 0.74, 0.84, 0.94];
 const PANEL_BG: [f32; 4] = [0.05, 0.06, 0.11, 0.86];
-const ROW_HI: [f32; 4] = [0.24, 0.19, 0.10, 0.92];
+const ROW_HI: [f32; 4] = [0.28, 0.21, 0.10, 0.94];
 const DIM_BG: [f32; 4] = [0.02, 0.03, 0.06, 0.58];
+const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+#[derive(Clone, Copy, Debug)]
+pub struct SpriteRef {
+    pub tex: TextureId,
+    pub uv: [f32; 4],
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UiArt {
+    pub runic_logo: Option<SpriteRef>,
+    pub mainmenu_logo: Option<SpriteRef>,
+    pub letterbox_top: Option<SpriteRef>,
+    pub letterbox_bot: Option<SpriteRef>,
+    pub class_icons: [[Option<SpriteRef>; 2]; 4],
+    pub class_icons_sel: [[Option<SpriteRef>; 2]; 4],
+    pub pet_icons: Vec<Option<SpriteRef>>,
+    pub icon_hp_potion: Option<SpriteRef>,
+    pub icon_mp_potion: Option<SpriteRef>,
+    pub icon_tp_scroll: Option<SpriteRef>,
+    pub icon_id_scroll: Option<SpriteRef>,
+    pub icon_ember: Option<SpriteRef>,
+    pub icon_quest_sigil: Option<SpriteRef>,
+    pub loading_intro: Option<SpriteRef>,
+    pub loading_town: Option<SpriteRef>,
+    pub loading_pass: Option<SpriteRef>,
+    pub loading_grell: Option<SpriteRef>,
+    pub sheets_loaded: usize,
+    pub sprites_indexed: usize,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ClassCard<'a> {
@@ -30,22 +64,76 @@ pub struct ClassCard<'a> {
     pub spd: f32,
 }
 
+#[derive(Clone, Debug)]
+pub struct SaveSlotCard {
+    pub slot: usize,
+    pub name: String,
+    pub class_id: u8,
+    pub gender: u8,
+    pub class_label: String,
+    pub level: u32,
+    pub zone: String,
+    pub diff_badge: String,
+    pub hardcore: bool,
+    pub gold: u32,
+    pub playtime_label: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CharCreateView<'a> {
+    pub row: usize,
+    pub class_id: usize,
+    pub gender: usize,
+    pub style_id: usize,
+    pub pet_id: usize,
+    pub difficulty: usize,
+    pub hardcore: bool,
+    pub name: &'a str,
+    pub pet_name: &'a str,
+    pub pet_label: &'a str,
+    pub diff_label: &'a str,
+    pub classes: &'a [ClassCard<'a>],
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum UiScreen<'a> {
-    Playing,
+    BootSplash {
+        alpha: f32,
+    },
     MainMenu {
         cursor: usize,
         items: &'a [&'a str],
         subtitle: &'a str,
     },
-    ClassSelect {
+    CharCreate(CharCreateView<'a>),
+    LoadGame {
         cursor: usize,
-        classes: &'a [ClassCard<'a>],
+        slots: &'a [SaveSlotCard],
+        confirm_delete: bool,
+    },
+    IntroCutscene {
+        page: usize,
+        total_pages: usize,
+        title: &'a str,
+        body: &'a str,
+    },
+    Loading {
+        zone_title: &'a str,
+        tip: &'a str,
+        art_idx: usize,
+    },
+    Options {
+        cursor: usize,
+        lang_label: &'a str,
+        music_pct: u32,
+        sfx_pct: u32,
+        show_telemetry: bool,
     },
     ZoneSelect {
         cursor: usize,
         zones: &'a [&'a str],
     },
+    Playing,
     Paused {
         cursor: usize,
         items: &'a [&'a str],
@@ -53,6 +141,7 @@ pub enum UiScreen<'a> {
     },
     Inventory {
         cursor: usize,
+        stash_gold: u32,
     },
     NpcDialog {
         speaker: &'a str,
@@ -63,8 +152,20 @@ pub enum UiScreen<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct UiOverlay<'a> {
     pub screen: UiScreen<'a>,
+    pub art: &'a UiArt,
+    pub zh: bool,
+    pub show_telemetry: bool,
     pub interact_prompt: Option<&'a str>,
     pub toast: Option<(&'a str, f32)>,
+}
+
+#[inline]
+fn tr<'a>(zh: bool, en: &'a str, cn: &'a str) -> &'a str {
+    if zh {
+        cn
+    } else {
+        en
+    }
 }
 
 /// Project a world-space point into top-left screen pixels using a column-major RH zero-to-one
@@ -88,9 +189,7 @@ pub fn project_world(pos: Vec3, vp: &Mat4, width: f32, height: f32) -> Option<(f
     {
         return None;
     }
-    let sx = (ndc_x * 0.5 + 0.5) * width;
-    let sy = (0.5 - ndc_y * 0.5) * height;
-    Some((sx, sy))
+    Some(((ndc_x * 0.5 + 0.5) * width, (0.5 - ndc_y * 0.5) * height))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -106,58 +205,158 @@ pub fn build_ui_frame(
     overlay: Option<&UiOverlay<'_>>,
 ) {
     let s = (height / 360.0).clamp(0.75, 2.5);
+    let empty_art = UiArt::default();
+    let art = overlay.map(|o| o.art).unwrap_or(&empty_art);
+    let zh = overlay.is_some_and(|o| o.zh);
+    let show_tel = overlay.map(|o| o.show_telemetry).unwrap_or(true);
     let screen = overlay.map(|o| o.screen).unwrap_or(UiScreen::Playing);
-    let is_title_flow = matches!(
+
+    let full_screen_ui = matches!(
         screen,
-        UiScreen::MainMenu { .. } | UiScreen::ClassSelect { .. }
+        UiScreen::BootSplash { .. }
+            | UiScreen::MainMenu { .. }
+            | UiScreen::CharCreate(_)
+            | UiScreen::LoadGame { .. }
+            | UiScreen::IntroCutscene { .. }
+            | UiScreen::Loading { .. }
     );
 
-    if is_title_flow {
+    if full_screen_ui {
         batch.clear();
     } else {
-        build_arpg_hud(batch, atlas, width, height, world, stats);
+        build_arpg_hud_ex(batch, atlas, width, height, world, stats, show_tel);
         draw_world_overlays(batch, atlas, width, height, s, vp, cam_eye, world);
-        draw_profile_strip(batch, atlas, width, height, s, world);
+        draw_playing_widgets(batch, atlas, width, height, s, world, art, zh, show_tel);
     }
 
     match screen {
-        UiScreen::Playing => {
-            if let Some(prompt) = overlay.and_then(|o| o.interact_prompt) {
-                draw_interact_prompt(batch, atlas, width, height, s, prompt);
-            }
+        UiScreen::BootSplash { alpha } => {
+            draw_boot_splash(batch, atlas, width, height, s, art, zh, alpha)
         }
         UiScreen::MainMenu {
             cursor,
             items,
             subtitle,
-        } => draw_main_menu(batch, atlas, width, height, s, cursor, items, subtitle),
-        UiScreen::ClassSelect { cursor, classes } => {
-            draw_class_select(batch, atlas, width, height, s, cursor, classes)
-        }
+        } => draw_main_menu(
+            batch, atlas, width, height, s, art, zh, cursor, items, subtitle,
+        ),
+        UiScreen::CharCreate(v) => draw_char_create(batch, atlas, width, height, s, art, zh, &v),
+        UiScreen::LoadGame {
+            cursor,
+            slots,
+            confirm_delete,
+        } => draw_load_game(
+            batch,
+            atlas,
+            width,
+            height,
+            s,
+            art,
+            zh,
+            cursor,
+            slots,
+            confirm_delete,
+        ),
+        UiScreen::IntroCutscene {
+            page,
+            total_pages,
+            title,
+            body,
+        } => draw_intro_cutscene(
+            batch,
+            atlas,
+            width,
+            height,
+            s,
+            art,
+            zh,
+            page,
+            total_pages,
+            title,
+            body,
+        ),
+        UiScreen::Loading {
+            zone_title,
+            tip,
+            art_idx,
+        } => draw_loading(
+            batch, atlas, width, height, s, art, zh, zone_title, tip, art_idx,
+        ),
+        UiScreen::Options {
+            cursor,
+            lang_label,
+            music_pct,
+            sfx_pct,
+            show_telemetry,
+        } => draw_options(
+            batch,
+            atlas,
+            width,
+            height,
+            s,
+            zh,
+            cursor,
+            lang_label,
+            music_pct,
+            sfx_pct,
+            show_telemetry,
+        ),
         UiScreen::ZoneSelect { cursor, zones } => {
-            draw_zone_select(batch, atlas, width, height, s, cursor, zones)
+            draw_zone_select(batch, atlas, width, height, s, zh, cursor, zones)
+        }
+        UiScreen::Playing => {
+            if let Some(ref tip) = world.quests.pending_tutorial {
+                draw_tutorial_card(
+                    batch,
+                    atlas,
+                    width,
+                    height,
+                    s,
+                    zh,
+                    tr(zh, tip.title_en, tip.title_zh),
+                    tr(zh, tip.body_en, tip.body_zh),
+                );
+            } else if let Some(prompt) = overlay.and_then(|o| o.interact_prompt) {
+                draw_interact_prompt(batch, atlas, width, height, s, prompt);
+            }
         }
         UiScreen::Paused {
             cursor,
             items,
             show_controls,
-        } => draw_pause_menu(batch, atlas, width, height, s, cursor, items, show_controls),
-        UiScreen::Inventory { cursor } => {
-            draw_inventory(batch, atlas, width, height, s, world, cursor)
-        }
+        } => draw_pause_menu(
+            batch,
+            atlas,
+            width,
+            height,
+            s,
+            zh,
+            cursor,
+            items,
+            show_controls,
+        ),
+        UiScreen::Inventory { cursor, stash_gold } => draw_inventory(
+            batch, atlas, width, height, s, art, zh, world, cursor, stash_gold,
+        ),
         UiScreen::NpcDialog { speaker, body } => {
-            draw_npc_dialog(batch, atlas, width, height, s, speaker, body)
+            draw_npc_dialog(batch, atlas, width, height, s, zh, speaker, body)
         }
     }
 
     if let Some((msg, alpha)) = overlay.and_then(|o| o.toast) {
         if alpha > 0.02 {
-            draw_toast(batch, atlas, width, s, msg, alpha.clamp(0.0, 1.0));
+            let ty = if matches!(screen, UiScreen::Playing | UiScreen::NpcDialog { .. }) && show_tel
+            {
+                64.0 * s
+            } else {
+                16.0 * s
+            };
+            draw_toast(batch, atlas, width, s, ty, msg, alpha.clamp(0.0, 1.0));
         }
     }
 }
 
-fn draw_centered_text(
+fn draw_centered(
     batch: &mut HudBatch,
     atlas: &mut FontAtlas,
     cx: f32,
@@ -170,6 +369,38 @@ fn draw_centered_text(
     batch.text(atlas, cx - tw * 0.5, y, scale, color, text);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_wrapped(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    line_h: f32,
+    max_lines: usize,
+    scale: f32,
+    color: [f32; 4],
+    text: &str,
+) {
+    let lines = atlas.wrap_text_px(text, scale, max_w.max(20.0));
+    for (i, ln) in lines.into_iter().take(max_lines).enumerate() {
+        batch.text(atlas, x, y + i as f32 * line_h, scale, color, &ln);
+    }
+}
+
+fn draw_cover_sprite(batch: &mut HudBatch, sp: SpriteRef, width: f32, height: f32, tint: [f32; 4]) {
+    let sa = (sp.w / sp.h.max(1.0)).max(0.1);
+    let wa = (width / height.max(1.0)).max(0.1);
+    let (dw, dh) = if wa > sa {
+        (width, width / sa)
+    } else {
+        (height * sa, height)
+    };
+    let dx = (width - dw) * 0.5;
+    let dy = (height - dh) * 0.5;
+    batch.sprite(sp.tex, dx, dy, dw, dh, sp.uv, tint);
+}
+
 fn draw_hint_bar(
     batch: &mut HudBatch,
     atlas: &mut FontAtlas,
@@ -178,9 +409,9 @@ fn draw_hint_bar(
     s: f32,
     text: &str,
 ) {
-    let bh = 20.0 * s;
+    let bh = 18.0 * s;
     let by = height - bh;
-    batch.rect(atlas, 0.0, by, width, bh, [0.03, 0.04, 0.08, 0.80]);
+    batch.rect(atlas, 0.0, by, width, bh, [0.02, 0.03, 0.06, 0.84]);
     batch.rect(
         atlas,
         0.0,
@@ -189,14 +420,911 @@ fn draw_hint_bar(
         (1.0 * s).max(1.0),
         [BRONZE[0], BRONZE[1], BRONZE[2], 0.55],
     );
-    draw_centered_text(
+    draw_centered(
         batch,
         atlas,
         width * 0.5,
-        by + 5.0 * s,
-        0.68 * s,
+        by + 4.0 * s,
+        0.64 * s,
         TEXT_DIM,
         text,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_boot_splash(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    s: f32,
+    art: &UiArt,
+    zh: bool,
+    alpha: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    batch.rect(atlas, 0.0, 0.0, width, height, [0.01, 0.01, 0.02, 1.0]);
+    let cx = width * 0.5;
+    let cy = height * 0.5;
+    if let Some(logo) = art.runic_logo {
+        let lh = 112.0 * s;
+        let lw = lh * (logo.w / logo.h.max(1.0));
+        batch.sprite(
+            logo.tex,
+            cx - lw * 0.5,
+            cy - lh * 0.72,
+            lw,
+            lh,
+            logo.uv,
+            [1.0, 1.0, 1.0, a],
+        );
+    } else {
+        draw_centered(
+            batch,
+            atlas,
+            cx,
+            cy - 28.0 * s,
+            1.8 * s,
+            [GOLD_HI[0], GOLD_HI[1], GOLD_HI[2], a],
+            "RUNIC",
+        );
+    }
+    draw_centered(
+        batch,
+        atlas,
+        cx,
+        cy + 46.0 * s,
+        0.92 * s,
+        [GOLD[0], GOLD[1], GOLD[2], a],
+        "OPENRUNIC  |  CLEAN-ROOM ENGINE",
+    );
+    draw_centered(
+        batch,
+        atlas,
+        cx,
+        cy + 66.0 * s,
+        0.66 * s,
+        [TEXT_DIM[0], TEXT_DIM[1], TEXT_DIM[2], a * 0.85],
+        tr(
+            zh,
+            "Powered by game-kit RHI  |  Zero-unsafe Rust",
+            "基于 game-kit RHI 构建  |  零 unsafe 纯 Rust",
+        ),
+    );
+    draw_centered(
+        batch,
+        atlas,
+        cx,
+        height - 24.0 * s,
+        0.60 * s,
+        [TEXT_DIM[0], TEXT_DIM[1], TEXT_DIM[2], 0.65],
+        tr(zh, "Press A / Enter to skip", "按 A / 回车 跳过"),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_main_menu(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    s: f32,
+    art: &UiArt,
+    zh: bool,
+    cursor: usize,
+    items: &[&str],
+    subtitle: &str,
+) {
+    // Cinematic top/bottom letterboxing using official mainmenutexturesheets sprites.
+    let lb_h = 46.0 * s;
+    if let Some(top) = art.letterbox_top {
+        batch.sprite(
+            top.tex,
+            0.0,
+            0.0,
+            width,
+            lb_h,
+            top.uv,
+            [1.0, 1.0, 1.0, 0.90],
+        );
+    } else {
+        batch.rect(atlas, 0.0, 0.0, width, lb_h * 0.5, [0.01, 0.01, 0.02, 0.72]);
+    }
+    if let Some(bot) = art.letterbox_bot {
+        batch.sprite(
+            bot.tex,
+            0.0,
+            height - lb_h,
+            width,
+            lb_h,
+            bot.uv,
+            [1.0, 1.0, 1.0, 0.90],
+        );
+    }
+    // Soft graduated left-side scrim so the menu reads crisply without a hard vertical edge.
+    let left_w = 224.0 * s;
+    let strips = 8usize;
+    let total_scrim = left_w + 56.0 * s;
+    let sw = total_scrim / strips as f32;
+    for i in 0..strips {
+        let t = 1.0 - (i as f32 / strips as f32);
+        let a = 0.50 * t * t;
+        batch.rect(
+            atlas,
+            i as f32 * sw,
+            0.0,
+            sw + 0.5,
+            height,
+            [0.02, 0.02, 0.05, a],
+        );
+    }
+
+    // Official Torchlight II logo (or clean OpenRunic plaque in demo mode).
+    let logo_cx = left_w * 0.52;
+    let logo_y = 22.0 * s;
+    let menu_y = if let Some(logo) = art.mainmenu_logo {
+        let lw = 210.0 * s;
+        let lh = lw * (logo.h / logo.w.max(1.0));
+        batch.sprite(logo.tex, logo_cx - lw * 0.5, logo_y, lw, lh, logo.uv, WHITE);
+        logo_y + lh + 10.0 * s
+    } else {
+        let ew = 196.0 * s;
+        let eh = 48.0 * s;
+        batch.rect(
+            atlas,
+            logo_cx - ew * 0.5,
+            logo_y + 10.0 * s,
+            ew,
+            eh,
+            [0.05, 0.05, 0.10, 0.86],
+        );
+        batch.border_rect(
+            atlas,
+            logo_cx - ew * 0.5,
+            logo_y + 10.0 * s,
+            ew,
+            eh,
+            1.5,
+            GOLD,
+        );
+        draw_centered(
+            batch,
+            atlas,
+            logo_cx,
+            logo_y + 19.0 * s,
+            1.7 * s,
+            GOLD_HI,
+            "OPENRUNIC",
+        );
+        draw_centered(
+            batch,
+            atlas,
+            logo_cx,
+            logo_y + 42.0 * s,
+            0.60 * s,
+            TEXT_DIM,
+            subtitle,
+        );
+        logo_y + eh + 24.0 * s
+    };
+
+    // Vertical menu panel anchored on the left.
+    let row_h = 25.0 * s;
+    let mw = 176.0 * s;
+    let mh = items.len() as f32 * row_h + 16.0 * s;
+    let mx = logo_cx - mw * 0.5;
+    batch.rect(atlas, mx, menu_y, mw, mh, [0.04, 0.05, 0.09, 0.80]);
+    batch.border_rect(atlas, mx, menu_y, mw, mh, (1.4 * s).max(1.0), BRONZE);
+    for (i, label) in items.iter().enumerate() {
+        let ry = menu_y + 8.0 * s + i as f32 * row_h;
+        let sel = i == cursor;
+        if sel {
+            batch.rect(
+                atlas,
+                mx + 6.0 * s,
+                ry,
+                mw - 12.0 * s,
+                row_h - 3.0 * s,
+                ROW_HI,
+            );
+            batch.border_rect(
+                atlas,
+                mx + 6.0 * s,
+                ry,
+                mw - 12.0 * s,
+                row_h - 3.0 * s,
+                1.0,
+                GOLD,
+            );
+        }
+        let col = if sel { GOLD_HI } else { TEXT_MAIN };
+        let txt = if sel {
+            format!("> {label} <")
+        } else {
+            (*label).to_string()
+        };
+        let clipped = atlas.truncate_to_width(&txt, 0.84 * s, mw - 18.0 * s);
+        draw_centered(batch, atlas, logo_cx, ry + 5.5 * s, 0.84 * s, col, &clipped);
+    }
+
+    // Subtle version & Runic emblem at bottom-right.
+    let ver = "OpenRunic M3";
+    let vw = atlas.measure_text(ver, 0.58 * s);
+    batch.text(
+        atlas,
+        width - vw - 10.0 * s,
+        height - 30.0 * s,
+        0.58 * s,
+        TEXT_DIM,
+        ver,
+    );
+
+    draw_hint_bar(
+        batch,
+        atlas,
+        width,
+        height,
+        s,
+        tr(
+            zh,
+            "[D-Pad / Stick] Navigate   [A / Enter] Select   [Start+Sel] Quit",
+            "[十字键/摇杆] 选择   [A / 回车] 确认   [Start+Sel] 退出",
+        ),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_char_create(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    s: f32,
+    art: &UiArt,
+    zh: bool,
+    v: &CharCreateView<'_>,
+) {
+    // Left-anchored panel so the live 3D hero & pet remain fully visible on the right.
+    let px = 10.0 * s;
+    let py = 12.0 * s;
+    let pw = (224.0 * s).min(width * 0.44);
+    let ph = height - 42.0 * s;
+    batch.rect(atlas, px, py, pw, ph, [0.04, 0.05, 0.10, 0.90]);
+    batch.border_rect(atlas, px, py, pw, ph, (1.6 * s).max(1.2), GOLD);
+
+    draw_centered(
+        batch,
+        atlas,
+        px + pw * 0.5,
+        py + 8.0 * s,
+        1.02 * s,
+        GOLD_HI,
+        tr(zh, "CREATE CHARACTER", "创建新角色"),
+    );
+
+    // Row 0: 4 official class portrait icons
+    let icon_sz = 39.0 * s;
+    let gap = 6.0 * s;
+    let ix0 = px + (pw - (icon_sz * 4.0 + gap * 3.0)) * 0.5;
+    let iy = py + 28.0 * s;
+    let g = v.gender.min(1);
+    for (i, c) in v.classes.iter().take(4).enumerate() {
+        let ix = ix0 + i as f32 * (icon_sz + gap);
+        let sel = i == v.class_id;
+        batch.rect(
+            atlas,
+            ix,
+            iy,
+            icon_sz,
+            icon_sz,
+            if sel {
+                ROW_HI
+            } else {
+                [0.08, 0.09, 0.15, 0.95]
+            },
+        );
+        let sp = if sel {
+            art.class_icons_sel[i][g].or(art.class_icons[i][g])
+        } else {
+            art.class_icons[i][g]
+        };
+        if let Some(sp) = sp {
+            batch.sprite(
+                sp.tex,
+                ix + 2.0,
+                iy + 2.0,
+                icon_sz - 4.0,
+                icon_sz - 4.0,
+                sp.uv,
+                WHITE,
+            );
+        } else {
+            batch.rect(atlas, ix + 3.0, iy + 3.0, icon_sz - 6.0, 5.0 * s, c.accent);
+            let abbr: String = c.name.chars().take(3).collect();
+            draw_centered(
+                batch,
+                atlas,
+                ix + icon_sz * 0.5,
+                iy + 18.0 * s,
+                0.60 * s,
+                TEXT_MAIN,
+                &abbr,
+            );
+        }
+        let bcol = if sel && v.row == 0 {
+            GOLD_HI
+        } else if sel {
+            GOLD
+        } else {
+            BRONZE
+        };
+        batch.border_rect(
+            atlas,
+            ix,
+            iy,
+            icon_sz,
+            icon_sz,
+            if sel { 2.0 } else { 1.0 },
+            bcol,
+        );
+    }
+
+    let cls = v.classes.get(v.class_id).unwrap_or(&v.classes[0]);
+    draw_centered(
+        batch,
+        atlas,
+        px + pw * 0.5,
+        iy + icon_sz + 4.0 * s,
+        0.92 * s,
+        cls.accent,
+        cls.name,
+    );
+    draw_wrapped(
+        batch,
+        atlas,
+        px + 12.0 * s,
+        iy + icon_sz + 18.0 * s,
+        pw - 24.0 * s,
+        11.0 * s,
+        2,
+        0.60 * s,
+        TEXT_DIM,
+        cls.role,
+    );
+
+    // Compact selectable option rows (1..=6)
+    let start_y = iy + icon_sz + 42.0 * s;
+    let rh = 20.0 * s;
+    let gender_str = if v.gender == 0 {
+        tr(zh, "Male", "男性")
+    } else {
+        tr(zh, "Female", "女性")
+    };
+    let style_str = format!("{} {}", tr(zh, "Style", "外观"), v.style_id + 1);
+    let hc_str = if v.hardcore {
+        tr(zh, "ON (1 Life)", "开启（一命）")
+    } else {
+        tr(zh, "Off", "关闭")
+    };
+    let pet_str = format!("{} ({})", v.pet_label, v.pet_name);
+    let rows: [(&str, &str); 6] = [
+        (tr(zh, "Gender", "性别"), gender_str),
+        (tr(zh, "Appearance", "外观"), &style_str),
+        (tr(zh, "Pet", "宠物"), &pet_str),
+        (tr(zh, "Name", "名字"), v.name),
+        (tr(zh, "Difficulty", "难度"), v.diff_label),
+        (tr(zh, "Hardcore", "硬核"), hc_str),
+    ];
+    for (idx, (k, val)) in rows.iter().enumerate() {
+        let r_id = idx + 1;
+        let ry = start_y + idx as f32 * rh;
+        let sel = v.row == r_id;
+        if sel {
+            batch.rect(atlas, px + 8.0 * s, ry, pw - 16.0 * s, rh - 2.0 * s, ROW_HI);
+            batch.border_rect(
+                atlas,
+                px + 8.0 * s,
+                ry,
+                pw - 16.0 * s,
+                rh - 2.0 * s,
+                1.0,
+                GOLD,
+            );
+        }
+        batch.text(atlas, px + 14.0 * s, ry + 4.0 * s, 0.68 * s, GOLD, k);
+        let disp = if sel {
+            format!("< {val} >")
+        } else {
+            (*val).to_string()
+        };
+        let clipped = atlas.truncate_to_width(&disp, 0.64 * s, pw * 0.52);
+        let vw = atlas.measure_text(&clipped, 0.64 * s);
+        let vcol = if r_id == 6 && v.hardcore {
+            [1.0, 0.36, 0.32, 1.0]
+        } else if sel {
+            GOLD_HI
+        } else {
+            TEXT_MAIN
+        };
+        batch.text(
+            atlas,
+            px + pw - vw - 14.0 * s,
+            ry + 4.0 * s,
+            0.64 * s,
+            vcol,
+            &clipped,
+        );
+    }
+
+    // Pet portrait mini preview badge on top-right
+    if let Some(Some(psp)) = art.pet_icons.get(v.pet_id) {
+        let psz = 40.0 * s;
+        let pbx = width - psz - 14.0 * s;
+        let pby = 14.0 * s;
+        batch.rect(atlas, pbx, pby, psz, psz, PANEL_BG);
+        batch.sprite(
+            psp.tex,
+            pbx + 2.0,
+            pby + 2.0,
+            psz - 4.0,
+            psz - 4.0,
+            psp.uv,
+            WHITE,
+        );
+        batch.border_rect(atlas, pbx, pby, psz, psz, 1.4, GOLD);
+    }
+
+    // Stat bars summary
+    let sy = start_y + 6.0 * rh + 6.0 * s;
+    let stats_line = format!(
+        "HP {:.0}  MP {:.0}  DMG {:.0}  SPD {:.1}",
+        cls.hp, cls.mp, cls.dmg, cls.spd
+    );
+    draw_centered(
+        batch,
+        atlas,
+        px + pw * 0.5,
+        sy,
+        0.62 * s,
+        TEXT_MAIN,
+        &stats_line,
+    );
+    let wep_line = format!("{}: {}", tr(zh, "Weapon", "武器"), cls.weapon);
+    draw_centered(
+        batch,
+        atlas,
+        px + pw * 0.5,
+        sy + 13.0 * s,
+        0.60 * s,
+        GOLD,
+        &wep_line,
+    );
+
+    // Row 7: Start Adventure button
+    let by = py + ph - 28.0 * s;
+    let sel_go = v.row == 7;
+    batch.rect(
+        atlas,
+        px + 22.0 * s,
+        by,
+        pw - 44.0 * s,
+        21.0 * s,
+        if sel_go {
+            [0.46, 0.30, 0.10, 0.96]
+        } else {
+            [0.14, 0.12, 0.16, 0.92]
+        },
+    );
+    batch.border_rect(
+        atlas,
+        px + 22.0 * s,
+        by,
+        pw - 44.0 * s,
+        21.0 * s,
+        if sel_go { 2.0 } else { 1.2 },
+        if sel_go { GOLD_HI } else { BRONZE },
+    );
+    draw_centered(
+        batch,
+        atlas,
+        px + pw * 0.5,
+        by + 4.5 * s,
+        0.82 * s,
+        if sel_go { GOLD_HI } else { TEXT_MAIN },
+        tr(zh, "BEGIN ADVENTURE", "开始冒险"),
+    );
+
+    draw_hint_bar(
+        batch,
+        atlas,
+        width,
+        height,
+        s,
+        tr(
+            zh,
+            "[Up/Down] Row   [Left/Right] Change   [A] Start   [B] Back",
+            "[上/下] 切换项   [左/右] 修改   [A] 开始冒险   [B] 返回",
+        ),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_load_game(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    s: f32,
+    art: &UiArt,
+    zh: bool,
+    cursor: usize,
+    slots: &[SaveSlotCard],
+    confirm_delete: bool,
+) {
+    batch.rect(atlas, 0.0, 0.0, width, height, [0.02, 0.03, 0.06, 0.62]);
+    let cx = width * 0.5;
+    let pw = 340.0 * s;
+    let ph = 248.0 * s;
+    let px = cx - pw * 0.5;
+    let py = (height - ph) * 0.5 - 6.0 * s;
+    batch.rect(atlas, px, py, pw, ph, PANEL_BG);
+    batch.border_rect(atlas, px, py, pw, ph, 1.6, GOLD);
+    draw_centered(
+        batch,
+        atlas,
+        cx,
+        py + 10.0 * s,
+        1.05 * s,
+        GOLD_HI,
+        tr(zh, "LOAD CHARACTER", "读取存档"),
+    );
+
+    if slots.is_empty() {
+        draw_centered(
+            batch,
+            atlas,
+            cx,
+            py + ph * 0.48,
+            0.80 * s,
+            TEXT_DIM,
+            tr(zh, "No saved characters yet.", "暂无已保存的角色。"),
+        );
+    } else {
+        let rh = 32.0 * s;
+        let visible = 6usize;
+        for (i, sl) in slots.iter().take(visible).enumerate() {
+            let ry = py + 34.0 * s + i as f32 * (rh + 3.0 * s);
+            let sel = i == cursor;
+            batch.rect(
+                atlas,
+                px + 10.0 * s,
+                ry,
+                pw - 20.0 * s,
+                rh,
+                if sel {
+                    ROW_HI
+                } else {
+                    [0.08, 0.09, 0.14, 0.90]
+                },
+            );
+            let isz = rh - 4.0 * s;
+            let ci = (sl.class_id as usize).min(3);
+            let gi = (sl.gender as usize).min(1);
+            if let Some(sp) = art.class_icons_sel[ci][gi].or(art.class_icons[ci][gi]) {
+                batch.sprite(sp.tex, px + 13.0 * s, ry + 2.0 * s, isz, isz, sp.uv, WHITE);
+            }
+            let tx = px + 18.0 * s + isz;
+            let header = format!(
+                "{}  -  Lv.{} {}{}",
+                sl.name,
+                sl.level,
+                sl.class_label,
+                if sl.hardcore { " [HC]" } else { "" }
+            );
+            let hclip = atlas.truncate_to_width(&header, 0.72 * s, pw - 42.0 * s - isz);
+            batch.text(
+                atlas,
+                tx,
+                ry + 4.0 * s,
+                0.72 * s,
+                if sel { GOLD_HI } else { TEXT_MAIN },
+                &hclip,
+            );
+            let sub = format!(
+                "{}  |  {}  |  {} G  |  {}",
+                sl.zone, sl.diff_badge, sl.gold, sl.playtime_label
+            );
+            let sclip = atlas.truncate_to_width(&sub, 0.58 * s, pw - 42.0 * s - isz);
+            batch.text(atlas, tx, ry + 18.0 * s, 0.58 * s, TEXT_DIM, &sclip);
+            batch.border_rect(
+                atlas,
+                px + 10.0 * s,
+                ry,
+                pw - 20.0 * s,
+                rh,
+                if sel { 1.6 } else { 1.0 },
+                if sel { GOLD_HI } else { BRONZE },
+            );
+        }
+    }
+
+    if confirm_delete {
+        let bw = 240.0 * s;
+        let bh = 54.0 * s;
+        batch.rect(
+            atlas,
+            cx - bw * 0.5,
+            py + ph * 0.5 - bh * 0.5,
+            bw,
+            bh,
+            [0.12, 0.04, 0.05, 0.96],
+        );
+        batch.border_rect(
+            atlas,
+            cx - bw * 0.5,
+            py + ph * 0.5 - bh * 0.5,
+            bw,
+            bh,
+            2.0,
+            [1.0, 0.35, 0.3, 1.0],
+        );
+        draw_centered(
+            batch,
+            atlas,
+            cx,
+            py + ph * 0.5 - 16.0 * s,
+            0.78 * s,
+            GOLD_HI,
+            tr(zh, "Delete this character?", "确认删除该角色？"),
+        );
+        draw_centered(
+            batch,
+            atlas,
+            cx,
+            py + ph * 0.5 + 4.0 * s,
+            0.66 * s,
+            TEXT_MAIN,
+            tr(zh, "[A] Delete    [B] Cancel", "[A] 确认删除    [B] 取消"),
+        );
+    }
+
+    draw_hint_bar(
+        batch,
+        atlas,
+        width,
+        height,
+        s,
+        tr(
+            zh,
+            "[D-Pad] Select   [A] Load   [Y] Delete   [B] Back",
+            "[十字键] 选择   [A] 读取   [Y] 删除   [B] 返回",
+        ),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_intro_cutscene(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    s: f32,
+    art: &UiArt,
+    zh: bool,
+    page: usize,
+    total_pages: usize,
+    title: &str,
+    body: &str,
+) {
+    batch.rect(atlas, 0.0, 0.0, width, height, [0.01, 0.01, 0.02, 1.0]);
+    let bg = match page % 3 {
+        0 => art.loading_intro.or(art.loading_pass),
+        1 => art.loading_town.or(art.loading_pass),
+        _ => art.loading_grell.or(art.loading_pass),
+    };
+    if let Some(sp) = bg {
+        draw_cover_sprite(batch, sp, width, height, [0.82, 0.80, 0.78, 1.0]);
+    }
+    let bh = 104.0 * s;
+    let by = height - bh;
+    batch.rect(atlas, 0.0, by, width, bh, [0.02, 0.02, 0.05, 0.88]);
+    batch.rect(atlas, 0.0, by, width, 1.5, GOLD);
+    let cx = width * 0.5;
+    draw_centered(batch, atlas, cx, by + 12.0 * s, 1.05 * s, GOLD_HI, title);
+    draw_wrapped(
+        batch,
+        atlas,
+        36.0 * s,
+        by + 34.0 * s,
+        width - 72.0 * s,
+        14.0 * s,
+        3,
+        0.74 * s,
+        TEXT_MAIN,
+        body,
+    );
+    let dot_gap = 12.0 * s;
+    let dx0 = cx - (total_pages.saturating_sub(1) as f32 * dot_gap) * 0.5;
+    let dy = height - 13.0 * s;
+    for i in 0..total_pages {
+        let dcol = if i == page {
+            GOLD_HI
+        } else {
+            [BRONZE[0], BRONZE[1], BRONZE[2], 0.55]
+        };
+        let dr = if i == page { 3.2 * s } else { 2.2 * s };
+        batch.circle(atlas, dx0 + i as f32 * dot_gap, dy, dr, 10, dcol);
+    }
+    let skip = tr(
+        zh,
+        "[A] Next   [B/Start] Skip",
+        "[A] 下一页   [B/Start] 跳过",
+    );
+    let sw = atlas.measure_text(skip, 0.60 * s);
+    batch.text(
+        atlas,
+        width - sw - 12.0 * s,
+        height - 17.0 * s,
+        0.60 * s,
+        TEXT_DIM,
+        skip,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_loading(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    s: f32,
+    art: &UiArt,
+    zh: bool,
+    zone_title: &str,
+    tip: &str,
+    art_idx: usize,
+) {
+    batch.rect(atlas, 0.0, 0.0, width, height, [0.02, 0.02, 0.04, 1.0]);
+    let bg = match art_idx % 3 {
+        0 => art.loading_pass.or(art.loading_town),
+        1 => art.loading_town.or(art.loading_pass),
+        _ => art.loading_grell.or(art.loading_intro),
+    };
+    if let Some(sp) = bg {
+        draw_cover_sprite(batch, sp, width, height, [0.75, 0.75, 0.78, 1.0]);
+    }
+    let bh = 78.0 * s;
+    let by = height - bh;
+    batch.rect(atlas, 0.0, by, width, bh, [0.02, 0.02, 0.05, 0.88]);
+    batch.rect(atlas, 0.0, by, width, 1.5, GOLD);
+    let cx = width * 0.5;
+    let heading = format!("{}  {}", tr(zh, "LOADING", "正在加载"), zone_title);
+    draw_centered(batch, atlas, cx, by + 12.0 * s, 1.02 * s, GOLD_HI, &heading);
+    let bw = 240.0 * s;
+    batch.rect(
+        atlas,
+        cx - bw * 0.5,
+        by + 34.0 * s,
+        bw,
+        6.0 * s,
+        [0.10, 0.11, 0.16, 0.95],
+    );
+    batch.rect(
+        atlas,
+        cx - bw * 0.5,
+        by + 34.0 * s,
+        bw * 0.65,
+        6.0 * s,
+        GOLD,
+    );
+    draw_centered(batch, atlas, cx, by + 48.0 * s, 0.66 * s, TEXT_DIM, tip);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_options(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    s: f32,
+    zh: bool,
+    cursor: usize,
+    lang_label: &str,
+    music_pct: u32,
+    sfx_pct: u32,
+    show_telemetry: bool,
+) {
+    batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
+    let cx = width * 0.5;
+    let pw = 290.0 * s;
+    let rh = 26.0 * s;
+    let rows_count = 5usize;
+    let ph = rows_count as f32 * rh + 48.0 * s;
+    let px = cx - pw * 0.5;
+    let py = (height - ph) * 0.5 - 6.0 * s;
+    batch.rect(atlas, px, py, pw, ph, PANEL_BG);
+    batch.border_rect(atlas, px, py, pw, ph, 1.6, GOLD);
+    draw_centered(
+        batch,
+        atlas,
+        cx,
+        py + 10.0 * s,
+        1.05 * s,
+        GOLD_HI,
+        tr(zh, "OPTIONS", "游戏设置"),
+    );
+    let mus = format!("{music_pct}%");
+    let sfx = format!("{sfx_pct}%");
+    let tel = if show_telemetry {
+        tr(zh, "On", "开启")
+    } else {
+        tr(zh, "Off", "关闭")
+    };
+    let rows: [(&str, &str); 5] = [
+        (tr(zh, "Language", "语言"), lang_label),
+        (tr(zh, "Music Volume", "音乐音量"), &mus),
+        (tr(zh, "SFX Volume", "音效音量"), &sfx),
+        (tr(zh, "FPS / VRAM Badge", "性能角标"), tel),
+        (tr(zh, "Back", "返回"), ""),
+    ];
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let ry = py + 36.0 * s + i as f32 * rh;
+        let sel = i == cursor;
+        if sel {
+            batch.rect(
+                atlas,
+                px + 10.0 * s,
+                ry,
+                pw - 20.0 * s,
+                rh - 3.0 * s,
+                ROW_HI,
+            );
+            batch.border_rect(
+                atlas,
+                px + 10.0 * s,
+                ry,
+                pw - 20.0 * s,
+                rh - 3.0 * s,
+                1.0,
+                GOLD,
+            );
+        }
+        batch.text(
+            atlas,
+            px + 18.0 * s,
+            ry + 6.0 * s,
+            0.76 * s,
+            if sel { GOLD_HI } else { GOLD },
+            k,
+        );
+        if !v.is_empty() {
+            let disp = if sel {
+                format!("< {v} >")
+            } else {
+                (*v).to_string()
+            };
+            let vw = atlas.measure_text(&disp, 0.74 * s);
+            batch.text(
+                atlas,
+                px + pw - vw - 18.0 * s,
+                ry + 6.0 * s,
+                0.74 * s,
+                if sel { GOLD_HI } else { TEXT_MAIN },
+                &disp,
+            );
+        }
+    }
+    draw_hint_bar(
+        batch,
+        atlas,
+        width,
+        height,
+        s,
+        tr(
+            zh,
+            "[Left/Right] Adjust   [A] Toggle   [B] Save & Back",
+            "[左/右] 调整   [A] 切换   [B] 保存并返回",
+        ),
     );
 }
 
@@ -211,9 +1339,13 @@ fn draw_world_overlays(
     cam_eye: Vec3,
     world: &GameWorld,
 ) {
-    // Overhead HP bars for hostile monsters (and damaged friendly NPCs) within 26m.
     for e in &world.entities {
-        if !e.is_alive() || e.kind == EntityKind::Player || e.kind == EntityKind::Prop {
+        if !e.is_alive()
+            || matches!(
+                e.kind,
+                EntityKind::Player | EntityKind::Pet | EntityKind::Prop
+            )
+        {
             continue;
         }
         let damaged = e.hp < e.max_hp - 0.5;
@@ -232,7 +1364,7 @@ fn draw_world_overlays(
         let bh = 4.5 * s;
         let frac = (e.hp / e.max_hp.max(1.0)).clamp(0.0, 1.0);
         batch.rect(
-            batch_atlas_ref(atlas),
+            atlas,
             sx - bw * 0.5 - 1.0,
             sy - 1.0,
             bw + 2.0,
@@ -244,21 +1376,12 @@ fn draw_world_overlays(
         } else {
             [0.30, 0.86, 0.42, 0.96]
         };
-        batch.rect(
-            batch_atlas_ref(atlas),
-            sx - bw * 0.5,
-            sy,
-            bw * frac,
-            bh,
-            col,
-        );
+        batch.rect(atlas, sx - bw * 0.5, sy, bw * frac, bh, col);
         if (damaged || dist < 12.0) && !e.name.trim().is_empty() {
             let short = atlas.truncate_to_width(&e.name, 0.58 * s, 96.0 * s);
-            draw_centered_text(batch, atlas, sx, sy - 10.0 * s, 0.58 * s, TEXT_MAIN, &short);
+            draw_centered(batch, atlas, sx, sy - 10.0 * s, 0.58 * s, TEXT_MAIN, &short);
         }
     }
-
-    // Floating combat & reward text.
     for ft in &world.floating_texts {
         let Some((sx, sy)) = project_world(ft.pos, vp, width, height) else {
             continue;
@@ -266,64 +1389,233 @@ fn draw_world_overlays(
         let t = (ft.age / ft.lifetime.max(0.1)).clamp(0.0, 1.0);
         let alpha = (1.0 - t * t).clamp(0.0, 1.0);
         let col = [ft.color[0], ft.color[1], ft.color[2], ft.color[3] * alpha];
-        draw_centered_text(batch, atlas, sx, sy, 0.78 * s, col, &ft.text);
+        draw_centered(batch, atlas, sx, sy, 0.78 * s, col, &ft.text);
     }
 }
 
-#[inline]
-fn batch_atlas_ref(atlas: &FontAtlas) -> &FontAtlas {
-    atlas
-}
-
-fn draw_profile_strip(
+#[allow(clippy::too_many_arguments)]
+fn draw_playing_widgets(
     batch: &mut HudBatch,
     atlas: &mut FontAtlas,
     width: f32,
     height: f32,
     s: f32,
     world: &GameWorld,
+    art: &UiArt,
+    zh: bool,
+    show_telemetry: bool,
 ) {
-    let Some(_) = world.player() else {
-        return;
-    };
     let pad = 10.0 * s;
-    let bar_w = 188.0 * s;
-    let bar_h = 30.0 * s;
-    let cx = width * 0.5;
-    let bar_y = height - pad - bar_h - 4.0 * s;
 
-    // Thin XP progress bar along the bottom edge of the action bar.
-    let xp_frac =
-        (world.profile.xp as f32 / world.profile.xp_to_next().max(1) as f32).clamp(0.0, 1.0);
-    let xp_y = bar_y + bar_h + 1.5 * s;
-    batch.rect(
-        atlas,
-        cx - bar_w * 0.5,
-        xp_y,
-        bar_w,
-        3.0 * s,
-        [0.06, 0.06, 0.10, 0.9],
-    );
-    batch.rect(
-        atlas,
-        cx - bar_w * 0.5,
-        xp_y,
-        bar_w * xp_frac,
-        3.0 * s,
-        [0.92, 0.74, 0.24, 0.96],
-    );
+    // Pet companion mini-portrait & HP bar at top-left (below telemetry badge when visible).
+    if let Some(pet) = world.pet() {
+        let py = if show_telemetry { pad + 56.0 * s } else { pad };
+        let pw = 96.0 * s;
+        let ph = 28.0 * s;
+        batch.rect(atlas, pad, py, pw, ph, [0.05, 0.06, 0.11, 0.76]);
+        batch.border_rect(atlas, pad, py, pw, ph, 1.0, BRONZE);
+        let isz = 22.0 * s;
+        if let Some(Some(psp)) = art.pet_icons.get(world.profile.pet_id as usize) {
+            batch.sprite(
+                psp.tex,
+                pad + 3.0 * s,
+                py + 3.0 * s,
+                isz,
+                isz,
+                psp.uv,
+                WHITE,
+            );
+        } else {
+            batch.circle(
+                atlas,
+                pad + 14.0 * s,
+                py + 14.0 * s,
+                9.0 * s,
+                12,
+                [0.32, 0.68, 0.94, 0.9],
+            );
+        }
+        let pname = atlas.truncate_to_width(&world.profile.pet_name, 0.58 * s, pw - 32.0 * s);
+        batch.text(atlas, pad + 29.0 * s, py + 4.0 * s, 0.58 * s, GOLD, &pname);
+        let bw = pw - 34.0 * s;
+        let frac = (pet.hp / pet.max_hp.max(1.0)).clamp(0.0, 1.0);
+        batch.rect(
+            atlas,
+            pad + 29.0 * s,
+            py + 17.0 * s,
+            bw,
+            5.0 * s,
+            [0.10, 0.08, 0.12, 0.92],
+        );
+        batch.rect(
+            atlas,
+            pad + 29.0 * s,
+            py + 17.0 * s,
+            bw * frac,
+            5.0 * s,
+            [0.28, 0.84, 0.44, 0.95],
+        );
+    }
 
-    // Compact level / class / gold label right above the action bar.
-    let info = format!(
-        "Lv.{} {}  |  {} G",
-        world.profile.level, world.profile.class_name, world.profile.gold
+    // Compact Quest Tracker below top-right minimap.
+    if let Some(q) = world.quests.active.first() {
+        let qw = 178.0 * s;
+        let qx = width - pad - qw;
+        let qy = pad + 88.0 * s;
+        let qh = 20.0 * s + q.objectives.len() as f32 * 12.0 * s;
+        batch.rect(atlas, qx, qy, qw, qh, [0.04, 0.05, 0.10, 0.72]);
+        batch.border_rect(
+            atlas,
+            qx,
+            qy,
+            qw,
+            qh,
+            1.0,
+            [BRONZE[0], BRONZE[1], BRONZE[2], 0.8],
+        );
+        let mut tx = qx + 6.0 * s;
+        if let Some(sig) = art.icon_quest_sigil {
+            let ssz = 11.0 * s;
+            batch.sprite(sig.tex, tx, qy + 4.0 * s, ssz, ssz, sig.uv, WHITE);
+            tx += ssz + 3.0 * s;
+        }
+        let qtitle = tr(zh, &q.title_en, &q.title_zh);
+        let clipped = atlas.truncate_to_width(qtitle, 0.62 * s, qx + qw - tx - 5.0 * s);
+        batch.text(atlas, tx, qy + 4.5 * s, 0.62 * s, GOLD_HI, &clipped);
+        for (i, obj) in q.objectives.iter().enumerate() {
+            let oy = qy + 18.0 * s + i as f32 * 12.0 * s;
+            let done = obj.done();
+            let bcol = if done { [0.46, 0.90, 0.52, 0.96] } else { GOLD };
+            batch.rect(atlas, qx + 7.0 * s, oy + 2.5 * s, 3.8 * s, 3.8 * s, bcol);
+            let lbl = tr(zh, &obj.label_en, &obj.label_zh);
+            let line = if obj.target > 1 {
+                format!("{lbl} ({}/{})", obj.current, obj.target)
+            } else {
+                lbl.to_string()
+            };
+            let oclip = atlas.truncate_to_width(&line, 0.56 * s, qw - 20.0 * s);
+            let col = if done {
+                [0.46, 0.90, 0.52, 0.9]
+            } else {
+                TEXT_MAIN
+            };
+            batch.text(atlas, qx + 14.0 * s, oy, 0.56 * s, col, &oclip);
+        }
+    }
+
+    // Bottom XP bar, potion counts/icons, and profile strip.
+    if world.player().is_some() {
+        let bar_w = 188.0 * s;
+        let bar_h = 30.0 * s;
+        let cx = width * 0.5;
+        let bar_y = height - pad - bar_h - 4.0 * s;
+
+        // Draw official potion icons inside slots 1 (L2) and 2 (R2) with counts.
+        let slot_sz = 22.0 * s;
+        let gap = 7.0 * s;
+        let total_w = 5.0 * slot_sz + 4.0 * gap;
+        let sx0 = cx - total_w * 0.5;
+        let sy = bar_y + (bar_h - slot_sz) * 0.5;
+        for (idx, icon, count) in [
+            (1usize, art.icon_hp_potion, world.profile.potions_hp),
+            (2usize, art.icon_mp_potion, world.profile.potions_mp),
+        ] {
+            let sx = sx0 + idx as f32 * (slot_sz + gap);
+            if let Some(sp) = icon {
+                batch.sprite(
+                    sp.tex,
+                    sx + 2.0,
+                    sy + 2.0,
+                    slot_sz - 4.0,
+                    slot_sz - 4.0,
+                    sp.uv,
+                    WHITE,
+                );
+            }
+            let cnt = format!("{count}");
+            batch.text(
+                atlas,
+                sx + slot_sz - 8.0 * s,
+                sy + slot_sz - 9.0 * s,
+                0.52 * s,
+                GOLD_HI,
+                &cnt,
+            );
+        }
+
+        let xp_frac =
+            (world.profile.xp as f32 / world.profile.xp_to_next().max(1) as f32).clamp(0.0, 1.0);
+        let xp_y = bar_y + bar_h + 1.5 * s;
+        batch.rect(
+            atlas,
+            cx - bar_w * 0.5,
+            xp_y,
+            bar_w,
+            3.0 * s,
+            [0.06, 0.06, 0.10, 0.9],
+        );
+        batch.rect(
+            atlas,
+            cx - bar_w * 0.5,
+            xp_y,
+            bar_w * xp_frac,
+            3.0 * s,
+            [0.92, 0.74, 0.24, 0.96],
+        );
+
+        let info = format!(
+            "Lv.{} {}  |  {} G",
+            world.profile.level, world.profile.class_name, world.profile.gold
+        );
+        let tw = atlas.measure_text(&info, 0.62 * s);
+        let pw = tw + 12.0 * s;
+        let ph = 13.0 * s;
+        let py = bar_y - ph - 3.0 * s;
+        batch.rect(atlas, cx - pw * 0.5, py, pw, ph, [0.05, 0.06, 0.11, 0.74]);
+        draw_centered(batch, atlas, cx, py + 2.5 * s, 0.62 * s, GOLD, &info);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tutorial_card(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    s: f32,
+    zh: bool,
+    title: &str,
+    body: &str,
+) {
+    let bw = 286.0 * s;
+    let bh = 68.0 * s;
+    let bx = (width - bw) * 0.5;
+    let by = height - bh - 76.0 * s;
+    batch.rect(atlas, bx, by, bw, bh, [0.06, 0.07, 0.14, 0.94]);
+    batch.border_rect(atlas, bx, by, bw, bh, 1.8, GOLD_HI);
+    batch.text(atlas, bx + 12.0 * s, by + 8.0 * s, 0.78 * s, GOLD_HI, title);
+    draw_wrapped(
+        batch,
+        atlas,
+        bx + 12.0 * s,
+        by + 24.0 * s,
+        bw - 24.0 * s,
+        12.5 * s,
+        3,
+        0.64 * s,
+        TEXT_MAIN,
+        body,
     );
-    let tw = atlas.measure_text(&info, 0.62 * s);
-    let pw = tw + 12.0 * s;
-    let ph = 13.0 * s;
-    let py = bar_y - ph - 3.0 * s;
-    batch.rect(atlas, cx - pw * 0.5, py, pw, ph, [0.05, 0.06, 0.11, 0.72]);
-    draw_centered_text(batch, atlas, cx, py + 2.5 * s, 0.62 * s, GOLD, &info);
+    let ok = tr(zh, "[A / B] Got it", "[A / B] 知道了");
+    let ow = atlas.measure_text(ok, 0.58 * s);
+    batch.text(
+        atlas,
+        bx + bw - ow - 10.0 * s,
+        by + bh - 13.0 * s,
+        0.58 * s,
+        GOLD,
+        ok,
+    );
 }
 
 fn draw_interact_prompt(
@@ -335,15 +1627,15 @@ fn draw_interact_prompt(
     prompt: &str,
 ) {
     let label = format!("[A / F] {prompt}");
-    let tw = atlas.measure_text(&label, 0.76 * s);
+    let tw = atlas.measure_text(&label, 0.74 * s);
     let pw = (tw + 20.0 * s).min(width - 24.0 * s);
     let ph = 20.0 * s;
     let cx = width * 0.5;
     let py = height - 86.0 * s;
     batch.rect(atlas, cx - pw * 0.5, py, pw, ph, [0.06, 0.07, 0.13, 0.88]);
     batch.border_rect(atlas, cx - pw * 0.5, py, pw, ph, (1.2 * s).max(1.0), GOLD);
-    let clipped = atlas.truncate_to_width(&label, 0.76 * s, pw - 12.0 * s);
-    draw_centered_text(batch, atlas, cx, py + 5.0 * s, 0.76 * s, GOLD_HI, &clipped);
+    let clipped = atlas.truncate_to_width(&label, 0.74 * s, pw - 12.0 * s);
+    draw_centered(batch, atlas, cx, py + 4.5 * s, 0.74 * s, GOLD_HI, &clipped);
 }
 
 fn draw_toast(
@@ -351,21 +1643,21 @@ fn draw_toast(
     atlas: &mut FontAtlas,
     width: f32,
     s: f32,
+    py: f32,
     msg: &str,
     alpha: f32,
 ) {
-    let tw = atlas.measure_text(msg, 0.80 * s);
+    let tw = atlas.measure_text(msg, 0.78 * s);
     let pw = (tw + 24.0 * s).min(width - 32.0 * s);
     let ph = 22.0 * s;
     let cx = width * 0.5;
-    let py = 20.0 * s;
     batch.rect(
         atlas,
         cx - pw * 0.5,
         py,
         pw,
         ph,
-        [0.06, 0.07, 0.13, 0.86 * alpha],
+        [0.06, 0.07, 0.13, 0.88 * alpha],
     );
     batch.border_rect(
         atlas,
@@ -376,291 +1668,15 @@ fn draw_toast(
         (1.2 * s).max(1.0),
         [GOLD[0], GOLD[1], GOLD[2], 0.92 * alpha],
     );
-    let clipped = atlas.truncate_to_width(msg, 0.80 * s, pw - 12.0 * s);
-    draw_centered_text(
+    let clipped = atlas.truncate_to_width(msg, 0.78 * s, pw - 12.0 * s);
+    draw_centered(
         batch,
         atlas,
         cx,
-        py + 5.5 * s,
-        0.80 * s,
+        py + 5.0 * s,
+        0.78 * s,
         [GOLD_HI[0], GOLD_HI[1], GOLD_HI[2], alpha],
         &clipped,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_main_menu(
-    batch: &mut HudBatch,
-    atlas: &mut FontAtlas,
-    width: f32,
-    height: f32,
-    s: f32,
-    cursor: usize,
-    items: &[&str],
-    subtitle: &str,
-) {
-    batch.rect(atlas, 0.0, 0.0, width, height, [0.02, 0.03, 0.06, 0.42]);
-    let cx = width * 0.5;
-    let title_y = height * 0.16;
-
-    // Emblem plaque
-    let ew = 260.0 * s;
-    let eh = 56.0 * s;
-    batch.rect(
-        atlas,
-        cx - ew * 0.5,
-        title_y,
-        ew,
-        eh,
-        [0.05, 0.05, 0.10, 0.82],
-    );
-    batch.border_rect(
-        atlas,
-        cx - ew * 0.5,
-        title_y,
-        ew,
-        eh,
-        (2.0 * s).max(1.5),
-        GOLD,
-    );
-    draw_centered_text(
-        batch,
-        atlas,
-        cx,
-        title_y + 11.0 * s,
-        2.05 * s,
-        GOLD_HI,
-        "OPENRUNIC",
-    );
-    draw_centered_text(
-        batch,
-        atlas,
-        cx,
-        title_y + 39.0 * s,
-        0.68 * s,
-        TEXT_DIM,
-        subtitle,
-    );
-
-    // Menu box
-    let row_h = 24.0 * s;
-    let mw = 196.0 * s;
-    let mh = items.len() as f32 * row_h + 18.0 * s;
-    let my = title_y + eh + 24.0 * s;
-    batch.rect(atlas, cx - mw * 0.5, my, mw, mh, PANEL_BG);
-    batch.border_rect(atlas, cx - mw * 0.5, my, mw, mh, (1.5 * s).max(1.0), BRONZE);
-    for (i, label) in items.iter().enumerate() {
-        let ry = my + 9.0 * s + i as f32 * row_h;
-        let sel = i == cursor;
-        if sel {
-            batch.rect(
-                atlas,
-                cx - mw * 0.5 + 6.0 * s,
-                ry,
-                mw - 12.0 * s,
-                row_h - 3.0 * s,
-                ROW_HI,
-            );
-            batch.border_rect(
-                atlas,
-                cx - mw * 0.5 + 6.0 * s,
-                ry,
-                mw - 12.0 * s,
-                row_h - 3.0 * s,
-                (1.0 * s).max(1.0),
-                GOLD,
-            );
-        }
-        let col = if sel { GOLD_HI } else { TEXT_MAIN };
-        let txt = if sel {
-            format!("> {label} <")
-        } else {
-            (*label).to_string()
-        };
-        draw_centered_text(batch, atlas, cx, ry + 6.0 * s, 0.86 * s, col, &txt);
-    }
-
-    draw_hint_bar(
-        batch,
-        atlas,
-        width,
-        height,
-        s,
-        "[D-Pad / Stick] Navigate   [A / Enter] Select   [Start+Sel] Quit",
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_class_select(
-    batch: &mut HudBatch,
-    atlas: &mut FontAtlas,
-    width: f32,
-    height: f32,
-    s: f32,
-    cursor: usize,
-    classes: &[ClassCard<'_>],
-) {
-    batch.rect(atlas, 0.0, 0.0, width, height, [0.02, 0.03, 0.07, 0.58]);
-    let cx = width * 0.5;
-    draw_centered_text(
-        batch,
-        atlas,
-        cx,
-        24.0 * s,
-        1.35 * s,
-        GOLD_HI,
-        "CHOOSE YOUR HERO",
-    );
-    draw_centered_text(
-        batch,
-        atlas,
-        cx,
-        45.0 * s,
-        0.70 * s,
-        TEXT_DIM,
-        "Select a starting class and weapon",
-    );
-
-    let gap = 10.0 * s;
-    let cw = 186.0 * s;
-    let ch = 104.0 * s;
-    let grid_w = cw * 2.0 + gap;
-    let gx0 = cx - grid_w * 0.5;
-    let gy0 = 66.0 * s;
-
-    let draw_stat = |batch: &mut HudBatch,
-                     atlas: &mut FontAtlas,
-                     x: f32,
-                     y: f32,
-                     lbl: &str,
-                     val: f32,
-                     max_v: f32,
-                     col: [f32; 4]| {
-        batch.text(atlas, x, y, 0.62 * s, TEXT_DIM, lbl);
-        let bx = x + 32.0 * s;
-        let bw = cw - 72.0 * s;
-        let bh = 5.5 * s;
-        batch.rect(atlas, bx, y + 1.5 * s, bw, bh, [0.10, 0.12, 0.18, 0.95]);
-        batch.rect(
-            atlas,
-            bx,
-            y + 1.5 * s,
-            bw * (val / max_v).clamp(0.0, 1.0),
-            bh,
-            col,
-        );
-        batch.text(
-            atlas,
-            bx + bw + 5.0 * s,
-            y,
-            0.60 * s,
-            TEXT_MAIN,
-            &if max_v < 20.0 {
-                format!("{val:.1}")
-            } else {
-                format!("{val:.0}")
-            },
-        );
-    };
-
-    for (i, c) in classes.iter().take(4).enumerate() {
-        let col_i = i % 2;
-        let row_i = i / 2;
-        let x = gx0 + col_i as f32 * (cw + gap);
-        let y = gy0 + row_i as f32 * (ch + gap);
-        let sel = i == cursor;
-        batch.rect(
-            atlas,
-            x,
-            y,
-            cw,
-            ch,
-            if sel {
-                [0.10, 0.09, 0.13, 0.94]
-            } else {
-                PANEL_BG
-            },
-        );
-        batch.rect(atlas, x, y, cw, 4.0 * s, c.accent);
-        batch.border_rect(
-            atlas,
-            x,
-            y,
-            cw,
-            ch,
-            if sel {
-                (2.2 * s).max(2.0)
-            } else {
-                (1.2 * s).max(1.0)
-            },
-            if sel { GOLD_HI } else { BRONZE },
-        );
-        batch.text(
-            atlas,
-            x + 9.0 * s,
-            y + 10.0 * s,
-            1.0 * s,
-            if sel { GOLD_HI } else { TEXT_MAIN },
-            c.name,
-        );
-        batch.text(atlas, x + 9.0 * s, y + 26.0 * s, 0.62 * s, TEXT_DIM, c.role);
-        batch.text(
-            atlas,
-            x + 9.0 * s,
-            y + 38.0 * s,
-            0.60 * s,
-            GOLD,
-            &format!("Weapon: {}", c.weapon),
-        );
-        draw_stat(
-            batch,
-            atlas,
-            x + 9.0 * s,
-            y + 54.0 * s,
-            "HP",
-            c.hp,
-            150.0,
-            [0.88, 0.22, 0.22, 0.95],
-        );
-        draw_stat(
-            batch,
-            atlas,
-            x + 9.0 * s,
-            y + 66.0 * s,
-            "MP",
-            c.mp,
-            130.0,
-            [0.22, 0.48, 0.94, 0.95],
-        );
-        draw_stat(
-            batch,
-            atlas,
-            x + 9.0 * s,
-            y + 78.0 * s,
-            "DMG",
-            c.dmg,
-            40.0,
-            [0.96, 0.66, 0.22, 0.95],
-        );
-        draw_stat(
-            batch,
-            atlas,
-            x + 9.0 * s,
-            y + 90.0 * s,
-            "SPD",
-            c.spd,
-            9.0,
-            [0.34, 0.88, 0.48, 0.95],
-        );
-    }
-
-    draw_hint_bar(
-        batch,
-        atlas,
-        width,
-        height,
-        s,
-        "[D-Pad] Pick Class   [A / Enter] Start Adventure   [B / Esc] Back",
     );
 }
 
@@ -671,6 +1687,7 @@ fn draw_zone_select(
     width: f32,
     height: f32,
     s: f32,
+    zh: bool,
     cursor: usize,
     zones: &[&str],
 ) {
@@ -681,15 +1698,15 @@ fn draw_zone_select(
     let mh = zones.len() as f32 * row_h + 44.0 * s;
     let my = (height - mh) * 0.5 - 8.0 * s;
     batch.rect(atlas, cx - mw * 0.5, my, mw, mh, PANEL_BG);
-    batch.border_rect(atlas, cx - mw * 0.5, my, mw, mh, (1.8 * s).max(1.2), GOLD);
-    draw_centered_text(
+    batch.border_rect(atlas, cx - mw * 0.5, my, mw, mh, 1.6, GOLD);
+    draw_centered(
         batch,
         atlas,
         cx,
         my + 10.0 * s,
-        1.05 * s,
+        1.02 * s,
         GOLD_HI,
-        "SELECT WAYPOINT ZONE",
+        tr(zh, "WAYPOINT TRAVEL", "传送点旅行"),
     );
     for (i, z) in zones.iter().enumerate() {
         let ry = my + 34.0 * s + i as f32 * row_h;
@@ -713,13 +1730,13 @@ fn draw_zone_select(
                 GOLD,
             );
         }
-        let label = atlas.truncate_to_width(z, 0.78 * s, mw - 36.0 * s);
-        draw_centered_text(
+        let label = atlas.truncate_to_width(z, 0.76 * s, mw - 36.0 * s);
+        draw_centered(
             batch,
             atlas,
             cx,
-            ry + 6.0 * s,
-            0.78 * s,
+            ry + 5.5 * s,
+            0.76 * s,
             if sel { GOLD_HI } else { TEXT_MAIN },
             &label,
         );
@@ -730,7 +1747,11 @@ fn draw_zone_select(
         width,
         height,
         s,
-        "[D-Pad] Select   [A / Enter] Travel   [B / Esc] Back",
+        tr(
+            zh,
+            "[D-Pad] Select   [A] Travel   [B] Back",
+            "[十字键] 选择   [A] 传送   [B] 返回",
+        ),
     );
 }
 
@@ -741,6 +1762,7 @@ fn draw_pause_menu(
     width: f32,
     height: f32,
     s: f32,
+    zh: bool,
     cursor: usize,
     items: &[&str],
     show_controls: bool,
@@ -748,33 +1770,40 @@ fn draw_pause_menu(
     batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
     let cx = width * 0.5;
     if show_controls {
-        let cw = 320.0 * s;
-        let ch = 176.0 * s;
+        let cw = 330.0 * s;
+        let ch = 186.0 * s;
         let cy = (height - ch) * 0.5;
         batch.rect(atlas, cx - cw * 0.5, cy, cw, ch, PANEL_BG);
-        batch.border_rect(atlas, cx - cw * 0.5, cy, cw, ch, (1.8 * s).max(1.2), GOLD);
-        draw_centered_text(
+        batch.border_rect(atlas, cx - cw * 0.5, cy, cw, ch, 1.6, GOLD);
+        draw_centered(
             batch,
             atlas,
             cx,
             cy + 12.0 * s,
-            1.05 * s,
+            1.02 * s,
             GOLD_HI,
-            "CONTROLS",
+            tr(zh, "CONTROLS", "操作说明"),
         );
         let rows = [
-            ("Move", "Left Stick / D-Pad / WASD / Click"),
-            ("Interact / Attack", "A (context) / F / E"),
-            ("Melee Attack", "X / Space"),
-            ("Camera Orbit / Zoom", "Right Stick / RMB / L1-R1 / Wheel"),
-            ("Character / Bag", "Select / I / Tab"),
-            ("Pause Menu", "Start / Esc"),
-            ("Quick Quit", "Hold Start + Select"),
+            (tr(zh, "Move", "移动"), "L-Stick / D-Pad / WASD / Click"),
+            (tr(zh, "Interact / Attack", "交互/攻击"), "A / F / E"),
+            (tr(zh, "Melee Attack", "近战攻击"), "X / Space"),
+            (
+                tr(zh, "HP / MP Potion", "生命/法力药水"),
+                "L2 / R2  (1 / 2)",
+            ),
+            (
+                tr(zh, "Camera Orbit/Zoom", "视角旋转/缩放"),
+                "R-Stick / RMB / L1-R1",
+            ),
+            (tr(zh, "Character / Pack", "角色与背包"), "Select / I / Tab"),
+            (tr(zh, "Pause Menu", "暂停菜单"), "Start / Esc"),
+            (tr(zh, "Quick Quit", "快速退出"), "Hold Start + Select"),
         ];
         for (i, (k, v)) in rows.iter().enumerate() {
-            let ry = cy + 38.0 * s + i as f32 * 17.0 * s;
-            batch.text(atlas, cx - cw * 0.5 + 14.0 * s, ry, 0.68 * s, GOLD, k);
-            batch.text(atlas, cx - cw * 0.5 + 124.0 * s, ry, 0.64 * s, TEXT_MAIN, v);
+            let ry = cy + 36.0 * s + i as f32 * 16.5 * s;
+            batch.text(atlas, cx - cw * 0.5 + 14.0 * s, ry, 0.64 * s, GOLD, k);
+            batch.text(atlas, cx - cw * 0.5 + 132.0 * s, ry, 0.62 * s, TEXT_MAIN, v);
         }
         draw_hint_bar(
             batch,
@@ -782,18 +1811,26 @@ fn draw_pause_menu(
             width,
             height,
             s,
-            "[A / B / Esc] Return to Pause Menu",
+            tr(zh, "[A / B / Esc] Return", "[A / B / Esc] 返回"),
         );
         return;
     }
 
-    let row_h = 22.0 * s;
-    let mw = 210.0 * s;
+    let row_h = 21.5 * s;
+    let mw = 214.0 * s;
     let mh = items.len() as f32 * row_h + 44.0 * s;
     let my = (height - mh) * 0.5 - 6.0 * s;
     batch.rect(atlas, cx - mw * 0.5, my, mw, mh, PANEL_BG);
-    batch.border_rect(atlas, cx - mw * 0.5, my, mw, mh, (1.8 * s).max(1.2), GOLD);
-    draw_centered_text(batch, atlas, cx, my + 10.0 * s, 1.10 * s, GOLD_HI, "PAUSED");
+    batch.border_rect(atlas, cx - mw * 0.5, my, mw, mh, 1.6, GOLD);
+    draw_centered(
+        batch,
+        atlas,
+        cx,
+        my + 10.0 * s,
+        1.05 * s,
+        GOLD_HI,
+        tr(zh, "PAUSED", "游戏暂停"),
+    );
     for (i, label) in items.iter().enumerate() {
         let ry = my + 34.0 * s + i as f32 * row_h;
         let sel = i == cursor;
@@ -816,12 +1853,12 @@ fn draw_pause_menu(
                 GOLD,
             );
         }
-        draw_centered_text(
+        draw_centered(
             batch,
             atlas,
             cx,
-            ry + 5.5 * s,
-            0.80 * s,
+            ry + 5.0 * s,
+            0.78 * s,
             if sel { GOLD_HI } else { TEXT_MAIN },
             label,
         );
@@ -832,64 +1869,44 @@ fn draw_pause_menu(
         width,
         height,
         s,
-        "[D-Pad] Select   [A / Enter] Confirm   [B / Start / Esc] Resume",
+        tr(
+            zh,
+            "[D-Pad] Select   [A] Confirm   [B / Start] Resume",
+            "[十字键] 选择   [A] 确认   [B / Start] 继续",
+        ),
     );
 }
 
-const STARTER_BAG: [Option<(&str, &str, [f32; 4])>; 16] = [
-    Some((
-        "HP",
-        "Health Potion (restores vitality)",
-        [0.88, 0.20, 0.22, 0.95],
-    )),
-    Some((
-        "MP",
-        "Mana Potion (restores ember)",
-        [0.22, 0.46, 0.94, 0.95],
-    )),
-    Some(("TP", "Town Portal Scroll", [0.36, 0.88, 1.0, 0.95])),
-    Some(("ID", "Identify Scroll", [0.96, 0.78, 0.28, 0.95])),
-    Some(("EM", "Rough Ember Shard", [0.76, 0.36, 0.98, 0.95])),
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-];
-
+#[allow(clippy::too_many_arguments)]
 fn draw_inventory(
     batch: &mut HudBatch,
     atlas: &mut FontAtlas,
     width: f32,
     height: f32,
     s: f32,
+    art: &UiArt,
+    zh: bool,
     world: &GameWorld,
     cursor: usize,
+    stash_gold: u32,
 ) {
     batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
-    let pw = 360.0 * s;
-    let ph = 204.0 * s;
+    let pw = 372.0 * s;
+    let ph = 216.0 * s;
     let px = (width - pw) * 0.5;
     let py = (height - ph) * 0.5 - 6.0 * s;
     batch.rect(atlas, px, py, pw, ph, PANEL_BG);
-    batch.border_rect(atlas, px, py, pw, ph, (1.8 * s).max(1.2), GOLD);
-    draw_centered_text(
+    batch.border_rect(atlas, px, py, pw, ph, 1.6, GOLD);
+    draw_centered(
         batch,
         atlas,
         px + pw * 0.5,
         py + 9.0 * s,
-        1.05 * s,
+        1.02 * s,
         GOLD_HI,
-        "CHARACTER & PACK",
+        tr(zh, "CHARACTER & PACK", "角色与背包"),
     );
 
-    // Left column: character stats
     let lx = px + 14.0 * s;
     let ly = py + 32.0 * s;
     let (hp, max_hp, mp, max_mp, dmg) = world
@@ -897,43 +1914,121 @@ fn draw_inventory(
         .map(|p| (p.hp, p.max_hp, p.mp, p.max_mp, p.damage))
         .unwrap_or((100.0, 100.0, 50.0, 50.0, 25.0));
     let prof = &world.profile;
+    let diff = if zh {
+        prof.difficulty_label_zh()
+    } else {
+        prof.difficulty_label_en()
+    };
     let lines = [
-        format!("Hero:   {}", prof.name),
-        format!("Class:  {}", prof.class_name),
-        format!("Level:  {}", prof.level),
-        format!("XP:     {} / {}", prof.xp, prof.xp_to_next()),
-        format!("HP:     {:.0} / {:.0}", hp, max_hp),
-        format!("MP:     {:.0} / {:.0}", mp, max_mp),
-        format!("Damage: {:.0}", dmg),
-        format!("Gold:   {}", prof.gold),
-        format!("Weapon: {}", prof.weapon_name),
-        format!("Zones:  {} visited", prof.visited_zones.len()),
+        format!("{}: {}", tr(zh, "Hero", "角色"), prof.name),
+        format!(
+            "{}: {} (Lv.{})",
+            tr(zh, "Class", "职业"),
+            prof.class_name,
+            prof.level
+        ),
+        format!("XP: {} / {}", prof.xp, prof.xp_to_next()),
+        format!(
+            "HP: {:.0} / {:.0}   MP: {:.0} / {:.0}",
+            hp, max_hp, mp, max_mp
+        ),
+        format!(
+            "STR {}  DEX {}  FOC {}  VIT {}",
+            prof.strength, prof.dexterity, prof.focus, prof.vitality
+        ),
+        format!(
+            "{}: {:.0}  ({}: {})",
+            tr(zh, "DMG", "伤害"),
+            dmg,
+            tr(zh, "Pts", "点数"),
+            prof.stat_points
+        ),
+        format!(
+            "{}: {} G  ({}: {} G)",
+            tr(zh, "Gold", "金币"),
+            prof.gold,
+            tr(zh, "Stash", "共享箱"),
+            stash_gold
+        ),
+        format!("{}: {}", tr(zh, "Weapon", "武器"), prof.weapon_name),
+        format!("{}: {}  |  {}", tr(zh, "Pet", "宠物"), prof.pet_name, diff),
+        format!(
+            "{}: {}",
+            tr(zh, "Quests Done", "已完成任务"),
+            world.quests.completed.len()
+        ),
     ];
     for (i, ln) in lines.iter().enumerate() {
-        let col = if i < 2 || i == 7 || i == 8 {
+        let col = if i < 2 || i == 6 || i == 7 || (i == 5 && prof.stat_points > 0) {
             GOLD
         } else {
             TEXT_MAIN
         };
-        let clipped = atlas.truncate_to_width(ln, 0.68 * s, 168.0 * s);
-        batch.text(atlas, lx, ly + i as f32 * 14.0 * s, 0.68 * s, col, &clipped);
+        let clipped = atlas.truncate_to_width(ln, 0.64 * s, 178.0 * s);
+        batch.text(atlas, lx, ly + i as f32 * 14.5 * s, 0.64 * s, col, &clipped);
     }
 
-    // Divider
     batch.rect(
         atlas,
-        px + 190.0 * s,
+        px + 198.0 * s,
         ly,
         1.0,
         ph - 62.0 * s,
         [BRONZE[0], BRONZE[1], BRONZE[2], 0.5],
     );
 
-    // Right column: 4x4 bag grid
-    let rx = px + 206.0 * s;
-    let slot = 30.0 * s;
+    let rx = px + 214.0 * s;
+    let slot = 31.0 * s;
     let gap = 5.0 * s;
-    for (i, &item) in STARTER_BAG.iter().enumerate() {
+    type BagSlot<'a> = Option<(Option<SpriteRef>, &'a str, String, [f32; 4], Option<u32>)>;
+    let items: [BagSlot<'_>; 5] = [
+        Some((
+            art.icon_hp_potion,
+            "HP",
+            tr(
+                zh,
+                "Health Potion — press A to drink",
+                "生命药水 — 按 A 饮用",
+            )
+            .into(),
+            [0.88, 0.20, 0.22, 0.95],
+            Some(prof.potions_hp),
+        )),
+        Some((
+            art.icon_mp_potion,
+            "MP",
+            tr(zh, "Mana Potion — press A to drink", "法力药水 — 按 A 饮用").into(),
+            [0.22, 0.46, 0.94, 0.95],
+            Some(prof.potions_mp),
+        )),
+        Some((
+            art.icon_tp_scroll,
+            "TP",
+            tr(
+                zh,
+                "Town Portal Scroll — return to Enclave",
+                "回城卷轴 — 返回埃斯特里亚飞地",
+            )
+            .into(),
+            [0.36, 0.88, 1.0, 0.95],
+            None,
+        )),
+        Some((
+            art.icon_id_scroll,
+            "ID",
+            tr(zh, "Identify Scroll", "鉴定卷轴").into(),
+            [0.96, 0.78, 0.28, 0.95],
+            None,
+        )),
+        Some((
+            art.icon_ember,
+            "EM",
+            tr(zh, "Rough Ember Shard", "粗糙的灰烬碎片").into(),
+            [0.76, 0.36, 0.98, 0.95],
+            None,
+        )),
+    ];
+    for i in 0..16 {
         let c = i % 4;
         let r = i / 4;
         let sx = rx + c as f32 * (slot + gap);
@@ -951,24 +2046,46 @@ fn draw_inventory(
                 [0.09, 0.10, 0.16, 0.96]
             },
         );
-        if let Some((tag, _, accent)) = item {
-            batch.rect(
-                atlas,
-                sx + 4.0 * s,
-                sy + 4.0 * s,
-                slot - 8.0 * s,
-                5.0 * s,
-                accent,
-            );
-            draw_centered_text(
-                batch,
-                atlas,
-                sx + slot * 0.5,
-                sy + 13.0 * s,
-                0.72 * s,
-                TEXT_MAIN,
-                tag,
-            );
+        if let Some(Some((icon, tag, _, accent, cnt))) = items.get(i) {
+            if let Some(sp) = icon {
+                batch.sprite(
+                    sp.tex,
+                    sx + 2.5,
+                    sy + 2.5,
+                    slot - 5.0,
+                    slot - 5.0,
+                    sp.uv,
+                    WHITE,
+                );
+            } else {
+                batch.rect(
+                    atlas,
+                    sx + 4.0 * s,
+                    sy + 4.0 * s,
+                    slot - 8.0 * s,
+                    5.0 * s,
+                    *accent,
+                );
+                draw_centered(
+                    batch,
+                    atlas,
+                    sx + slot * 0.5,
+                    sy + 13.0 * s,
+                    0.68 * s,
+                    TEXT_MAIN,
+                    tag,
+                );
+            }
+            if let Some(n) = cnt {
+                batch.text(
+                    atlas,
+                    sx + slot - 9.0 * s,
+                    sy + slot - 10.0 * s,
+                    0.54 * s,
+                    GOLD_HI,
+                    &n.to_string(),
+                );
+            }
         }
         batch.border_rect(
             atlas,
@@ -981,10 +2098,9 @@ fn draw_inventory(
         );
     }
 
-    // Selected slot tooltip strip
-    let tip = match STARTER_BAG[cursor % 16] {
-        Some((_, desc, _)) => desc,
-        None => "Empty pack slot",
+    let tip = match items.get(cursor % 16).and_then(|x| x.as_ref()) {
+        Some((_, _, desc, _, _)) => desc.as_str(),
+        None => tr(zh, "Empty pack slot", "空背包槽"),
     };
     batch.rect(
         atlas,
@@ -994,12 +2110,12 @@ fn draw_inventory(
         16.0 * s,
         [0.03, 0.04, 0.08, 0.92],
     );
-    draw_centered_text(
+    draw_centered(
         batch,
         atlas,
         px + pw * 0.5,
         py + ph - 20.5 * s,
-        0.66 * s,
+        0.62 * s,
         GOLD_HI,
         tip,
     );
@@ -1010,30 +2126,36 @@ fn draw_inventory(
         width,
         height,
         s,
-        "[D-Pad] Inspect Slot   [B / Select / I / Esc] Close",
+        tr(
+            zh,
+            "[D-Pad] Slot   [A] Use   [Y] Spend Stat Pt   [B / Select] Close",
+            "[十字键] 选槽   [A] 使用   [Y] 加属性点   [B / Select] 关闭",
+        ),
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_npc_dialog(
     batch: &mut HudBatch,
     atlas: &mut FontAtlas,
     width: f32,
     height: f32,
     s: f32,
+    zh: bool,
     speaker: &str,
     body: &str,
 ) {
     let bw = (width - 60.0 * s).min(420.0 * s);
-    let bh = 74.0 * s;
+    let bh = 78.0 * s;
     let bx = (width - bw) * 0.5;
     let by = height - bh - 76.0 * s;
     batch.rect(atlas, bx, by, bw, bh, [0.05, 0.06, 0.12, 0.94]);
-    batch.border_rect(atlas, bx, by, bw, bh, (1.8 * s).max(1.2), GOLD);
+    batch.border_rect(atlas, bx, by, bw, bh, 1.8, GOLD);
     batch.text(
         atlas,
         bx + 12.0 * s,
         by + 9.0 * s,
-        0.92 * s,
+        0.90 * s,
         GOLD_HI,
         speaker,
     );
@@ -1045,53 +2167,25 @@ fn draw_npc_dialog(
         1.0,
         [BRONZE[0], BRONZE[1], BRONZE[2], 0.55],
     );
-
-    // Simple word wrap for 1-3 lines.
-    let max_w = bw - 24.0 * s;
-    let mut line = String::new();
-    let mut row = 0usize;
-    for word in body.split_whitespace() {
-        let cand = if line.is_empty() {
-            word.to_string()
-        } else {
-            format!("{line} {word}")
-        };
-        if atlas.measure_text(&cand, 0.72 * s) > max_w && !line.is_empty() {
-            batch.text(
-                atlas,
-                bx + 12.0 * s,
-                by + 30.0 * s + row as f32 * 13.0 * s,
-                0.72 * s,
-                TEXT_MAIN,
-                &line,
-            );
-            row += 1;
-            if row >= 3 {
-                line.clear();
-                break;
-            }
-            line = word.to_string();
-        } else {
-            line = cand;
-        }
-    }
-    if !line.is_empty() && row < 3 {
-        batch.text(
-            atlas,
-            bx + 12.0 * s,
-            by + 30.0 * s + row as f32 * 13.0 * s,
-            0.72 * s,
-            TEXT_MAIN,
-            &line,
-        );
-    }
-    let prompt = "[A / B] Close";
-    let pw = atlas.measure_text(prompt, 0.62 * s);
+    draw_wrapped(
+        batch,
+        atlas,
+        bx + 12.0 * s,
+        by + 29.0 * s,
+        bw - 24.0 * s,
+        13.0 * s,
+        3,
+        0.70 * s,
+        TEXT_MAIN,
+        body,
+    );
+    let prompt = tr(zh, "[A / B] Close", "[A / B] 关闭");
+    let pw = atlas.measure_text(prompt, 0.60 * s);
     batch.text(
         atlas,
         bx + bw - pw - 10.0 * s,
         by + bh - 14.0 * s,
-        0.62 * s,
+        0.60 * s,
         GOLD,
         prompt,
     );
@@ -1103,10 +2197,11 @@ mod tests {
     use openrunic_world::demo_scene::build_demo_world;
 
     #[test]
-    fn all_ui_screens_build_valid_geometry() {
+    fn all_m3_ui_screens_build_valid_geometry() {
         let mut atlas = FontAtlas::bitmap_only();
         let mut batch = HudBatch::default();
         let mut world = build_demo_world();
+        world.quests.ensure_starter_quest();
         world.push_floating_text(Vec3::new(0.0, 2.0, 0.0), "-25", [1.0, 0.9, 0.3, 1.0]);
         let vp = world.camera.view_proj(640.0 / 480.0);
         let eye = world.camera.eye();
@@ -1115,54 +2210,140 @@ mod tests {
             fps: 30.0,
             ..Default::default()
         };
-        let menu_items = ["Continue", "New Game", "Select Zone", "Quit"];
-        let cards = [ClassCard {
-            name: "Berserker",
-            role: "Melee",
-            weapon: "Iron Axe",
-            accent: [1.0, 0.3, 0.3, 1.0],
-            hp: 115.0,
-            mp: 65.0,
-            dmg: 34.0,
-            spd: 7.6,
+        let art = UiArt::default();
+        let items = ["Continue", "New Game", "Load Game", "Options", "Quit"];
+        let cards = [
+            ClassCard {
+                name: "Engineer",
+                role: "Heavy",
+                weapon: "Hammer",
+                accent: [1.0, 0.6, 0.2, 1.0],
+                hp: 140.0,
+                mp: 60.0,
+                dmg: 28.0,
+                spd: 6.9,
+            },
+            ClassCard {
+                name: "Outlander",
+                role: "Fast",
+                weapon: "Pistol",
+                accent: [0.3, 0.9, 0.5, 1.0],
+                hp: 105.0,
+                mp: 75.0,
+                dmg: 26.0,
+                spd: 7.8,
+            },
+            ClassCard {
+                name: "Embermage",
+                role: "Caster",
+                weapon: "Staff",
+                accent: [0.3, 0.7, 1.0, 1.0],
+                hp: 95.0,
+                mp: 120.0,
+                dmg: 30.0,
+                spd: 7.2,
+            },
+            ClassCard {
+                name: "Berserker",
+                role: "Fierce",
+                weapon: "Axe",
+                accent: [1.0, 0.3, 0.3, 1.0],
+                hp: 115.0,
+                mp: 65.0,
+                dmg: 34.0,
+                spd: 7.6,
+            },
+        ];
+        let slots = [SaveSlotCard {
+            slot: 0,
+            name: "Hero".into(),
+            class_id: 3,
+            gender: 0,
+            class_label: "Berserker".into(),
+            level: 3,
+            zone: "act1_town".into(),
+            diff_badge: "Normal".into(),
+            hardcore: false,
+            gold: 120,
+            playtime_label: "00:05".into(),
         }];
-        let zones = ["Estherian Enclave", "Crows' Pass"];
+        let zones = ["Echo Pass", "Estherian Enclave"];
         let screens = [
-            UiScreen::Playing,
+            UiScreen::BootSplash { alpha: 0.9 },
             UiScreen::MainMenu {
                 cursor: 0,
-                items: &menu_items,
+                items: &items,
                 subtitle: "ENGINE",
             },
-            UiScreen::ClassSelect {
-                cursor: 0,
+            UiScreen::CharCreate(CharCreateView {
+                row: 0,
+                class_id: 3,
+                gender: 0,
+                style_id: 0,
+                pet_id: 0,
+                difficulty: 1,
+                hardcore: false,
+                name: "Torvald",
+                pet_name: "Fang",
+                pet_label: "Wolf",
+                diff_label: "Normal",
                 classes: &cards,
+            }),
+            UiScreen::LoadGame {
+                cursor: 0,
+                slots: &slots,
+                confirm_delete: false,
+            },
+            UiScreen::IntroCutscene {
+                page: 0,
+                total_pages: 3,
+                title: "Intro",
+                body: "Long ago...",
+            },
+            UiScreen::Loading {
+                zone_title: "Echo Pass",
+                tip: "Drink potions with L2.",
+                art_idx: 0,
+            },
+            UiScreen::Options {
+                cursor: 0,
+                lang_label: "English",
+                music_pct: 35,
+                sfx_pct: 55,
+                show_telemetry: true,
             },
             UiScreen::ZoneSelect {
-                cursor: 1,
+                cursor: 0,
                 zones: &zones,
             },
+            UiScreen::Playing,
             UiScreen::Paused {
                 cursor: 0,
-                items: &menu_items,
+                items: &items,
                 show_controls: false,
             },
             UiScreen::Paused {
                 cursor: 0,
-                items: &menu_items,
+                items: &items,
                 show_controls: true,
             },
-            UiScreen::Inventory { cursor: 2 },
+            UiScreen::Inventory {
+                cursor: 0,
+                stash_gold: 250,
+            },
             UiScreen::NpcDialog {
-                speaker: "Commander",
-                body: "Welcome back to the enclave, traveler.",
+                speaker: "Guard",
+                body: "Welcome to the Enclave.",
             },
         ];
         for sc in screens {
             let ov = UiOverlay {
                 screen: sc,
-                interact_prompt: Some("Talk: Commander"),
-                toast: Some(("Game saved!", 0.9)),
+                art: &art,
+                zh: false,
+                show_telemetry: true,
+                interact_prompt: Some("Talk: Guard"),
+                toast: Some(("Saved!", 0.9)),
             };
             build_ui_frame(
                 &mut batch,
@@ -1177,6 +2358,8 @@ mod tests {
             );
             assert!(!batch.vertices.is_empty());
             assert_eq!(batch.indices.len() % 3, 0);
+            let span_sum: u32 = batch.spans.iter().map(|sp| sp.index_count).sum();
+            assert_eq!(span_sum as usize, batch.indices.len());
         }
     }
 }

@@ -7,6 +7,7 @@ use openrunic_formats::units::UnitTemplate;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntityKind {
     Player,
+    Pet,
     Npc,
     Monster,
     Prop,
@@ -149,6 +150,7 @@ pub struct Entity {
     pub ai_phase: f32,
     pub ai_path: Vec<Vec3>,
     pub ai_repath_timer: f32,
+    pub can_talk: bool,
 }
 
 impl Entity {
@@ -185,6 +187,7 @@ impl Entity {
             ai_phase: 0.0,
             ai_path: Vec::new(),
             ai_repath_timer: 0.0,
+            can_talk: kind == EntityKind::Npc,
         }
     }
 

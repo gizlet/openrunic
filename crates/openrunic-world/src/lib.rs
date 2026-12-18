@@ -12,6 +12,7 @@ pub mod entity;
 pub mod gameplay;
 pub mod logic;
 pub mod particles;
+pub mod quest;
 pub mod scene;
 
 use std::collections::HashMap;
@@ -26,6 +27,7 @@ pub use entity::{AnimController, BoneAttachment, Entity, EntityKind, EntityState
 pub use gameplay::{InteractTarget, SimEvent, SimInput};
 pub use logic::{Affix, LogicGroup, LogicRuntime, SkillEvent, Timeline, TriggerBox};
 pub use particles::{Particle, ParticleEmitter, ParticleSystem};
+pub use quest::{QuestLog, QuestObjective, QuestState, TutorialTip};
 pub use scene::{
     EnvironmentState, Interactable, PointLight, SceneMaterial, StaticBatch, StaticVertex,
     WorldScene,
@@ -41,30 +43,66 @@ pub struct FloatingText {
     pub lifetime: f32,
 }
 
-/// Persistent player progression & class state carried across zone warps and saves.
+/// Persistent player progression, appearance, companion & class state carried across zone warps and saves.
 #[derive(Clone, Debug)]
 pub struct PlayerProfile {
+    pub slot: usize,
     pub name: String,
     pub class_id: u8,
     pub class_name: String,
+    pub gender: u8, // 0 = Male, 1 = Female
+    pub style_id: u8,
+    pub pet_id: u8,
+    pub pet_name: String,
+    pub difficulty: u8, // 0 = Casual, 1 = Normal, 2 = Veteran, 3 = Elite
+    pub hardcore: bool,
+    pub dead: bool,
     pub weapon_name: String,
     pub level: u32,
     pub xp: u32,
     pub gold: u32,
+    pub stat_points: u32,
+    pub strength: u32,
+    pub dexterity: u32,
+    pub focus: u32,
+    pub vitality: u32,
+    pub potions_hp: u32,
+    pub potions_mp: u32,
+    pub world_seed: u64,
+    pub playtime_secs: f32,
     pub visited_zones: Vec<String>,
+    pub opened_props: Vec<u64>,
 }
 
 impl Default for PlayerProfile {
     fn default() -> Self {
         Self {
+            slot: 0,
             name: "Hero".into(),
             class_id: 3,
             class_name: "Berserker".into(),
+            gender: 0,
+            style_id: 0,
+            pet_id: 0,
+            pet_name: "Fang".into(),
+            difficulty: 1,
+            hardcore: false,
+            dead: false,
             weapon_name: "Iron Axe".into(),
             level: 1,
             xp: 0,
             gold: 50,
+            stat_points: 0,
+            strength: 12,
+            dexterity: 10,
+            focus: 6,
+            vitality: 10,
+            potions_hp: 3,
+            potions_mp: 2,
+            world_seed: 2012,
+            playtime_secs: 0.0,
             visited_zones: Vec::new(),
+            opened_props: Vec::new(),
         }
     }
 }
@@ -74,12 +112,40 @@ impl PlayerProfile {
         100 * self.level.max(1)
     }
 
+    pub fn difficulty_label_en(&self) -> &'static str {
+        match self.difficulty {
+            0 => "Casual",
+            1 => "Normal",
+            2 => "Veteran",
+            _ => "Elite",
+        }
+    }
+
+    pub fn difficulty_label_zh(&self) -> &'static str {
+        match self.difficulty {
+            0 => "休闲",
+            1 => "普通",
+            2 => "老兵",
+            _ => "精英",
+        }
+    }
+
+    pub fn difficulty_multipliers(&self) -> (f32, f32) {
+        match self.difficulty {
+            0 => (0.75, 0.70),
+            1 => (1.00, 1.00),
+            2 => (1.35, 1.35),
+            _ => (1.85, 1.80),
+        }
+    }
+
     pub fn add_xp(&mut self, amount: u32) -> bool {
         self.xp += amount;
         let mut leveled = false;
         while self.xp >= self.xp_to_next() {
             self.xp -= self.xp_to_next();
             self.level += 1;
+            self.stat_points += 5;
             leveled = true;
         }
         leveled
@@ -103,6 +169,7 @@ pub struct GameWorld {
     pub collision: CollisionWorld,
     pub entities: Vec<Entity>,
     pub player_id: Option<u32>,
+    pub pet_id: Option<u32>,
     pub camera: ArpgCamera,
     pub particles: ParticleSystem,
     pub logic: LogicRuntime,
@@ -110,6 +177,8 @@ pub struct GameWorld {
     pub skeletons: HashMap<String, OgreSkeleton>,
     pub floating_texts: Vec<FloatingText>,
     pub profile: PlayerProfile,
+    pub quests: QuestLog,
+    pub showcase_mode: bool,
     pub time: f32,
     pub warp_cooldown: f32,
     pub move_target: Option<Vec3>,
@@ -130,6 +199,7 @@ impl GameWorld {
             collision: CollisionWorld::new(4.0),
             entities: Vec::new(),
             player_id: None,
+            pet_id: None,
             camera: ArpgCamera::default(),
             particles: ParticleSystem::new(1024),
             logic: LogicRuntime::default(),
@@ -137,6 +207,8 @@ impl GameWorld {
             skeletons: HashMap::new(),
             floating_texts: Vec::new(),
             profile: PlayerProfile::default(),
+            quests: QuestLog::default(),
+            showcase_mode: false,
             time: 0.0,
             warp_cooldown: 2.0,
             move_target: None,
@@ -165,9 +237,16 @@ impl GameWorld {
         entity.ai_home = entity.transform.position;
         if entity.kind == EntityKind::Player {
             self.player_id = Some(id);
+        } else if entity.kind == EntityKind::Pet {
+            self.pet_id = Some(id);
         }
         self.entities.push(entity);
         id
+    }
+
+    pub fn pet(&self) -> Option<&Entity> {
+        let pid = self.pet_id?;
+        self.entities.iter().find(|e| e.id == pid)
     }
 
     pub fn player(&self) -> Option<&Entity> {
