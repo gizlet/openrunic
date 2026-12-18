@@ -94,6 +94,7 @@ impl AnimController {
     pub fn evaluate(&self, skel: &OgreSkeleton) -> SkeletonPose {
         let cur_pose = skel
             .find_animation(&self.current)
+            .or_else(|| skel.find_animation("Idle"))
             .map(|i| skel.sample_animation(i, self.time, self.looping))
             .unwrap_or_else(|| skel.bind_pose());
         if let Some((ref pname, ptime, ploop)) = self.prev {

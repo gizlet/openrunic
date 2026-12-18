@@ -85,6 +85,9 @@ pub struct FrameStats {
     pub prep_ms: f32,
     pub pass_ms: f32,
     pub culled_batches: usize,
+    pub opaque_tris: usize,
+    pub alpha_test_tris: usize,
+    pub alpha_blend_tris: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -127,6 +130,7 @@ pub fn classify_material(mat: &SceneMaterial) -> PipelineKey {
 struct CachedTexture {
     id: TextureId,
     bytes: usize,
+    has_alpha: bool,
     last_used: u64,
 }
 
@@ -149,6 +153,8 @@ struct CachedStaticDraw {
     uniform: WorldDrawUniforms,
     scroll_anim: [f32; 2],
     has_scroll: bool,
+    tex_has_alpha: bool,
+    depth_write: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +167,7 @@ struct StreamBuf {
 
 struct PreparedDraw {
     key: PipelineKey,
+    dist_bucket: u8,
     vbo: BufferId,
     ibo: BufferId,
     index_type: IndexType,
@@ -285,13 +292,13 @@ impl Renderer {
                         }),
                     ),
                     MaterialBucket::AlphaBlend => (
-                        sh_alpha,
+                        sh_opaque,
                         DepthState::LEQUAL_READ,
                         Some(BlendState::ALPHA),
                         None,
                     ),
                     MaterialBucket::Additive => (
-                        sh_alpha,
+                        sh_opaque,
                         DepthState::LEQUAL_READ,
                         Some(BlendState::ADDITIVE),
                         None,
@@ -837,6 +844,7 @@ impl Renderer {
             CachedTexture {
                 id,
                 bytes,
+                has_alpha: tex.has_alpha,
                 last_used: self.frame_index,
             },
         );
@@ -849,15 +857,15 @@ impl Renderer {
         mat: &SceneMaterial,
         vfs: Option<&Vfs>,
         pack: Option<&PackedDataset>,
-    ) -> TextureId {
+    ) -> (TextureId, bool) {
         let Some(ref raw_name) = mat.texture else {
-            return self.white_tex;
+            return (self.white_tex, false);
         };
         let key = normalize_path(raw_name);
         // Fast path for preloaded / synthetic keys (e.g. `demo://...`).
         if let Some(entry) = self.textures.get_mut(&key) {
             entry.last_used = self.frame_index;
-            return entry.id;
+            return (entry.id, entry.has_alpha);
         }
         let dir_str = mat.texture_dir.as_deref().unwrap_or("");
         let miss_key = if dir_str.is_empty() {
@@ -866,7 +874,7 @@ impl Renderer {
             format!("{dir_str}|{key}")
         };
         if self.missing_textures.contains_key(&miss_key) {
-            return self.white_tex;
+            return (self.white_tex, false);
         }
 
         let resolved_key = vfs
@@ -874,13 +882,18 @@ impl Renderer {
             .unwrap_or_else(|| key.clone());
         if let Some(entry) = self.textures.get_mut(&resolved_key) {
             entry.last_used = self.frame_index;
-            return entry.id;
+            return (entry.id, entry.has_alpha);
         }
 
         let sampler = SamplerDesc {
             min_filter: Filter::Linear,
             mag_filter: Filter::Linear,
-            mip_filter: Some(Filter::Linear),
+            // Bilinear mip selection doubles texture throughput on single-core Mali-G31.
+            mip_filter: Some(if self.handheld {
+                Filter::Nearest
+            } else {
+                Filter::Linear
+            }),
             wrap_u: map_wrap(mat.address_u),
             wrap_v: map_wrap(mat.address_v),
         };
@@ -888,6 +901,7 @@ impl Renderer {
         // Try pre-packed ETC2 first, then VFS (DDS/PNG/TGA).
         if let Some(pk) = pack {
             if let Ok(etc2) = pk.read_texture(&resolved_key) {
+                let has_alpha = etc2.format.has_alpha();
                 if let Ok((id, bytes)) = upload_etc2_texture(
                     gpu,
                     &etc2,
@@ -901,11 +915,12 @@ impl Renderer {
                         CachedTexture {
                             id,
                             bytes,
+                            has_alpha,
                             last_used: self.frame_index,
                         },
                     );
                     self.evict_textures_if_needed(gpu);
-                    return id;
+                    return (id, has_alpha);
                 }
             }
         }
@@ -913,6 +928,8 @@ impl Renderer {
             if let Ok(raw) = v.read(&resolved_key) {
                 if let Ok(decoded) = texture::decode_texture(&raw, &resolved_key, self.cfg.max_tex)
                 {
+                    let has_alpha = decoded.has_alpha
+                        && decoded.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 248);
                     if let Ok((id, bytes)) = upload_decoded_texture(
                         gpu,
                         &decoded,
@@ -926,18 +943,19 @@ impl Renderer {
                             CachedTexture {
                                 id,
                                 bytes,
+                                has_alpha,
                                 last_used: self.frame_index,
                             },
                         );
                         self.evict_textures_if_needed(gpu);
-                        return id;
+                        return (id, has_alpha);
                     }
                 }
             }
         }
 
         self.missing_textures.insert(miss_key, self.frame_index);
-        self.white_tex
+        (self.white_tex, false)
     }
 
     fn evict_textures_if_needed(&mut self, gpu: &mut GfxDevice) {
@@ -1059,8 +1077,15 @@ impl Renderer {
             .material(mat_key)
             .cloned()
             .unwrap_or_else(|| self.default_mat.clone());
-        let tex = self.resolve_texture(gpu, &mat, vfs, pack);
-        let pkey = classify_material(&mat);
+        let (tex, tex_has_alpha) = self.resolve_texture(gpu, &mat, vfs, pack);
+        let mut pkey = classify_material(&mat);
+        let mut alpha_ref = mat.alpha_rejection;
+        // OgreMax exports many solid props/characters with `alpha_rejection greater 5` (0.02)
+        // even when their texture has no alpha channel; promote them to Opaque to keep Early-Z.
+        if pkey.bucket == MaterialBucket::AlphaTest && !tex_has_alpha && alpha_ref <= 0.08 {
+            pkey.bucket = MaterialBucket::Opaque;
+            alpha_ref = 0.0;
+        }
         let fog_mode = match pkey.bucket {
             MaterialBucket::Modulate => 1.0,
             MaterialBucket::Additive => 2.0,
@@ -1086,7 +1111,7 @@ impl Renderer {
             uniform: WorldDrawUniforms {
                 model: Mat4::IDENTITY.to_cols_array(),
                 params: [
-                    mat.alpha_rejection,
+                    alpha_ref,
                     if mat.unlit || is_mod { 1.0 } else { 0.0 },
                     rim,
                     fog_mode,
@@ -1111,6 +1136,8 @@ impl Renderer {
             },
             scroll_anim: mat.scroll_anim,
             has_scroll,
+            tex_has_alpha,
+            depth_write: mat.depth_write,
         };
         self.material_draw_cache.insert(cache_key, entry);
         entry
@@ -1406,23 +1433,23 @@ impl Renderer {
         self.scratch_draws.clear();
         let time = world.time;
         let mut culled_batches = 0usize;
-        let detail_dist = world.camera.distance + 18.0;
+        let detail_dist = world.camera.distance + if self.handheld { 12.0 } else { 18.0 };
         let shadow_decal_dist = world.camera.distance + 20.0;
 
         for batch in &world.scene.static_batches {
             if !frustum.intersects_aabb(&batch.bounds) {
                 continue;
             }
+            let bcenter = batch.bounds.center();
+            let dist = bcenter.distance(cam_eye);
             if self.handheld {
-                let bcenter = batch.bounds.center();
-                let dist = bcenter.distance(cam_eye);
-                if batch.is_shadow_decal && dist > shadow_decal_dist {
+                if batch.is_shadow_decal && dist > shadow_decal_dist - 10.0 {
                     culled_batches += 1;
                     continue;
                 }
                 if dist > detail_dist {
                     let rad = batch.bounds.radius();
-                    if rad < dist * 0.022 {
+                    if rad < dist * 0.032 {
                         culled_batches += 1;
                         continue;
                     }
@@ -1453,6 +1480,24 @@ impl Renderer {
                 uniform.uv_scroll[0] = (cached.scroll_anim[0] * time).fract();
                 uniform.uv_scroll[1] = (cached.scroll_anim[1] * time).fract();
             }
+            // Promote mathematically opaque `AlphaBlend` terrain/props (e.g. `Grass_ridge01_shadow`
+            // with `depth_write on`, opaque texture, and all vertex alphas >= 248) into `Opaque`
+            // so they write depth and unlock Early-Z / FPK on Mali-G31.
+            if key.bucket == MaterialBucket::AlphaBlend
+                && cached.depth_write
+                && !cached.tex_has_alpha
+                && !batch.has_vertex_alpha
+            {
+                key.bucket = MaterialBucket::Opaque;
+            }
+            if self.handheld
+                && key.bucket == MaterialBucket::AlphaBlend
+                && !cached.depth_write
+                && dist > world.camera.distance + 14.0
+            {
+                culled_batches += 1;
+                continue;
+            }
             // Route only batches between the camera and hero (rising above the hero's feet) into
             // the Bayer-dithered alpha-test pipeline so all other opaque batches keep full Early-Z.
             if let Some(pf) = player_focus {
@@ -1461,15 +1506,24 @@ impl Renderer {
                         key.bucket,
                         MaterialBucket::Opaque | MaterialBucket::AlphaTest
                     )
-                    && batch.bounds.max.y > pf.y + 0.9
-                    && segment_intersects_aabb_expanded(cam_eye, pf, &batch.bounds, 1.6)
+                    && batch.bounds.max.y > pf.y + 1.2
+                    && segment_intersects_aabb_expanded(cam_eye, pf, &batch.bounds, 0.95)
                 {
                     key.bucket = MaterialBucket::AlphaTest;
                     uniform.uv_scroll[2] = 0.80;
                 }
             }
+            let dist_bucket = if matches!(
+                key.bucket,
+                MaterialBucket::Opaque | MaterialBucket::AlphaTest
+            ) {
+                (dist / 10.0).clamp(0.0, 255.0) as u8
+            } else {
+                0
+            };
             self.scratch_draws.push(PreparedDraw {
                 key,
+                dist_bucket,
                 vbo,
                 ibo,
                 index_type,
@@ -1597,6 +1651,7 @@ impl Renderer {
                 }
                 self.scratch_draws.push(PreparedDraw {
                     key: cached.key,
+                    dist_bucket: (ent_dist / 10.0).clamp(0.0, 255.0) as u8,
                     vbo,
                     ibo,
                     index_type,
@@ -1658,6 +1713,7 @@ impl Renderer {
                             }
                             self.scratch_draws.push(PreparedDraw {
                                 key: cached.key,
+                                dist_bucket: (ent_dist / 10.0).clamp(0.0, 255.0) as u8,
                                 vbo,
                                 ibo,
                                 index_type,
@@ -1832,15 +1888,27 @@ impl Renderer {
         if show_hud {
             draw_calls += 1;
         }
-        // Sort once by (bucket, cull, texture, vbo) to minimize pipeline/texture state churn.
+        // Sort by (bucket, coarse front-to-back distance, cull, texture, vbo) for Early-Z + low churn.
         self.scratch_draws.sort_unstable_by_key(|d| {
             (
                 d.key.bucket as u8,
+                d.dist_bucket,
                 d.key.cull as u8,
                 d.tex.raw(),
                 d.vbo.raw(),
             )
         });
+        let (mut opaque_tris, mut alpha_test_tris, mut alpha_blend_tris) = (0usize, 0usize, 0usize);
+        for d in &self.scratch_draws {
+            let t = d.index_count as usize / 3;
+            match d.key.bucket {
+                MaterialBucket::Opaque => opaque_tris += t,
+                MaterialBucket::AlphaTest => alpha_test_tris += t,
+                MaterialBucket::Modulate
+                | MaterialBucket::AlphaBlend
+                | MaterialBucket::Additive => alpha_blend_tris += t,
+            }
+        }
         let prep_ms = t_prep.elapsed().as_secs_f32() * 1000.0;
         let t_pass = Instant::now();
 
@@ -1853,6 +1921,9 @@ impl Renderer {
             prep_ms,
             pass_ms: 0.0,
             culled_batches,
+            opaque_tris,
+            alpha_test_tris,
+            alpha_blend_tris,
         };
 
         // Build HUD / UI overlays & upload dirty font-atlas rows BEFORE begin_pass!
@@ -1893,6 +1964,8 @@ impl Renderer {
         let clear_col = [env.fog_color[0], env.fog_color[1], env.fog_color[2], 1.0];
         let origin_top_left = if gpu.caps().origin_top_left { 1.0 } else { 0.0 };
 
+        let draw_sky =
+            !self.handheld || world.camera.free_cam || world.camera.pitch < 30.0f32.to_radians();
         if scale < 0.995 {
             let sw = ((w as f32) * scale).round().max(1.0) as u32;
             let sh = ((h as f32) * scale).round().max(1.0) as u32;
@@ -1901,7 +1974,7 @@ impl Renderer {
                 let mut pass = gpu.begin_pass(Some(srt), PassAction::clear(clear_col));
                 pass.set_viewport(0, 0, sw as i32, sh as i32);
                 pass.set_scissor(0, 0, sw as i32, sh as i32);
-                self.record_scene_pass(&mut pass, &sky_u, &frame_u, &vp_u);
+                self.record_scene_pass(&mut pass, draw_sky, &sky_u, &frame_u, &vp_u);
             }
             let srt_tex = gpu.render_target_texture(srt);
             let blit_u = BlitUniforms {
@@ -1926,7 +1999,7 @@ impl Renderer {
             let mut pass = gpu.begin_pass(target, PassAction::clear(clear_col));
             pass.set_viewport(0, 0, w as i32, h as i32);
             pass.set_scissor(0, 0, w as i32, h as i32);
-            self.record_scene_pass(&mut pass, &sky_u, &frame_u, &vp_u);
+            self.record_scene_pass(&mut pass, draw_sky, &sky_u, &frame_u, &vp_u);
             if draw_overlay {
                 self.record_hud(&mut pass, &hud_u);
             }
@@ -1939,14 +2012,17 @@ impl Renderer {
     fn record_scene_pass(
         &self,
         pass: &mut Pass<'_>,
+        draw_sky: bool,
         sky_u: &SkyUniforms,
         frame_u: &WorldFrameUniforms,
         vp_u: &ViewProjUniforms,
     ) {
-        // Sky backdrop
-        pass.set_pipeline(self.pipe_sky);
-        pass.set_uniform(0, sky_u);
-        pass.draw(0, 3, 1);
+        // Sky backdrop (skipped on steep isometric handheld views where `clear_col == fog_color`).
+        if draw_sky {
+            pass.set_pipeline(self.pipe_sky);
+            pass.set_uniform(0, sky_u);
+            pass.draw(0, 3, 1);
+        }
 
         // `scratch_draws` is sorted by `MaterialBucket as u8`:
         // 0=Opaque, 1=AlphaTest, 2=Modulate, 3=AlphaBlend, 4=Additive.

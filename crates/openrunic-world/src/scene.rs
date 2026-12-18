@@ -104,6 +104,7 @@ pub struct StaticBatch {
     pub chunk: [i32; 2],
     pub material_key: String,
     pub is_shadow_decal: bool,
+    pub has_vertex_alpha: bool,
     pub vertices: Vec<StaticVertex>,
     pub indices: Vec<u32>,
     pub bounds: Aabb,
@@ -408,6 +409,7 @@ impl WorldScene {
                 chunk,
                 material_key: mkey.clone(),
                 is_shadow_decal,
+                has_vertex_alpha: false,
                 vertices: Vec::new(),
                 indices: Vec::new(),
                 bounds: Aabb::EMPTY,
@@ -420,6 +422,9 @@ impl WorldScene {
         };
 
         let batch = &mut self.static_batches[idx];
+        if !batch.has_vertex_alpha && local_verts.iter().any(|v| v.color[3] < 248) {
+            batch.has_vertex_alpha = true;
+        }
         batch.bounds.expand(local_bounds.min);
         batch.bounds.expand(local_bounds.max);
         self.bounds.expand(local_bounds.min);
