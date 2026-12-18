@@ -18,9 +18,27 @@ use openrunic_world::entity::{BoneAttachment, Entity, EntityKind, Faction};
 use openrunic_world::logic::{LogicGroup, LogicOp, TriggerBox};
 use openrunic_world::particles::{ParticleEmitter, ParticleSystem};
 use openrunic_world::scene::{EnvironmentState, Interactable, PointLight, SceneMaterial};
-use openrunic_world::GameWorld;
+use openrunic_world::{GameWorld, PlayerProfile};
 
 use crate::cli::RunArgs;
+
+pub const MAINMENU_LAYOUT: &str =
+    "media/layouts/mainmenus/1x1single_room_town/mainmenu_town.layout";
+pub const OPENING_LAYOUT: &str = "media/layouts/act1_pass1/1x1single_room_a/pass1_lm_a.layout";
+pub const TOWN_ACT1_LAYOUT: &str = "media/layouts/act1_town/1x1single_room_a/act1_town.layout";
+
+pub fn mainmenu_layout_for_zone(zone: &str) -> &'static str {
+    let lower = zone.to_ascii_lowercase();
+    if lower.contains("act2") {
+        "media/layouts/mainmenus/1x1single_room_town2/mainmenu_town2_pb.layout"
+    } else if lower.contains("act3") {
+        "media/layouts/mainmenus/1x1single_room_town3/mainmenu_town3.layout"
+    } else if lower.contains("act4") {
+        "media/layouts/mainmenus/1x1single_room_town4/mainmenu_town4_lm.layout"
+    } else {
+        MAINMENU_LAYOUT
+    }
+}
 
 const PREFERRED_STARTER_LAYOUTS: &[&str] = &[
     "media/layouts/act1_town/1x1single_room_a/act1_town.layout",
@@ -130,90 +148,149 @@ impl LoaderState {
     }
 }
 
-/// Starter class archetype for character creation and M1-D UI.
+/// Starter class archetype for character creation and M2/M3 UI.
 #[derive(Clone, Copy, Debug)]
 pub struct HeroClass {
     pub id: u8,
     pub name: &'static str,
+    pub name_zh: &'static str,
     pub role: &'static str,
+    pub role_zh: &'static str,
     pub accent: [f32; 4],
     pub max_hp: f32,
     pub max_mp: f32,
     pub damage: f32,
     pub move_speed: f32,
+    pub strength: u32,
+    pub dexterity: u32,
+    pub focus: u32,
+    pub vitality: u32,
     pub meshes: &'static [&'static str],
+    pub meshes_female: &'static [&'static str],
     pub weapon_mesh: &'static str,
     pub weapon_name: &'static str,
+    pub weapon_name_zh: &'static str,
 }
 
 pub const HERO_CLASSES: [HeroClass; 4] = [
     HeroClass {
         id: 0,
         name: "Engineer",
+        name_zh: "工程师",
         role: "Heavy melee / high HP",
+        role_zh: "重甲近战 / 高生命",
         accent: [0.92, 0.62, 0.24, 1.0],
         max_hp: 140.0,
         max_mp: 60.0,
         damage: 28.0,
         move_speed: 6.9,
+        strength: 12,
+        dexterity: 6,
+        focus: 6,
+        vitality: 14,
         meshes: &[
             "media/models/npcs/destroyer/destroyer.mesh",
-            "media/models/pcs/hum_m/hum_m.mesh",
+            "media/models/npcs/est_m/grand_regent/grand_regent.mesh",
             "media/models/bosses/alric/alric.mesh",
+            "media/models/pcs/hum_m/hum_m.mesh",
+        ],
+        meshes_female: &[
+            "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
+            "media/models/npcs/vanquishers/vanquisher/vanquisher_tl1.mesh",
+            "media/models/pcs/hum_f/hum_f.mesh",
         ],
         weapon_mesh: "media/models/weapons/_greathammers/greathammer01.mesh",
         weapon_name: "Iron Greathammer",
+        weapon_name_zh: "铁制巨锤",
     },
     HeroClass {
         id: 1,
         name: "Outlander",
+        name_zh: "漂泊者",
         role: "Agile skirmisher / fast",
+        role_zh: "灵动游侠 / 高移速",
         accent: [0.36, 0.86, 0.48, 1.0],
         max_hp: 105.0,
         max_mp: 75.0,
         damage: 26.0,
         move_speed: 7.8,
+        strength: 8,
+        dexterity: 14,
+        focus: 8,
+        vitality: 8,
         meshes: &[
+            "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
+            "media/models/bosses/alric/alric.mesh",
+            "media/models/npcs/destroyer/destroyer.mesh",
+            "media/models/pcs/hum_m/hum_m.mesh",
+        ],
+        meshes_female: &[
             "media/models/npcs/vanquishers/vanquisher/vanquisher_tl1.mesh",
             "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
             "media/models/pcs/hum_f/hum_f.mesh",
         ],
         weapon_mesh: "media/models/weapons/_pistols/pistol01.mesh",
         weapon_name: "Flintlock Pistol",
+        weapon_name_zh: "燧发手枪",
     },
     HeroClass {
         id: 2,
         name: "Embermage",
+        name_zh: "灰烬法师",
         role: "Arcane caster / high MP",
+        role_zh: "元素施法 / 高法力",
         accent: [0.36, 0.74, 1.0, 1.0],
         max_hp: 95.0,
         max_mp: 120.0,
         damage: 30.0,
         move_speed: 7.2,
+        strength: 5,
+        dexterity: 8,
+        focus: 16,
+        vitality: 9,
         meshes: &[
+            "media/models/npcs/est_m/grand_regent/grand_regent.mesh",
             "media/models/bosses/alric/alric.mesh",
             "media/models/pcs/hum_m/embermageavatar/embermageavatar.mesh",
             "media/models/pcs/hum_m/hum_m.mesh",
         ],
+        meshes_female: &[
+            "media/models/npcs/vanquishers/vanquisher/vanquisher_tl1.mesh",
+            "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
+            "media/models/pcs/hum_f/hum_f.mesh",
+        ],
         weapon_mesh: "media/models/weapons/_staves/staff01.mesh",
         weapon_name: "Ember Staff",
+        weapon_name_zh: "灰烬法杖",
     },
     HeroClass {
         id: 3,
         name: "Berserker",
+        name_zh: "狂战士",
         role: "Fierce striker / high DMG",
+        role_zh: "狂暴突袭 / 高伤害",
         accent: [0.96, 0.34, 0.30, 1.0],
         max_hp: 115.0,
         max_mp: 65.0,
         damage: 34.0,
         move_speed: 7.6,
+        strength: 14,
+        dexterity: 11,
+        focus: 5,
+        vitality: 8,
         meshes: &[
             "media/models/bosses/alric/alric.mesh",
             "media/models/npcs/destroyer/destroyer.mesh",
             "media/models/pcs/hum_m/hum_m.mesh",
         ],
+        meshes_female: &[
+            "media/models/npcs/vanquishers/vanquisher/vanquisher_tl1.mesh",
+            "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
+            "media/models/pcs/hum_f/hum_f.mesh",
+        ],
         weapon_mesh: "media/models/weapons/_axes/axe01.mesh",
         weapon_name: "Iron Axe",
+        weapon_name_zh: "铁制战斧",
     },
 ];
 
@@ -224,29 +301,228 @@ pub fn hero_class(id: u8) -> &'static HeroClass {
         .unwrap_or(&HERO_CLASSES[3])
 }
 
-/// Curated quick-jump destinations for testing and M1-D zone selector.
-pub const QUICK_ZONES: &[(&str, &str)] = &[
+#[derive(Clone, Copy, Debug)]
+pub struct PetDef {
+    pub name_en: &'static str,
+    pub name_zh: &'static str,
+    pub default_pet_name_en: &'static str,
+    pub default_pet_name_zh: &'static str,
+    pub mesh: &'static str,
+    pub scale: f32,
+}
+
+/// Ordered to match `Renderer::load_ui_art` `pet_keys`.
+pub const PET_DEFS: [PetDef; 8] = [
+    PetDef {
+        name_en: "Wolf",
+        name_zh: "灰狼",
+        default_pet_name_en: "Fang",
+        default_pet_name_zh: "灰牙",
+        mesh: "media/models/pets/wolf/pet_wolf.mesh",
+        scale: 1.0,
+    },
+    PetDef {
+        name_en: "Lynx",
+        name_zh: "山猫",
+        default_pet_name_en: "Shadow",
+        default_pet_name_zh: "影爪",
+        mesh: "media/models/pets/cat/pet_cat.mesh",
+        scale: 1.0,
+    },
+    PetDef {
+        name_en: "Bulldog",
+        name_zh: "斗牛犬",
+        default_pet_name_en: "Brutus",
+        default_pet_name_zh: "铁头",
+        mesh: "media/models/pets/bulldog/pet_bulldog.mesh",
+        scale: 1.0,
+    },
+    PetDef {
+        name_en: "Ferret",
+        name_zh: "雪貂",
+        default_pet_name_en: "Pip",
+        default_pet_name_zh: "皮普",
+        mesh: "media/models/pets/ferret/ferret.mesh",
+        scale: 1.0,
+    },
+    PetDef {
+        name_en: "Hawk",
+        name_zh: "猎鹰",
+        default_pet_name_en: "Talon",
+        default_pet_name_zh: "利爪",
+        mesh: "media/models/pets/hawk/pet_hawk.mesh",
+        scale: 1.0,
+    },
+    PetDef {
+        name_en: "Owl",
+        name_zh: "猫头鹰",
+        default_pet_name_en: "Hoot",
+        default_pet_name_zh: "夜枭",
+        mesh: "media/models/pets/hawk/pet_owl.mesh",
+        scale: 1.0,
+    },
+    PetDef {
+        name_en: "Panda",
+        name_zh: "熊猫",
+        default_pet_name_en: "Bao",
+        default_pet_name_zh: "团子",
+        mesh: "media/models/pets/panda/pet_panda.mesh",
+        scale: 1.0,
+    },
+    PetDef {
+        name_en: "Alpaca",
+        name_zh: "羊驼",
+        default_pet_name_en: "Woolly",
+        default_pet_name_zh: "绒绒",
+        mesh: "media/models/pets/alpaca/alpaca.mesh",
+        scale: 1.0,
+    },
+];
+
+pub fn pet_def(id: u8) -> &'static PetDef {
+    PET_DEFS.get(id as usize).unwrap_or(&PET_DEFS[0])
+}
+
+pub const HERO_NAMES_M: &[&str] = &[
+    "Torin", "Kaelen", "Bram", "Garrick", "Alden", "Orin", "Doran", "Vance",
+];
+pub const HERO_NAMES_F: &[&str] = &[
+    "Lyra", "Sera", "Freya", "Mira", "Astrid", "Nadia", "Talia", "Kira",
+];
+pub const PET_NAMES: &[&str] = &[
+    "Fang", "Shadow", "Brutus", "Pip", "Talon", "Hoot", "Bao", "Woolly",
+];
+
+pub const INTRO_PAGES: &[(&str, &str, &str, &str)] = &[
     (
-        "Estherian Enclave (Act 1 Town)",
-        "media/layouts/act1_town/1x1single_room_a/act1_town.layout",
+        "I. ASHES OF TORCHLIGHT",
+        "一、火炬之光的余烬",
+        "Driven mad by the Ember blight, the Dark Alchemist tore the heart from the town of Torchlight and fled east across the continent.",
+        "受灰烬瘟疫侵蚀而陷入疯狂的黑暗炼金术士摧毁了火炬之光镇，掠走灰烬之心并一路向东逃亡。",
     ),
     (
-        "Path of the Honored Dead",
-        "media/layouts/act1_pass1/1x1single_room_a/pass1_lm_a.layout",
+        "II. THE ESTHERIAN GUARDIANS",
+        "二、埃斯特里亚守护者",
+        "In his wake the elemental balance faltered. From the shattered peaks of Echo Pass, corrupted Sturmbeorn now march toward the Estherian Enclave.",
+        "他所过之处元素失衡、灾厄四起。如今在回声隘口的峭壁间，腐化的风暴熊人正集结逼近埃斯特里亚飞地。",
+    ),
+    (
+        "III. ECHO PASS",
+        "三、启程：回声隘口",
+        "Answering the call alongside your loyal companion, you arrive at the cliffside watchpost. Find the Vanquisher guards and clear the road to the Enclave.",
+        "你与忠实的宠物伙伴响应召唤，抵达回声隘口的崖边哨所。寻访征服者守卫，并打通前往飞地的道路。",
+    ),
+];
+
+pub const LOADING_TIPS: &[(&str, &str)] = &[
+    (
+        "Tip: Press A / F near NPCs, chests, and glowing portals to interact.",
+        "提示：靠近 NPC、宝箱或发光传送门时，按 A / F 进行交互。",
+    ),
+    (
+        "Tip: Your pet fights automatically beside you and returns if you move far away.",
+        "提示：宠物会自动跟随并协助作战，离得太远时会迅速回到你身边。",
+    ),
+    (
+        "Tip: Drink HP and MP potions quickly with L2 / R2 (or keys 1 / 2).",
+        "提示：按 L2 / R2（或键盘 1 / 2）可快速饮用生命与法力药水。",
+    ),
+    (
+        "Tip: Open Character & Pack with Select (I / Tab) to spend stat points on level up.",
+        "提示：升级后按 Select（I / Tab）打开角色面板即可分配属性点。",
+    ),
+    (
+        "Tip: Switch between English and Simplified Chinese anytime in Options.",
+        "提示：随时可在“游戏设置”中无缝切换英文与简体中文。",
+    ),
+    (
+        "Tip: Progress is auto-saved when travelling between zones or completing quests.",
+        "提示：切换区域或完成任务时会自动保存进度至当前存档槽。",
+    ),
+];
+
+/// Curated quick-jump destinations for waypoint travel.
+pub const QUICK_ZONES: &[(&str, &str, &str)] = &[
+    (
+        "Echo Pass (Act 1 Opening)",
+        "回声隘口（第一章开场）",
+        OPENING_LAYOUT,
+    ),
+    (
+        "Estherian Enclave (Act 1 Town)",
+        "埃斯特里亚飞地（第一章城镇）",
+        TOWN_ACT1_LAYOUT,
     ),
     (
         "Temple Steppes (Act 1 Pass)",
+        "神殿阶地（第一章野外）",
         "media/layouts/act1_pass2/1x1single_room_b/pass2_lm_a.layout",
     ),
     (
         "Crows' Pass",
+        "乌鸦隘口",
         "media/layouts/act1_pass3/1x1single_room_b/pass3_lm_a.layout",
     ),
     (
         "Zeryphesh (Act 2 Town)",
+        "泽拉菲什（第二章城镇）",
         "media/layouts/act2_town/1x1single_room_a/act2_town_pb_a.layout",
     ),
 ];
+
+pub fn zone_display_name(path_or_name: &str, zh: bool) -> String {
+    let lower = path_or_name.to_ascii_lowercase();
+    if lower.contains("pass1") || lower.contains("echopass") || lower.contains("echo pass") {
+        if zh {
+            "回声隘口".into()
+        } else {
+            "Echo Pass".into()
+        }
+    } else if lower.contains("act1_town") || lower.contains("estherian") {
+        if zh {
+            "埃斯特里亚飞地".into()
+        } else {
+            "Estherian Enclave".into()
+        }
+    } else if lower.contains("pass2") || lower.contains("steppe") {
+        if zh {
+            "神殿阶地".into()
+        } else {
+            "Temple Steppes".into()
+        }
+    } else if lower.contains("pass3") || lower.contains("crow") {
+        if zh {
+            "乌鸦隘口".into()
+        } else {
+            "Crows' Pass".into()
+        }
+    } else if lower.contains("act2_town") || lower.contains("zeryphesh") {
+        if zh {
+            "泽拉菲什".into()
+        } else {
+            "Zeryphesh".into()
+        }
+    } else if lower.contains("act3_town") {
+        if zh {
+            "帝国营地".into()
+        } else {
+            "Imperial Camp".into()
+        }
+    } else if lower.contains("act4_town") {
+        if zh {
+            "雷霆矿井".into()
+        } else {
+            "Minehead".into()
+        }
+    } else {
+        path_or_name
+            .rsplit('/')
+            .next()
+            .unwrap_or(path_or_name)
+            .trim_end_matches(".layout")
+            .to_string()
+    }
+}
 
 /// Resolve a `.LAYOUT` warp/dungeon target name (e.g. `CrowsPass`, `Zeryphesh`, `EstherianCity`)
 /// into `(layout_vfs_path, optional_bgm_vfs_path)` by reading `media/dungeons/<name>.dat` and its
@@ -329,7 +605,7 @@ pub fn resolve_dungeon_target(vfs: &Vfs, target: &str) -> Option<(String, Option
             "media/layouts/act1_town/1x1single_room_a/act1_town.layout",
             Some("music/1day.ogg"),
         )),
-        "pathofthehonoredead" | "act1_pass1" | "pass1" => Some((
+        "pathofthehonoredead" | "echopass" | "echo pass" | "act1_pass1" | "pass1" => Some((
             "media/layouts/act1_pass1/1x1single_room_a/pass1_lm_a.layout",
             Some("music/1day.ogg"),
         )),
@@ -353,19 +629,21 @@ pub fn resolve_dungeon_target(vfs: &Vfs, target: &str) -> Option<(String, Option
     })
 }
 
+#[allow(dead_code)]
 pub fn load_world_from_data(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
     args: &RunArgs,
 ) -> Result<GameWorld, String> {
-    load_world_with_class(vfs, pack, args, 3)
+    load_world_with_profile(vfs, pack, args, &PlayerProfile::default(), false)
 }
 
-pub fn load_world_with_class(
+pub fn load_world_with_profile(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
     args: &RunArgs,
-    class_id: u8,
+    profile: &PlayerProfile,
+    showcase: bool,
 ) -> Result<GameWorld, String> {
     let t0 = Instant::now();
     let mut world = GameWorld::new();
@@ -421,6 +699,7 @@ pub fn load_world_with_class(
         let catalog = RoomPieceCatalog::load(vfs);
         world.scene.name = format!("{} (seed={}, {} pcs)", ls.name, args.seed, placed.len());
         apply_default_environment(&mut world, ls_path);
+        let diff_mult = profile.difficulty_multipliers();
         for p in placed {
             if let Ok(layout) = LayoutScene::load(vfs, &p.layout, Some(dict)) {
                 append_layout(
@@ -431,11 +710,13 @@ pub fn load_world_with_class(
                     &mut world,
                     &layout,
                     p.transform,
+                    diff_mult,
+                    showcase,
                 );
             }
         }
         world.scene.shrink_static_batches();
-        finalize_world_spawn(vfs, pack, &mut st, &mut world, class_id);
+        finalize_world_spawn(vfs, pack, &mut st, &mut world, profile, showcase);
         if !world.particles.emitters.is_empty() {
             world.particles.prewarm(0.8, 1.0 / 30.0);
         }
@@ -457,6 +738,13 @@ pub fn load_world_with_class(
         let lay_ms = t_lay.elapsed().as_secs_f32() * 1000.0;
 
         apply_default_environment(&mut world, &lp);
+        if handheld {
+            let lower = lp.to_ascii_lowercase();
+            if lower.contains("pass1") || lower.contains("pass2") || lower.contains("pass3") {
+                world.camera.far = 86.0;
+                world.scene.env.fog_far = world.scene.env.fog_far.min(78.0);
+            }
+        }
         if let Some(tod) = layout.preferred_daytime_env() {
             world.scene.apply_time_of_day(tod, world.camera.distance);
         } else if let Some(env_scene) = probe_sibling_environment(vfs, &lp, dict) {
@@ -472,11 +760,14 @@ pub fn load_world_with_class(
             &mut world,
             &layout,
             Transform::IDENTITY,
+            profile.difficulty_multipliers(),
+            showcase,
         );
         world.scene.shrink_static_batches();
         world.scene.source_path = lp.clone();
         world.scene.name = lp.rsplit('/').next().unwrap_or(&lp).to_string();
-        finalize_world_spawn(vfs, pack, &mut st, &mut world, class_id);
+        finalize_world_spawn(vfs, pack, &mut st, &mut world, profile, showcase);
+        apply_opened_props(&mut world, &profile.opened_props);
         if !world.particles.emitters.is_empty() {
             world.particles.prewarm(0.8, 1.0 / 30.0);
         }
@@ -909,6 +1200,22 @@ fn load_mesh_preview(
     Ok(())
 }
 
+fn is_hidden_marker_mesh(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        "invisible",
+        "collider",
+        "scale_dummy",
+        "placeholder",
+        "editor_marker",
+        "collision.mesh",
+        "blocker",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_layout(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
@@ -917,6 +1224,8 @@ fn append_layout(
     world: &mut GameWorld,
     layout: &LayoutScene,
     offset: Transform,
+    diff_mult: (f32, f32),
+    showcase: bool,
 ) {
     let ingest = world.scene.ingest_layout_with_catalog(layout, catalog);
     let offset_m = offset.to_mat4();
@@ -1027,21 +1336,22 @@ fn append_layout(
         }
     }
 
-    // Spawn a bounded set of hostile monsters from `0x05` spawners (skipping lootables/urns/towns).
+    // Spawn a bounded set of hostile monsters from `0x05` spawners (skipping lootables/urns/towns/showcase).
+    let (hp_mult, dmg_mult) = diff_mult;
     let is_town = layout.source_path.to_ascii_lowercase().contains("town");
-    if !is_town {
+    let spawn_hint = world
+        .scene
+        .spawns
+        .first()
+        .map(|s| s.transform.position)
+        .or_else(|| world.scene.warps.first().map(|w| w.position));
+    if !is_town && !showcase {
         let mut spawned_foes = world
             .entities
             .iter()
             .filter(|e| e.kind == EntityKind::Monster)
             .count();
         let max_foes = 12usize;
-        let spawn_hint = world
-            .scene
-            .spawns
-            .first()
-            .map(|s| s.transform.position)
-            .or_else(|| world.scene.warps.first().map(|w| w.position));
         for sp in ingest.spawners {
             if spawned_foes >= max_foes {
                 break;
@@ -1090,9 +1400,9 @@ fn append_layout(
             );
             foe.mesh_key = mpath.to_string();
             foe.skeleton_key = skel_key.clone();
-            foe.hp = 60.0;
-            foe.max_hp = 60.0;
-            foe.damage = 12.0;
+            foe.hp = 60.0 * hp_mult;
+            foe.max_hp = 60.0 * hp_mult;
+            foe.damage = 12.0 * dmg_mult;
             foe.move_speed = 4.2;
             foe.shadow_radius = 0.65;
             if let Some(ref sk) = skel_key {
@@ -1238,6 +1548,20 @@ fn append_layout(
     let mut actor_count = 0usize;
     for (xform, label, mpath, anim, kind) in ingest.mesh_actors {
         let norm = normalize_path(&mpath);
+        if is_hidden_marker_mesh(&norm) {
+            continue;
+        }
+        let wx = offset.mul_transform(&xform);
+        let (ek, fac, has_shadow) = match kind {
+            LayoutObjectKind::Monster => (EntityKind::Monster, Faction::Hostile, true),
+            LayoutObjectKind::Npc => (EntityKind::Npc, Faction::Neutral, true),
+            _ => (EntityKind::Prop, Faction::Neutral, false),
+        };
+        if ek == EntityKind::Monster
+            && (showcase || spawn_hint.is_some_and(|sh| sh.distance(wx.position) < 6.0))
+        {
+            continue;
+        }
         let dir = norm
             .rsplit_once('/')
             .map(|(d, _)| d)
@@ -1255,12 +1579,6 @@ fn append_layout(
         if mesh_opt.is_none() {
             continue;
         }
-        let wx = offset.mul_transform(&xform);
-        let (ek, fac, has_shadow) = match kind {
-            LayoutObjectKind::Monster => (EntityKind::Monster, Faction::Hostile, true),
-            LayoutObjectKind::Npc => (EntityKind::Npc, Faction::Neutral, true),
-            _ => (EntityKind::Prop, Faction::Neutral, false),
-        };
         let skel_name = world
             .meshes
             .get(&norm)
@@ -1270,6 +1588,7 @@ fn append_layout(
         } else {
             None
         };
+        let label_lower = label.to_ascii_lowercase();
         let mut ent = Entity::new(label, ek, fac, wx.position);
         ent.transform = wx;
         let fwd = wx.rotation.rotate_vec3(Vec3::Z);
@@ -1277,6 +1596,22 @@ fn append_layout(
         ent.mesh_key = norm;
         ent.skeleton_key = skel_key.clone();
         ent.shadow_radius = if has_shadow { 0.72 } else { 0.0 };
+        if label_lower.contains("nospeak") || ek != EntityKind::Npc {
+            ent.can_talk = false;
+        }
+        if label_lower.contains("dummy") {
+            ent.hp = 9999.0;
+            ent.max_hp = 9999.0;
+            ent.move_speed = 0.0;
+            ent.damage = 0.0;
+            ent.can_talk = false;
+            ent.faction = Faction::Neutral;
+        } else if ek == EntityKind::Monster {
+            ent.hp = 50.0 * hp_mult;
+            ent.max_hp = 50.0 * hp_mult;
+            ent.damage = 9.0 * dmg_mult;
+            ent.move_speed = 3.8;
+        }
         if let Some(ref a) = anim {
             ent.anim.play(a, true, 0.0);
         } else if let Some(ref sk) = skel_key {
@@ -1323,12 +1658,24 @@ fn append_layout(
     }
 }
 
+pub fn apply_opened_props(world: &mut GameWorld, opened_props: &[u64]) {
+    if opened_props.is_empty() {
+        return;
+    }
+    for it in &mut world.scene.interactables {
+        if !it.action.eq_ignore_ascii_case("LeaveArea") && opened_props.contains(&it.id) {
+            it.used = true;
+        }
+    }
+}
+
 fn finalize_world_spawn(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
     st: &mut LoaderState,
     world: &mut GameWorld,
-    class_id: u8,
+    profile: &PlayerProfile,
+    showcase: bool,
 ) {
     let spawn_pos = world
         .scene
@@ -1360,22 +1707,111 @@ fn finalize_world_spawn(
             .sample_ground_y_near(spawn_pos.x, spawn_pos.z, spawn_pos.y),
         spawn_pos.z,
     );
-    world.camera.target = grounded + Vec3::new(0.0, 1.1, 0.0);
-    if world.scene.bounds.is_valid() && world.scene.spawns.is_empty() {
-        let r = world.scene.bounds.radius();
-        if r < 24.0 {
-            world.camera.distance = (r * 0.85).clamp(10.0, 22.0);
+    world.showcase_mode = showcase;
+    let mut player_yaw = (-45.0f32).to_radians();
+    if showcase {
+        if let (Some(cp), Some(ct)) = (world.scene.camera_pos, world.scene.camera_target) {
+            let d = cp - ct;
+            let dist = d.length().max(0.5);
+            world.camera.target = ct;
+            world.camera.distance = dist;
+            world.camera.pitch = (d.y / dist).clamp(-0.98, 0.98).asin();
+            world.camera.yaw = d.x.atan2(d.z);
+            world.camera.min_distance = 1.0;
+            world.camera.fov_y_deg = 38.0;
+            // Shift camera target left so hero & pet sit cleanly in the unobstructed right half.
+            let right = world.camera.right();
+            world.camera.target -= right * 1.32;
+            let to_cam = world.camera.eye() - grounded;
+            player_yaw = to_cam.x.atan2(to_cam.z);
+        } else {
+            world.camera.target = grounded + Vec3::new(0.0, 1.1, 0.0);
+            world.camera.distance = 8.5;
+            world.camera.pitch = 16.0f32.to_radians();
+            let to_cam = world.camera.eye() - grounded;
+            player_yaw = to_cam.x.atan2(to_cam.z);
+        }
+    } else {
+        world.camera.target = grounded + Vec3::new(0.0, 1.1, 0.0);
+        if world.scene.bounds.is_valid() && world.scene.spawns.is_empty() {
+            let r = world.scene.bounds.radius();
+            if r < 24.0 {
+                world.camera.distance = (r * 0.85).clamp(10.0, 22.0);
+            }
         }
     }
 
-    let cls = hero_class(class_id);
-    world.profile.class_id = cls.id;
-    world.profile.class_name = cls.name.to_string();
-    world.profile.weapon_name = cls.weapon_name.to_string();
+    spawn_or_replace_player_and_pet_inner(
+        vfs,
+        pack,
+        st,
+        world,
+        profile,
+        Some(grounded),
+        Some(player_yaw),
+    );
     world.profile.mark_visited(&world.scene.name);
+}
 
-    let mut player = Entity::new(cls.name, EntityKind::Player, Faction::Player, grounded);
-    player.facing_yaw = (-45.0f32).to_radians();
+/// Spawn or live-swap the hero & pet companion (used during character creation and zone loads).
+/// Returns `(old_player_id, old_pet_id)` so callers can evict stale renderer GPU skin buffers.
+pub fn spawn_or_replace_player_and_pet(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    world: &mut GameWorld,
+    profile: &PlayerProfile,
+    pos_override: Option<Vec3>,
+    yaw_override: Option<f32>,
+) -> (Option<u32>, Option<u32>) {
+    let mut st = LoaderState::new(vfs);
+    spawn_or_replace_player_and_pet_inner(
+        vfs,
+        pack,
+        &mut st,
+        world,
+        profile,
+        pos_override,
+        yaw_override,
+    )
+}
+
+fn spawn_or_replace_player_and_pet_inner(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    st: &mut LoaderState,
+    world: &mut GameWorld,
+    profile: &PlayerProfile,
+    pos_override: Option<Vec3>,
+    yaw_override: Option<f32>,
+) -> (Option<u32>, Option<u32>) {
+    let old_player = world.player_id.take();
+    let old_pet = world.pet_id.take();
+    let prev_pos = old_player
+        .and_then(|id| world.entities.iter().find(|e| e.id == id))
+        .map(|e| e.transform.position);
+    let prev_yaw = old_player
+        .and_then(|id| world.entities.iter().find(|e| e.id == id))
+        .map(|e| e.facing_yaw);
+    if old_player.is_some() || old_pet.is_some() {
+        world
+            .entities
+            .retain(|e| Some(e.id) != old_player && Some(e.id) != old_pet);
+    }
+
+    let pos = pos_override.or(prev_pos).unwrap_or(Vec3::ZERO);
+    let yaw = yaw_override
+        .or(prev_yaw)
+        .unwrap_or_else(|| (-45.0f32).to_radians());
+
+    let cls = hero_class(profile.class_id);
+    let mut next_prof = profile.clone();
+    next_prof.class_id = cls.id;
+    next_prof.class_name = cls.name.to_string();
+    next_prof.weapon_name = cls.weapon_name.to_string();
+    world.profile = next_prof;
+
+    let mut player = Entity::new(&profile.name, EntityKind::Player, Faction::Player, pos);
+    player.facing_yaw = yaw;
     player.sync_rotation_from_yaw();
     player.hp = cls.max_hp;
     player.max_hp = cls.max_hp;
@@ -1386,18 +1822,35 @@ fn finalize_world_spawn(
     player.radius = 0.45;
     player.shadow_radius = 0.85;
 
-    let mut loaded = false;
-    for &cand in cls.meshes.iter().chain(HERO_MESH_CANDIDATES.iter()) {
+    let base_list = if profile.gender == 1 {
+        cls.meshes_female
+    } else {
+        cls.meshes
+    };
+    let rot = if base_list.is_empty() {
+        0
+    } else {
+        (profile.style_id as usize) % base_list.len()
+    };
+    let ordered = base_list[rot..]
+        .iter()
+        .chain(base_list[..rot].iter())
+        .chain(HERO_MESH_CANDIDATES.iter());
+
+    for &cand in ordered {
         if !vfs.exists(cand) {
             continue;
         }
-        let Ok(mesh) = load_mesh(vfs, pack, cand) else {
-            continue;
-        };
         let dir = cand.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        st.register_mesh_materials(vfs, world, dir, &mesh);
-        let skel_key = attach_entity_skeleton(vfs, world, dir, mesh.skeleton_name.as_deref(), None);
-        world.meshes.insert(cand.to_string(), mesh);
+        if !world.meshes.contains_key(cand) {
+            let Ok(mesh) = load_mesh(vfs, pack, cand) else {
+                continue;
+            };
+            st.register_mesh_materials(vfs, world, dir, &mesh);
+            world.meshes.insert(cand.to_string(), mesh);
+        }
+        let skel_ref = world.meshes.get(cand).and_then(|m| m.skeleton_name.clone());
+        let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None);
         player.mesh_key = cand.to_string();
         player.skeleton_key = skel_key.clone();
         if let Some(ref sk) = skel_key {
@@ -1416,11 +1869,75 @@ fn finalize_world_spawn(
             cls.weapon_mesh,
             &["tag_righthand", "Bip01 R Hand", "R_Hand", "RightHand"],
         );
-        loaded = true;
         break;
     }
-    let _ = loaded;
     world.spawn_entity(player);
+
+    // Spawn pet companion at showcase Point of Interest or beside the hero.
+    let pdef = pet_def(profile.pet_id);
+    let pet_raw = if world.showcase_mode {
+        world
+            .scene
+            .pet_spawn
+            .map(|t| t.position)
+            .unwrap_or_else(|| pos + Vec3::new(-1.05, 0.0, -1.1))
+    } else {
+        pos + Vec3::new(1.35, 0.0, 0.95)
+    };
+    let pet_pos = Vec3::new(
+        pet_raw.x,
+        world
+            .collision
+            .sample_ground_y_near(pet_raw.x, pet_raw.z, pet_raw.y),
+        pet_raw.z,
+    );
+    let pet_label = if profile.pet_name.is_empty() {
+        pdef.default_pet_name_en
+    } else {
+        profile.pet_name.as_str()
+    };
+    let mut pet = Entity::new(pet_label, EntityKind::Pet, Faction::Player, pet_pos);
+    pet.facing_yaw = yaw;
+    pet.sync_rotation_from_yaw();
+    pet.transform.scale = Vec3::splat(pdef.scale);
+    pet.hp = 180.0;
+    pet.max_hp = 180.0;
+    pet.damage = 10.0;
+    pet.move_speed = 7.6;
+    pet.radius = 0.40;
+    pet.shadow_radius = 0.55;
+    pet.can_talk = false;
+    for &pmesh in &[pdef.mesh, "media/models/pets/dog/dog.mesh"] {
+        if !vfs.exists(pmesh) {
+            continue;
+        }
+        let dir = pmesh.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        if !world.meshes.contains_key(pmesh) {
+            let Ok(mesh) = load_mesh(vfs, pack, pmesh) else {
+                continue;
+            };
+            st.register_mesh_materials(vfs, world, dir, &mesh);
+            world.meshes.insert(pmesh.to_string(), mesh);
+        }
+        let skel_ref = world
+            .meshes
+            .get(pmesh)
+            .and_then(|m| m.skeleton_name.clone());
+        let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None);
+        pet.mesh_key = pmesh.to_string();
+        pet.skeleton_key = skel_key.clone();
+        if let Some(ref sk) = skel_key {
+            if let Some(skel) = world.skeletons.get(sk) {
+                if let Some(idx) = skel.find_animation("Idle") {
+                    pet.anim.play(&skel.animations[idx].name, true, 0.0);
+                }
+            }
+        }
+        break;
+    }
+    world.spawn_entity(pet);
+
+    (old_player, old_pet)
 }
 
 pub fn attach_weapon_mesh(

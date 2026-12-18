@@ -3,6 +3,7 @@
 
 use std::f32::consts::TAU;
 
+use game_kit_gfx::TextureId;
 use game_kit_host::font::FontAtlas;
 use openrunic_world::entity::{EntityKind, Faction};
 use openrunic_world::GameWorld;
@@ -10,22 +11,96 @@ use openrunic_world::GameWorld;
 use crate::renderer::FrameStats;
 use crate::shader::HudVertex;
 
+/// Contiguous index-buffer slice sharing a single bound texture (`None` = `Renderer::font_tex`).
+#[derive(Clone, Copy, Debug)]
+pub struct HudSpan {
+    pub tex: Option<TextureId>,
+    pub index_start: u32,
+    pub index_count: u32,
+}
+
 #[derive(Default)]
 pub struct HudBatch {
     pub vertices: Vec<HudVertex>,
     pub indices: Vec<u32>,
+    pub spans: Vec<HudSpan>,
 }
 
 impl HudBatch {
     pub fn clear(&mut self) {
         self.vertices.clear();
         self.indices.clear();
+        self.spans.clear();
+    }
+
+    #[inline]
+    pub fn ensure_span(&mut self, tex: Option<TextureId>) {
+        if self.spans.last().is_some_and(|s| s.tex == tex) {
+            return;
+        }
+        self.spans.push(HudSpan {
+            tex,
+            index_start: self.indices.len() as u32,
+            index_count: 0,
+        });
+    }
+
+    #[inline]
+    pub fn finish_span(&mut self) {
+        let len = self.indices.len() as u32;
+        if let Some(last) = self.spans.last_mut() {
+            last.index_count = len - last.index_start;
+        }
+    }
+
+    /// Emit a textured quad bound to `tex` (or the font atlas when `tex` is `None`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sprite(
+        &mut self,
+        tex: TextureId,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        color: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        self.ensure_span(Some(tex));
+        let b = self.vertices.len() as u32;
+        let [u0, v0, u1, v1] = uv;
+        self.vertices.push(HudVertex {
+            pos: [x, y],
+            uv: [u0, v0],
+            color,
+        });
+        self.vertices.push(HudVertex {
+            pos: [x + w, y],
+            uv: [u1, v0],
+            color,
+        });
+        self.vertices.push(HudVertex {
+            pos: [x + w, y + h],
+            uv: [u1, v1],
+            color,
+        });
+        self.vertices.push(HudVertex {
+            pos: [x, y + h],
+            uv: [u0, v1],
+            color,
+        });
+        self.indices
+            .extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        self.finish_span();
     }
 
     pub fn rect(&mut self, atlas: &FontAtlas, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
+        self.ensure_span(None);
         let (wu, wv) = atlas.white_uv();
         let b = self.vertices.len() as u32;
         self.vertices.push(HudVertex {
@@ -50,6 +125,7 @@ impl HudBatch {
         });
         self.indices
             .extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        self.finish_span();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -82,6 +158,7 @@ impl HudBatch {
         if radius <= 0.0 || segments < 6 {
             return;
         }
+        self.ensure_span(None);
         let (wu, wv) = atlas.white_uv();
         let center = self.vertices.len() as u32;
         self.vertices.push(HudVertex {
@@ -101,6 +178,7 @@ impl HudBatch {
             self.indices
                 .extend_from_slice(&[center, center + 1 + i, center + 2 + i]);
         }
+        self.finish_span();
     }
 
     /// Draw a circular resource orb clipped horizontally at `fill in [0, 1]` from the bottom.
@@ -177,6 +255,7 @@ impl HudBatch {
         text: &str,
     ) {
         // Subtle dark drop shadow for legibility
+        self.ensure_span(None);
         let shadow = [0.02, 0.02, 0.04, color[3] * 0.85];
         let verts = &mut self.vertices;
         let idxs = &mut self.indices;
@@ -234,6 +313,7 @@ impl HudBatch {
             });
             idxs.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
         });
+        self.finish_span();
     }
 }
 
@@ -252,6 +332,19 @@ pub fn build_arpg_hud(
     world: &GameWorld,
     stats: &FrameStats,
 ) {
+    build_arpg_hud_ex(batch, atlas, width, height, world, stats, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_arpg_hud_ex(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    world: &GameWorld,
+    stats: &FrameStats,
+    show_telemetry: bool,
+) {
     batch.clear();
     let s = (height / 360.0).clamp(0.75, 2.5);
     let pad = 10.0 * s;
@@ -259,47 +352,49 @@ pub fn build_arpg_hud(
     let panel_bg = [0.05, 0.06, 0.11, 0.72];
 
     // 1. Top-left telemetry & scene badge (sized to fit measured telemetry text with padding)
-    let line1 = format!(
-        "{} | {:>3.0} FPS | {} dc | {} tri",
-        stats.backend_tag, stats.fps, stats.draw_calls, stats.triangles
-    );
-    let vram_mb = stats.vram_bytes as f32 / (1024.0 * 1024.0);
-    let line2 = format!("VRAM {:.1} MiB | Start:Menu Sel:Bag", vram_mb);
-    let text_w = atlas
-        .measure_text(&line1, 0.72 * s)
-        .max(atlas.measure_text(&line2, 0.68 * s));
-    let bw = (text_w + 18.0 * s).clamp(
-        240.0 * s,
-        (width - map_sz_hint(s) - 3.0 * pad).max(200.0 * s),
-    );
-    let bh = 54.0 * s;
-    batch.rect(atlas, pad, pad, bw, bh, panel_bg);
-    batch.border_rect(atlas, pad, pad, bw, bh, (1.2 * s).max(1.0), bronze);
-    let title = atlas.truncate_to_width(&world.scene.name, 0.85 * s, bw - 14.0 * s);
-    batch.text(
-        atlas,
-        pad + 7.0 * s,
-        pad + 5.0 * s,
-        0.85 * s,
-        [0.96, 0.86, 0.56, 1.0],
-        &title,
-    );
-    batch.text(
-        atlas,
-        pad + 7.0 * s,
-        pad + 21.0 * s,
-        0.72 * s,
-        [0.84, 0.89, 0.96, 0.95],
-        &line1,
-    );
-    batch.text(
-        atlas,
-        pad + 7.0 * s,
-        pad + 35.0 * s,
-        0.68 * s,
-        [0.66, 0.74, 0.86, 0.9],
-        &line2,
-    );
+    if show_telemetry {
+        let line1 = format!(
+            "{} | {:>3.0} FPS | {} dc | {} tri",
+            stats.backend_tag, stats.fps, stats.draw_calls, stats.triangles
+        );
+        let vram_mb = stats.vram_bytes as f32 / (1024.0 * 1024.0);
+        let line2 = format!("VRAM {:.1} MiB | Start:Menu Sel:Bag", vram_mb);
+        let text_w = atlas
+            .measure_text(&line1, 0.72 * s)
+            .max(atlas.measure_text(&line2, 0.68 * s));
+        let bw = (text_w + 18.0 * s).clamp(
+            240.0 * s,
+            (width - map_sz_hint(s) - 3.0 * pad).max(200.0 * s),
+        );
+        let bh = 50.0 * s;
+        batch.rect(atlas, pad, pad, bw, bh, panel_bg);
+        batch.border_rect(atlas, pad, pad, bw, bh, (1.2 * s).max(1.0), bronze);
+        let title = atlas.truncate_to_width(&world.scene.name, 0.85 * s, bw - 14.0 * s);
+        batch.text(
+            atlas,
+            pad + 7.0 * s,
+            pad + 5.0 * s,
+            0.85 * s,
+            [0.96, 0.86, 0.56, 1.0],
+            &title,
+        );
+        batch.text(
+            atlas,
+            pad + 7.0 * s,
+            pad + 20.0 * s,
+            0.72 * s,
+            [0.84, 0.89, 0.96, 0.95],
+            &line1,
+        );
+        batch.text(
+            atlas,
+            pad + 7.0 * s,
+            pad + 34.0 * s,
+            0.68 * s,
+            [0.66, 0.74, 0.86, 0.9],
+            &line2,
+        );
+    }
 
     // 2. Top-right minimap radar
     let map_sz = 82.0 * s;
@@ -366,6 +461,15 @@ pub fn build_arpg_hud(
             );
         }
     }
+    // Objective quest marker on minimap (clamped to radar edge as a golden beacon)
+    if let Some(mpos) = world.quests.objective_marker {
+        let nx = ((mpos.x - focus.x) / range).clamp(-0.92, 0.92);
+        let nz = ((mpos.z - focus.z) / range).clamp(-0.92, 0.92);
+        let px = mcx + nx * (map_sz * 0.46);
+        let py = mcy + nz * (map_sz * 0.46);
+        batch.circle(atlas, px, py, 3.6 * s, 8, [0.04, 0.04, 0.06, 0.95]);
+        batch.circle(atlas, px, py, 2.6 * s, 8, [1.0, 0.86, 0.22, 1.0]);
+    }
     // Entities
     for e in &world.entities {
         if !e.is_alive() {
@@ -374,6 +478,8 @@ pub fn build_arpg_hud(
         if let Some((px, py)) = to_map(e.transform.position.x, e.transform.position.z) {
             let (rad, col) = match (e.kind, e.faction) {
                 (EntityKind::Player, _) => (3.0 * s, [0.25, 0.95, 1.0, 1.0]),
+                (EntityKind::Pet, _) => (2.4 * s, [0.45, 0.82, 1.0, 1.0]),
+                (EntityKind::Prop, _) => continue,
                 (_, Faction::Hostile) => (2.5 * s, [1.0, 0.28, 0.24, 1.0]),
                 _ => (2.2 * s, [0.45, 0.92, 0.48, 1.0]),
             };
@@ -412,10 +518,10 @@ pub fn build_arpg_hud(
 
         let slots = [
             ("A/X", [0.85, 0.62, 0.22, 0.9]),
-            ("1", [0.22, 0.68, 0.92, 0.85]),
-            ("2", [0.88, 0.34, 0.18, 0.85]),
-            ("3", [0.58, 0.36, 0.92, 0.85]),
-            ("4", [0.28, 0.78, 0.44, 0.85]),
+            ("L2", [0.86, 0.22, 0.22, 0.85]),
+            ("R2", [0.22, 0.50, 0.94, 0.85]),
+            ("Y", [0.58, 0.36, 0.92, 0.85]),
+            ("B", [0.28, 0.78, 0.44, 0.85]),
         ];
         let slot_sz = 22.0 * s;
         let gap = 7.0 * s;

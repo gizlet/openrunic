@@ -821,7 +821,17 @@ fn parse_bin_object(
 
     obj.kind = match obj_type {
         0x01 => LayoutObjectKind::Group,
-        0x02 => LayoutObjectKind::Npc,
+        0x02 => {
+            let m = obj.mesh.as_deref().unwrap_or("");
+            if m.contains("/monsters/") || m.contains("/bosses/") {
+                LayoutObjectKind::Monster
+            } else if m.contains("/npcs/") || m.contains("/pcs/") || m.is_empty() {
+                LayoutObjectKind::Npc
+            } else {
+                // Animated layout props (e.g. `StoneLamp01`) live under `levelsets/props/`.
+                LayoutObjectKind::Model
+            }
+        }
         0x04 => LayoutObjectKind::Triggerable,
         0x05 => LayoutObjectKind::Spawner,
         0x06 => LayoutObjectKind::LayoutLink,
@@ -834,7 +844,10 @@ fn parse_bin_object(
         0x25 | 0x26 => LayoutObjectKind::TriggerBox,
         0x29 => LayoutObjectKind::Warp,
         0x2E => {
-            if obj.name.eq_ignore_ascii_case("PlayerStart") {
+            if obj.name.eq_ignore_ascii_case("PlayerStart")
+                || obj.name.eq_ignore_ascii_case("Player Start")
+                || obj.name.eq_ignore_ascii_case("PlayerSpawn")
+            {
                 LayoutObjectKind::PlayerSpawn
             } else {
                 LayoutObjectKind::Collision

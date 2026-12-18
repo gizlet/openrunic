@@ -35,6 +35,10 @@ pub struct RunArgs {
     pub save_dir: Option<PathBuf>,
     pub title_screen: bool,
     pub ui_screen: Option<String>,
+    pub replay: Option<PathBuf>,
+    pub headless_sim: bool,
+    pub lang: Option<String>,
+    pub no_intro: bool,
     pub frames: Option<u64>,
     pub bench: bool,
 }
@@ -65,6 +69,10 @@ impl Default for RunArgs {
             save_dir: None,
             title_screen: false,
             ui_screen: None,
+            replay: None,
+            headless_sim: false,
+            lang: None,
+            no_intro: false,
             frames: None,
             bench: false,
         }
@@ -141,8 +149,12 @@ RUN OPTIONS:
   --system-font           Auto-discover a system/CJK HUD font via fontdue
   --screenshot <OUT.ppm>  Render offscreen and write a binary P6 PPM screenshot
   --save-dir <DIR>        Directory for save files (default: $GIZLET_SAVE_DIR)
-  --title-screen          Start on the interactive title screen over the live scene
-  --ui-screen <NAME>      Open a specific UI screen (title|class|zones|pause|bag|dialog)
+  --title-screen          Start on the boot splash and interactive 3D main menu
+  --ui-screen <NAME>      Open a specific UI screen (splash|menu|charcreate|load|intro|loading|options|zones|pause|bag|dialog)
+  --replay <FILE>         Run a deterministic replay/assertion script
+  --headless-sim          Run without a window or GPU context (for pure-CPU replay)
+  --lang <en|zh|auto>     Override UI language (default: saved settings or en)
+  --no-intro              Skip the opening illustrated cutscene on New Game
   --frames <N>            Exit automatically after N frames
   --bench                 Print per-second frame timing telemetry
 
@@ -224,6 +236,14 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--ui-screen" => {
                 out.ui_screen = Some(next_val(args, &mut i, "--ui-screen")?.to_ascii_lowercase());
             }
+            "--replay" => {
+                out.replay = Some(PathBuf::from(next_val(args, &mut i, "--replay")?));
+            }
+            "--headless-sim" => out.headless_sim = true,
+            "--lang" => {
+                out.lang = Some(next_val(args, &mut i, "--lang")?.to_ascii_lowercase());
+            }
+            "--no-intro" => out.no_intro = true,
             "--frames" => {
                 out.frames = Some(
                     next_val(args, &mut i, "--frames")?

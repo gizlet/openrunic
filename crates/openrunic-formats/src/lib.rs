@@ -5,6 +5,8 @@
 //! `.DDS`/`.PNG`/`.TGA`), with a `.ZIP` VFS backend for Torchlight I archives.
 
 pub mod dat;
+pub mod imageset;
+pub mod l10n;
 pub mod layout;
 pub mod levelset;
 pub mod math;
