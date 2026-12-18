@@ -3170,11 +3170,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 if args.bench {
                     let avg_swap = bench_swap_ms / bench_frames.max(1) as f32;
                     eprintln!(
-                        "[bench] {} {:.1} FPS | draws={} | tris={} | culled={} | prep={:.1}ms pass={:.1}ms swap={:.1}ms | vram={:.1} MiB{}",
+                        "[bench] {} {:.1} FPS | draws={} | tris={} (op={} at={} ab={}) | culled={} | prep={:.1}ms pass={:.1}ms swap={:.1}ms | vram={:.1} MiB{}",
                         stats.backend_tag,
                         fps_est,
                         stats.draw_calls,
                         stats.triangles,
+                        stats.opaque_tris,
+                        stats.alpha_test_tris,
+                        stats.alpha_blend_tris,
                         stats.culled_batches,
                         stats.prep_ms,
                         stats.pass_ms,

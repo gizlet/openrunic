@@ -150,6 +150,10 @@ impl OgreSkeleton {
             "run" => find_one("walk"),
             "die" => find_one("death"),
             "death" => find_one("die"),
+            "attack" => find_one("special_bolt")
+                .or_else(|| find_one("swing"))
+                .or_else(|| find_one("slash"))
+                .or_else(|| find_one("cast")),
             _ => None,
         }
     }
@@ -180,6 +184,22 @@ impl OgreSkeleton {
     /// Merge animations from an external Torchlight II animation `.skeleton` file (e.g.
     /// `idle.skeleton`, `run.skeleton`), remapping tracks by bone name when handles differ.
     pub fn merge_animations_from(&mut self, other: &OgreSkeleton, fallback_name: &str) {
+        self.merge_animations_inner(other, fallback_name, false);
+    }
+
+    /// Retarget animations from a different-proportioned donor skeleton (e.g. `hum_m/run.skeleton`
+    /// onto `destroyer.skeleton`): transfers rotations and root-pelvis translation while preserving
+    /// `self`'s local bone-length offsets so limbs are never stretched or squashed.
+    pub fn retarget_animations_from(&mut self, other: &OgreSkeleton, fallback_name: &str) {
+        self.merge_animations_inner(other, fallback_name, true);
+    }
+
+    fn merge_animations_inner(
+        &mut self,
+        other: &OgreSkeleton,
+        fallback_name: &str,
+        preserve_bone_lengths: bool,
+    ) {
         for anim in &other.animations {
             let trimmed = anim.name.trim();
             let is_generic = trimmed.is_empty()
@@ -222,21 +242,41 @@ impl OgreSkeleton {
                 };
                 let sb = &self.bones[sbi];
                 let sb_inv = sb.bind_local.rotation.conjugate();
-                let dp = ob.bind_local.position - sb.bind_local.position;
+                let is_root_pelvis = sb.name.eq_ignore_ascii_case("bip01")
+                    || sb.name.eq_ignore_ascii_case("bip01 pelvis")
+                    || sb.parent.is_none();
+                let keep_len = preserve_bone_lengths && !is_root_pelvis;
+                let dp = if keep_len {
+                    Vec3::ZERO
+                } else {
+                    ob.bind_local.position - sb.bind_local.position
+                };
                 let dq = (sb_inv * ob.bind_local.rotation).normalize();
-                let ds = Vec3::new(
-                    safe_div(ob.bind_local.scale.x, sb.bind_local.scale.x),
-                    safe_div(ob.bind_local.scale.y, sb.bind_local.scale.y),
-                    safe_div(ob.bind_local.scale.z, sb.bind_local.scale.z),
-                );
+                let ds = if keep_len {
+                    Vec3::ONE
+                } else {
+                    Vec3::new(
+                        safe_div(ob.bind_local.scale.x, sb.bind_local.scale.x),
+                        safe_div(ob.bind_local.scale.y, sb.bind_local.scale.y),
+                        safe_div(ob.bind_local.scale.z, sb.bind_local.scale.z),
+                    )
+                };
                 let keyframes = tr
                     .keyframes
                     .iter()
                     .map(|kf| Keyframe {
                         time: kf.time,
                         rotate: (dq * kf.rotate).normalize(),
-                        translate: dp + kf.translate,
-                        scale: Vec3::new(ds.x * kf.scale.x, ds.y * kf.scale.y, ds.z * kf.scale.z),
+                        translate: if keep_len {
+                            Vec3::ZERO
+                        } else {
+                            dp + kf.translate
+                        },
+                        scale: if keep_len {
+                            Vec3::ONE
+                        } else {
+                            Vec3::new(ds.x * kf.scale.x, ds.y * kf.scale.y, ds.z * kf.scale.z)
+                        },
                     })
                     .collect();
                 remapped_handles.insert(target_handle);
@@ -256,7 +296,15 @@ impl OgreSkeleton {
                     continue;
                 };
                 let sb = &self.bones[sbi];
-                let dp = ob.bind_local.position - sb.bind_local.position;
+                let is_root_pelvis = sb.name.eq_ignore_ascii_case("bip01")
+                    || sb.name.eq_ignore_ascii_case("bip01 pelvis")
+                    || sb.parent.is_none();
+                let keep_len = preserve_bone_lengths && !is_root_pelvis;
+                let dp = if keep_len {
+                    Vec3::ZERO
+                } else {
+                    ob.bind_local.position - sb.bind_local.position
+                };
                 let dq = (sb.bind_local.rotation.conjugate() * ob.bind_local.rotation).normalize();
                 if dp.length_sq() > 1e-8 || (1.0 - dq.w.abs()) > 1e-6 {
                     tracks.push(AnimationTrack {
@@ -265,11 +313,15 @@ impl OgreSkeleton {
                             time: 0.0,
                             rotate: dq,
                             translate: dp,
-                            scale: Vec3::new(
-                                safe_div(ob.bind_local.scale.x, sb.bind_local.scale.x),
-                                safe_div(ob.bind_local.scale.y, sb.bind_local.scale.y),
-                                safe_div(ob.bind_local.scale.z, sb.bind_local.scale.z),
-                            ),
+                            scale: if keep_len {
+                                Vec3::ONE
+                            } else {
+                                Vec3::new(
+                                    safe_div(ob.bind_local.scale.x, sb.bind_local.scale.x),
+                                    safe_div(ob.bind_local.scale.y, sb.bind_local.scale.y),
+                                    safe_div(ob.bind_local.scale.z, sb.bind_local.scale.z),
+                                )
+                            },
                         }],
                     });
                 }

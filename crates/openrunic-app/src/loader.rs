@@ -957,6 +957,7 @@ fn load_skeleton_with_anims(
     mesh_dir: &str,
     name: &str,
     extra_anim: Option<&str>,
+    retarget_core: bool,
 ) -> Option<(String, OgreSkeleton)> {
     let norm = normalize_path(name);
     let cand = if norm.contains('/') {
@@ -1024,11 +1025,65 @@ fn load_skeleton_with_anims(
                 }
             }
         }
-        if skel.find_animation("Idle").is_some() && skel.find_animation("Run").is_some() {
+        if skel.find_animation("Idle").is_some()
+            && skel.find_animation("Run").is_some()
+            && skel.find_animation("Attack").is_some()
+        {
             break;
         }
     }
+    if retarget_core {
+        ensure_humanoid_core_anims(vfs, &mut skel);
+    }
     Some((resolved, skel))
+}
+
+fn ensure_humanoid_core_anims(vfs: &Vfs, skel: &mut OgreSkeleton) {
+    // Retarget missing core locomotion/combat clips from compatible `Bip01` humanoid donors
+    // (e.g. `destroyer.skeleton` lacks its own `run.skeleton` / `attack1.skeleton` in `DATA.PAK`,
+    // yet matches 49/51 `Bip01` bones with `hum_m`).
+    let is_humanoid = skel.bone_handle_by_name("Bip01 L Thigh").is_some()
+        || (skel.bone_handle_by_name("Bip01 Pelvis").is_some()
+            && skel.bone_handle_by_name("Bip01 Spine").is_some());
+    if is_humanoid
+        && (skel.find_animation("Run").is_none()
+            || skel.find_animation("Attack").is_none()
+            || skel.find_animation("Die").is_none())
+    {
+        let donor_dirs = [
+            "media/models/npcs/hum_m",
+            "media/models/pcs/hum_m",
+            "media/models/npcs/vanquishers",
+            "media/models/bosses/grand_regent",
+        ];
+        for donor in donor_dirs {
+            for &(clip_need, fname) in &[
+                ("Run", "run.skeleton"),
+                ("Run", "run_unarmed.skeleton"),
+                ("Walk", "walk.skeleton"),
+                ("Attack", "attack1.skeleton"),
+                ("Attack", "staff1.skeleton"),
+                ("Die", "die1.skeleton"),
+            ] {
+                if skel.find_animation(clip_need).is_some() {
+                    continue;
+                }
+                let p = format!("{donor}/{fname}");
+                let Ok(raw) = vfs.read(&p) else { continue };
+                let Ok(other) = ogre_skeleton::parse_skeleton(&raw) else {
+                    continue;
+                };
+                let matched = other
+                    .bones
+                    .iter()
+                    .filter(|b| skel.bone_handle_by_name(&b.name).is_some())
+                    .count();
+                if matched >= 20 {
+                    skel.retarget_animations_from(&other, clip_need);
+                }
+            }
+        }
+    }
 }
 
 fn resolve_vfs_or_search(vfs: &Vfs, path: &str) -> Result<String, String> {
@@ -1056,6 +1111,7 @@ fn attach_entity_skeleton(
     mesh_dir: &str,
     skel_name: Option<&str>,
     extra_anim: Option<&str>,
+    retarget_core: bool,
 ) -> Option<String> {
     let sn = skel_name?;
     let norm = normalize_path(sn);
@@ -1067,11 +1123,14 @@ fn attach_entity_skeleton(
         norm
     };
     if let Some(resolved) = vfs.resolve(&cand) {
-        if world.skeletons.contains_key(&resolved) {
+        if let Some(existing) = world.skeletons.get_mut(&resolved) {
+            if retarget_core {
+                ensure_humanoid_core_anims(vfs, existing);
+            }
             return Some(resolved);
         }
     }
-    let (key, skel) = load_skeleton_with_anims(vfs, mesh_dir, sn, extra_anim)?;
+    let (key, skel) = load_skeleton_with_anims(vfs, mesh_dir, sn, extra_anim, retarget_core)?;
     world.skeletons.entry(key.clone()).or_insert(skel);
     Some(key)
 }
@@ -1102,7 +1161,7 @@ fn load_mesh_preview(
         center.y - radius * 0.75
     };
     let skel_ref = skeleton_override.or(mesh.skeleton_name.as_deref());
-    let skel_key = attach_entity_skeleton(vfs, world, mesh_dir, skel_ref, anim_name);
+    let skel_key = attach_entity_skeleton(vfs, world, mesh_dir, skel_ref, anim_name, true);
 
     world.meshes.insert(resolved.clone(), mesh);
     world.scene.name = resolved.rsplit('/').next().unwrap_or(&resolved).to_string();
@@ -1390,7 +1449,8 @@ fn append_layout(
                 .get(mpath)
                 .and_then(|m| m.skeleton_name.clone());
             let dir = mpath.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            let skel_key = attach_entity_skeleton(vfs, world, dir, skel_name.as_deref(), None);
+            let skel_key =
+                attach_entity_skeleton(vfs, world, dir, skel_name.as_deref(), None, false);
             let gy = world.collision.sample_ground_y_near(wp.x, wp.z, wp.y);
             let mut foe = Entity::new(
                 sp.spawn_class.clone(),
@@ -1584,7 +1644,14 @@ fn append_layout(
             .get(&norm)
             .and_then(|m| m.skeleton_name.clone());
         let skel_key = if ek != EntityKind::Prop || anim.is_some() {
-            attach_entity_skeleton(vfs, world, &dir, skel_name.as_deref(), anim.as_deref())
+            attach_entity_skeleton(
+                vfs,
+                world,
+                &dir,
+                skel_name.as_deref(),
+                anim.as_deref(),
+                false,
+            )
         } else {
             None
         };
@@ -1646,7 +1713,7 @@ fn append_layout(
                     st.register_mesh_materials(vfs, world, &dir, &m);
                     let skel_ref = ent.skeleton_key.clone().or_else(|| m.skeleton_name.clone());
                     ent.skeleton_key =
-                        attach_entity_skeleton(vfs, world, &dir, skel_ref.as_deref(), None);
+                        attach_entity_skeleton(vfs, world, &dir, skel_ref.as_deref(), None, false);
                     world.meshes.insert(ent.mesh_key.clone(), m);
                 }
             }
@@ -1850,7 +1917,7 @@ fn spawn_or_replace_player_and_pet_inner(
             world.meshes.insert(cand.to_string(), mesh);
         }
         let skel_ref = world.meshes.get(cand).and_then(|m| m.skeleton_name.clone());
-        let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None);
+        let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None, true);
         player.mesh_key = cand.to_string();
         player.skeleton_key = skel_key.clone();
         if let Some(ref sk) = skel_key {
@@ -1923,7 +1990,7 @@ fn spawn_or_replace_player_and_pet_inner(
             .meshes
             .get(pmesh)
             .and_then(|m| m.skeleton_name.clone());
-        let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None);
+        let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None, false);
         pet.mesh_key = pmesh.to_string();
         pet.skeleton_key = skel_key.clone();
         if let Some(ref sk) = skel_key {
@@ -2031,5 +2098,61 @@ mod tests {
         );
         assert!(resolve_dungeon_target(&vfs, "CrowsPass").is_some());
         assert!(resolve_dungeon_target(&vfs, "Zeryphesh").is_some());
+    }
+
+    #[test]
+    #[ignore = "requires OPENRUNIC_DATA pointing at a local Torchlight II install"]
+    fn all_hero_classes_and_pets_have_core_anims() {
+        let Some(root) = std::env::var_os("OPENRUNIC_DATA") else {
+            return;
+        };
+        let vfs = Vfs::open_game_dir(std::path::Path::new(&root)).unwrap();
+        for c in &HERO_CLASSES {
+            for (g, list) in [(0, c.meshes), (1, c.meshes_female)] {
+                let Some(&mpath) = list.first() else { continue };
+                let mesh = load_mesh(&vfs, None, mpath).unwrap();
+                let dir = mpath.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                let (_, skel) = load_skeleton_with_anims(
+                    &vfs,
+                    dir,
+                    mesh.skeleton_name.as_deref().unwrap(),
+                    None,
+                    true,
+                )
+                .unwrap();
+                for req in ["Idle", "Run", "Attack"] {
+                    let idx = skel.find_animation(req).unwrap_or_else(|| {
+                        let names: Vec<&str> =
+                            skel.animations.iter().map(|a| a.name.as_str()).collect();
+                        panic!("{} g={} ({mpath}) missing '{req}': {names:?}", c.name, g);
+                    });
+                    assert!(
+                        skel.animations[idx].tracks.len() >= 10,
+                        "{} g={} '{req}' has too few tracks",
+                        c.name,
+                        g
+                    );
+                }
+            }
+        }
+        for p in &PET_DEFS {
+            let mesh = load_mesh(&vfs, None, p.mesh).unwrap();
+            let dir = p.mesh.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let (_, skel) = load_skeleton_with_anims(
+                &vfs,
+                dir,
+                mesh.skeleton_name.as_deref().unwrap(),
+                None,
+                false,
+            )
+            .unwrap();
+            for req in ["Idle", "Run", "Attack"] {
+                assert!(
+                    skel.find_animation(req).is_some(),
+                    "pet {} missing '{req}'",
+                    p.name_en
+                );
+            }
+        }
     }
 }
