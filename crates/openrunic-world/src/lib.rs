@@ -1,0 +1,134 @@
+//! Pure-CPU isometric ARPG world simulation (zero GPU dependencies).
+//!
+//! Splits cleanly into:
+//! - Core scene & simulation substrate (`scene`, `collision`, `entity`, `camera`, `particles`, `logic`)
+//! - Minimal interactive ARPG loop (`gameplay`)
+//! - Built-in zero-asset procedural showcase (`demo_scene`)
+
+pub mod camera;
+pub mod collision;
+pub mod demo_scene;
+pub mod entity;
+pub mod gameplay;
+pub mod logic;
+pub mod particles;
+pub mod scene;
+
+use std::collections::HashMap;
+
+use openrunic_formats::math::Vec3;
+use openrunic_formats::ogre_mesh::OgreMesh;
+use openrunic_formats::ogre_skeleton::OgreSkeleton;
+
+pub use camera::ArpgCamera;
+pub use collision::CollisionWorld;
+pub use entity::{AnimController, Entity, EntityKind, EntityState, Faction};
+pub use gameplay::{SimEvent, SimInput};
+pub use logic::{Affix, LogicGroup, LogicRuntime, SkillEvent, Timeline, TriggerBox};
+pub use particles::{Particle, ParticleEmitter, ParticleSystem};
+pub use scene::{
+    EnvironmentState, PointLight, SceneMaterial, StaticBatch, StaticVertex, WorldScene,
+};
+
+/// Top-level runtime simulation container.
+pub struct GameWorld {
+    pub scene: WorldScene,
+    pub collision: CollisionWorld,
+    pub entities: Vec<Entity>,
+    pub player_id: Option<u32>,
+    pub camera: ArpgCamera,
+    pub particles: ParticleSystem,
+    pub logic: LogicRuntime,
+    pub meshes: HashMap<String, OgreMesh>,
+    pub skeletons: HashMap<String, OgreSkeleton>,
+    pub time: f32,
+    pub move_target: Option<Vec3>,
+    pub next_entity_id: u32,
+}
+
+impl Default for GameWorld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GameWorld {
+    pub fn new() -> Self {
+        Self {
+            scene: WorldScene::default(),
+            collision: CollisionWorld::new(4.0),
+            entities: Vec::new(),
+            player_id: None,
+            camera: ArpgCamera::default(),
+            particles: ParticleSystem::new(1024),
+            logic: LogicRuntime::default(),
+            meshes: HashMap::new(),
+            skeletons: HashMap::new(),
+            time: 0.0,
+            move_target: None,
+            next_entity_id: 1,
+        }
+    }
+
+    pub fn spawn_entity(&mut self, mut entity: Entity) -> u32 {
+        let id = self.next_entity_id;
+        self.next_entity_id += 1;
+        entity.id = id;
+        entity.ai_home = entity.transform.position;
+        if entity.kind == EntityKind::Player {
+            self.player_id = Some(id);
+        }
+        self.entities.push(entity);
+        id
+    }
+
+    pub fn player(&self) -> Option<&Entity> {
+        let pid = self.player_id?;
+        self.entities.iter().find(|e| e.id == pid)
+    }
+
+    pub fn player_mut(&mut self) -> Option<&mut Entity> {
+        let pid = self.player_id?;
+        self.entities.iter_mut().find(|e| e.id == pid)
+    }
+
+    /// Advance world simulation by `dt` seconds and return discrete simulation events.
+    pub fn step(&mut self, dt: f32, input: &SimInput) -> Vec<SimEvent> {
+        let dt = dt.clamp(0.0, 0.05);
+        self.time += dt;
+
+        // Flicker point lights smoothly.
+        for light in &mut self.scene.point_lights {
+            if light.flicker_amp > 0.0 {
+                let s1 = (self.time * light.flicker_speed + light.phase).sin();
+                let s2 = (self.time * light.flicker_speed * 2.31 + light.phase * 1.7).sin();
+                light.intensity =
+                    light.base_intensity * (1.0 + light.flicker_amp * (0.65 * s1 + 0.35 * s2));
+            } else {
+                light.intensity = light.base_intensity;
+            }
+        }
+
+        let events = gameplay::step_gameplay(self, dt, input);
+
+        // Update skeletal animation controllers.
+        for e in &mut self.entities {
+            if e.hit_flash > 0.0 {
+                e.hit_flash = (e.hit_flash - dt * 4.5).max(0.0);
+            }
+            if let Some(skel) = e.skeleton_key.as_ref().and_then(|k| self.skeletons.get(k)) {
+                e.anim.advance(skel, dt);
+            }
+        }
+
+        // Update logic runtime (trigger boxes & timelines) around player position.
+        if let Some(ppos) = self.player().map(|p| p.transform.position) {
+            self.logic.step(dt, ppos);
+        }
+
+        // Update particles.
+        self.particles.step(dt);
+
+        events
+    }
+}

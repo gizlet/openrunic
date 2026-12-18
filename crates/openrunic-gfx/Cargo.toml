@@ -1,0 +1,16 @@
+[package]
+name = "openrunic-gfx"
+description = "game-kit-gfx renderer, offline-compiled WGSL shaders, ARPG HUD/minimap, and audio wrapper for openrunic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+game-kit-gfx.workspace = true
+game-kit-host.workspace = true
+game-kit-pack.workspace = true
+lewton.workspace = true
+openrunic-formats.workspace = true
+openrunic-pack.workspace = true
+openrunic-world.workspace = true

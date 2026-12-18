@@ -1,0 +1,12 @@
+[package]
+name = "openrunic-formats"
+description = "Clean-room pure-Rust parsers for Runic Games / OGRE 3D asset formats (PAK, DAT, LAYOUT, MESH, SKELETON, MATERIAL, textures, levelsets, units)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2.workspace = true
+png.workspace = true
+game-kit-pack.workspace = true
