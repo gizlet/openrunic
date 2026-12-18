@@ -16,6 +16,7 @@ repository = "https://github.com/gizlet/openrunic"
 
 [workspace.dependencies]
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+lewton = "0.10.2"
 png = { version = "0.17", default-features = false }
 game-kit-pack = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1" }
 game-kit-host = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false, features = ["sdl", "input", "font", "audio"] }

@@ -87,13 +87,23 @@ impl From<&OgreMaterial> for SceneMaterial {
     }
 }
 
+/// Compact 36-byte vertex for baked static batches (drops unused 40-byte tangent/skinning fields
+/// of [`OgreVertex`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StaticVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [u8; 4],
+}
+
 /// Chunked, material-batched static geometry ready for frustum culling and single-draw submission.
 #[derive(Clone, Debug)]
 pub struct StaticBatch {
     pub id: u64,
     pub chunk: [i32; 2],
     pub material_key: String,
-    pub vertices: Vec<OgreVertex>,
+    pub vertices: Vec<StaticVertex>,
     pub indices: Vec<u32>,
     pub bounds: Aabb,
 }
@@ -212,6 +222,9 @@ impl WorldScene {
     }
 
     /// Append a static triangle mesh transformed by `world` into chunked `(chunk_xz, material)` batches.
+    ///
+    /// Compacts and remaps only vertices actually referenced by `indices` so multi-submesh OGRE
+    /// assets sharing a single large `shared_vertices` buffer do not duplicate unreferenced vertices.
     pub fn push_static_geometry(
         &mut self,
         material_key: &str,
@@ -222,12 +235,66 @@ impl WorldScene {
         if vertices.is_empty() || indices.is_empty() {
             return;
         }
-        let mkey = material_key.to_ascii_lowercase();
-        let mut center = Vec3::ZERO;
-        for v in vertices {
-            center += world.transform_point(Vec3::from_array(v.pos));
+        // Gather & remap only referenced vertices while computing the true referenced-geometry bounds.
+        let mut local_verts: Vec<StaticVertex> = Vec::new();
+        let mut local_indices: Vec<u32> = Vec::with_capacity(indices.len());
+        let mut local_bounds = Aabb::EMPTY;
+
+        if vertices.len() <= 2048 {
+            let mut remap = vec![u32::MAX; vertices.len()];
+            for &raw_idx in indices {
+                let ui = raw_idx as usize;
+                let Some(slot) = remap.get_mut(ui) else {
+                    continue;
+                };
+                if *slot == u32::MAX {
+                    let v = &vertices[ui];
+                    let wp = world.transform_point(Vec3::from_array(v.pos));
+                    let wn = world
+                        .transform_vector(Vec3::from_array(v.normal))
+                        .normalize_or(Vec3::Y);
+                    local_bounds.expand(wp);
+                    *slot = local_verts.len() as u32;
+                    local_verts.push(StaticVertex {
+                        pos: wp.to_array(),
+                        normal: wn.to_array(),
+                        uv: v.uv,
+                        color: v.color,
+                    });
+                }
+                local_indices.push(*slot);
+            }
+        } else {
+            let mut remap: HashMap<u32, u32> =
+                HashMap::with_capacity(indices.len().min(vertices.len()));
+            for &raw_idx in indices {
+                let Some(v) = vertices.get(raw_idx as usize) else {
+                    continue;
+                };
+                let ni = *remap.entry(raw_idx).or_insert_with(|| {
+                    let wp = world.transform_point(Vec3::from_array(v.pos));
+                    let wn = world
+                        .transform_vector(Vec3::from_array(v.normal))
+                        .normalize_or(Vec3::Y);
+                    local_bounds.expand(wp);
+                    let id = local_verts.len() as u32;
+                    local_verts.push(StaticVertex {
+                        pos: wp.to_array(),
+                        normal: wn.to_array(),
+                        uv: v.uv,
+                        color: v.color,
+                    });
+                    id
+                });
+                local_indices.push(ni);
+            }
         }
-        center = center / (vertices.len() as f32);
+        if local_verts.is_empty() || local_indices.is_empty() {
+            return;
+        }
+
+        let center = local_bounds.center();
+        let mkey = material_key.to_ascii_lowercase();
         let chunk = [
             (center.x / CHUNK_SIZE).floor() as i32,
             (center.z / CHUNK_SIZE).floor() as i32,
@@ -253,28 +320,26 @@ impl WorldScene {
 
         let batch = &mut self.static_batches[idx];
         let base = batch.vertices.len() as u32;
-        batch.vertices.reserve(vertices.len());
-        for v in vertices {
-            let wp = world.transform_point(Vec3::from_array(v.pos));
-            let wn = world
-                .transform_vector(Vec3::from_array(v.normal))
-                .normalize_or(Vec3::Y);
-            batch.bounds.expand(wp);
-            self.bounds.expand(wp);
-            batch.vertices.push(OgreVertex {
-                pos: wp.to_array(),
-                normal: wn.to_array(),
-                uv: v.uv,
-                color: v.color,
-                tangent: v.tangent,
-                joints: [0; 4],
-                weights: [0.0; 4],
-            });
-        }
-        batch.indices.reserve(indices.len());
-        for &i in indices {
+        batch.bounds.expand(local_bounds.min);
+        batch.bounds.expand(local_bounds.max);
+        self.bounds.expand(local_bounds.min);
+        self.bounds.expand(local_bounds.max);
+        batch.vertices.extend_from_slice(&local_verts);
+        batch.indices.reserve(local_indices.len());
+        for i in local_indices {
             batch.indices.push(base + i);
         }
+    }
+
+    /// Release excess `Vec` growth capacity and the temporary chunk-merge lookup after scene load.
+    pub fn shrink_static_batches(&mut self) {
+        for b in &mut self.static_batches {
+            b.vertices.shrink_to_fit();
+            b.indices.shrink_to_fit();
+        }
+        self.static_batches.shrink_to_fit();
+        self.batch_lookup.clear();
+        self.batch_lookup.shrink_to_fit();
     }
 
     pub fn push_static_ogre_mesh(&mut self, mesh: &OgreMesh, world: &Mat4) {
@@ -461,5 +526,49 @@ impl WorldScene {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openrunic_formats::ogre_mesh::OgreSubmesh;
+
+    #[test]
+    fn shared_vertices_are_compacted_per_submesh() {
+        let mut shared = vec![OgreVertex::default(); 5000];
+        shared[10].pos = [1.0, 0.0, 0.0];
+        shared[11].pos = [2.0, 0.0, 0.0];
+        shared[12].pos = [1.0, 0.0, 1.0];
+        shared[4000].pos = [50.0, 0.0, 50.0];
+        shared[4001].pos = [51.0, 0.0, 50.0];
+        shared[4002].pos = [50.0, 0.0, 51.0];
+        let mesh = OgreMesh {
+            shared_vertices: shared,
+            submeshes: vec![
+                OgreSubmesh {
+                    material: "mat_a".into(),
+                    use_shared_vertices: true,
+                    indices: vec![10, 11, 12],
+                    ..Default::default()
+                },
+                OgreSubmesh {
+                    material: "mat_b".into(),
+                    use_shared_vertices: true,
+                    indices: vec![4000, 4001, 4002],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut scene = WorldScene::default();
+        scene.push_static_ogre_mesh(&mesh, &Mat4::IDENTITY);
+        scene.shrink_static_batches();
+        assert_eq!(scene.static_batches.len(), 2);
+        let total_verts: usize = scene.static_batches.iter().map(|b| b.vertices.len()).sum();
+        assert_eq!(total_verts, 6);
+        assert_eq!(scene.static_batches[0].indices, vec![0, 1, 2]);
+        assert_eq!(scene.static_batches[1].indices, vec![0, 1, 2]);
+        assert_ne!(scene.static_batches[0].chunk, scene.static_batches[1].chunk);
     }
 }

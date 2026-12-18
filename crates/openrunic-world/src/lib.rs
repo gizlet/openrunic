@@ -26,7 +26,9 @@ pub use entity::{AnimController, Entity, EntityKind, EntityState, Faction};
 pub use gameplay::{SimEvent, SimInput};
 pub use logic::{Affix, LogicGroup, LogicRuntime, SkillEvent, Timeline, TriggerBox};
 pub use particles::{Particle, ParticleEmitter, ParticleSystem};
-pub use scene::{EnvironmentState, PointLight, SceneMaterial, StaticBatch, WorldScene};
+pub use scene::{
+    EnvironmentState, PointLight, SceneMaterial, StaticBatch, StaticVertex, WorldScene,
+};
 
 /// Top-level runtime simulation container.
 pub struct GameWorld {

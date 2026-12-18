@@ -198,6 +198,7 @@ pub fn load_world_from_data(
                 );
             }
         }
+        world.scene.shrink_static_batches();
         finalize_world_spawn(vfs, pack, &mut st, &mut world);
         return Ok(world);
     }
@@ -226,17 +227,32 @@ pub fn load_world_from_data(
             &layout,
             Transform::IDENTITY,
         );
+        world.scene.shrink_static_batches();
         world.scene.name = lp.rsplit('/').next().unwrap_or(&lp).to_string();
         finalize_world_spawn(vfs, pack, &mut st, &mut world);
         let sp = world.camera.target;
+        let static_verts: usize = world
+            .scene
+            .static_batches
+            .iter()
+            .map(|b| b.vertices.len())
+            .sum();
+        let static_tris: usize = world
+            .scene
+            .static_batches
+            .iter()
+            .map(|b| b.indices.len() / 3)
+            .sum();
         eprintln!(
-            "[load] '{}' in {:.0} ms (catalog {} pcs / {:.0} ms, layout {:.0} ms) | batches={} entities={} lights={} mat_dirs={} spawn=({:.1},{:.1},{:.1})",
+            "[load] '{}' in {:.0} ms (catalog {} pcs / {:.0} ms, layout {:.0} ms) | batches={} ({} verts, {} tris) entities={} lights={} mat_dirs={} spawn=({:.1},{:.1},{:.1})",
             lp,
             t0.elapsed().as_secs_f32() * 1000.0,
             catalog.pieces.len(),
             cat_ms,
             lay_ms,
             world.scene.static_batches.len(),
+            static_verts,
+            static_tris,
             world.entities.len(),
             world.scene.point_lights.len(),
             st.loaded_mat_dirs.len(),
@@ -360,7 +376,10 @@ fn load_mesh(vfs: &Vfs, pack: Option<&PackedDataset>, path: &str) -> Result<Ogre
     }
     let resolved = resolved?;
     let bytes = vfs.read(&resolved).map_err(|e| e.to_string())?;
-    ogre_mesh::parse_mesh(&bytes).map_err(|e| format!("failed to parse mesh '{resolved}': {e}"))
+    let mut mesh = ogre_mesh::parse_mesh(&bytes)
+        .map_err(|e| format!("failed to parse mesh '{resolved}': {e}"))?;
+    mesh.compact_shared_vertices();
+    Ok(mesh)
 }
 
 fn load_skeleton_with_anims(

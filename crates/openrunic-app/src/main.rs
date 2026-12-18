@@ -4,6 +4,7 @@ mod cli;
 mod loader;
 
 use std::fs;
+use std::io::{self, Write};
 use std::process;
 use std::time::Instant;
 
@@ -307,6 +308,39 @@ fn cmd_pack(args: PackArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn rss_tag() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(status) = fs::read_to_string("/proc/self/status") else {
+            return String::new();
+        };
+        let mut rss_kb: Option<u64> = None;
+        let mut hwm_kb: Option<u64> = None;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                rss_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                hwm_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+            }
+        }
+        match (rss_kb, hwm_kb) {
+            (Some(r), Some(h)) => {
+                format!(
+                    " | rss={:.1} MiB (hwm={:.1})",
+                    r as f64 / 1024.0,
+                    h as f64 / 1024.0
+                )
+            }
+            (Some(r), None) => format!(" | rss={:.1} MiB", r as f64 / 1024.0),
+            _ => String::new(),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        String::new()
+    }
+}
+
 fn wants_headless_vulkan(args: &RunArgs) -> bool {
     if args.screenshot.is_none() {
         return false;
@@ -325,9 +359,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             eprintln!("warn: {w}");
         }
         eprintln!(
-            "[vfs] mounted {} files in {:.0} ms",
+            "[vfs] mounted {} files in {:.0} ms{}",
             v.len(),
-            t_vfs.elapsed().as_secs_f32() * 1000.0
+            t_vfs.elapsed().as_secs_f32() * 1000.0,
+            rss_tag()
         );
         Some(v)
     } else {
@@ -344,6 +379,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         world.camera.free_cam = true;
     }
 
+    let t_gfx = Instant::now();
     let headless = wants_headless_vulkan(&args);
     let (window, mut gpu): (Option<SdlWindow>, GfxDevice) = if headless {
         (None, GfxDevice::new_vulkan_headless()?)
@@ -366,9 +402,19 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             render_scale: args.render_scale,
             max_tex: args.max_tex,
             compact_textures: args.compact_tex,
+            font_path: args.font_path.clone(),
+            use_system_font: args.system_font,
             ..Default::default()
         },
     )?;
+    eprintln!(
+        "[gfx] {} ({}) | font={} | {} ms{}",
+        renderer.backend_tag(),
+        gpu.caps().renderer_name,
+        renderer.font_name(),
+        t_gfx.elapsed().as_millis(),
+        rss_tag()
+    );
 
     if args.demo_scene {
         for (key, tex) in build_demo_textures() {
@@ -399,8 +445,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         .find(|p| p.starts_with("music/"))
                 });
             if let Some(track) = bgm {
-                audio.play_bgm_vfs(v, &track, 0.35, true);
-                eprintln!("[audio] playing BGM: {track}");
+                let t_aud = Instant::now();
+                if audio.play_bgm_vfs(v, &track, 0.35, true) {
+                    eprintln!(
+                        "[audio] streaming BGM: {track} ({} ms){}",
+                        t_aud.elapsed().as_millis(),
+                        rss_tag()
+                    );
+                }
             }
         }
     }
@@ -481,9 +533,27 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             let (lx, ly) = gframe.mapped.sticks[0];
             sim_in.move_axis[0] += lx;
             sim_in.move_axis[1] -= ly;
+            if gframe.mapped.down(Button::Left) {
+                sim_in.move_axis[0] -= 1.0;
+            }
+            if gframe.mapped.down(Button::Right) {
+                sim_in.move_axis[0] += 1.0;
+            }
+            if gframe.mapped.down(Button::Up) {
+                sim_in.move_axis[1] += 1.0;
+            }
+            if gframe.mapped.down(Button::Down) {
+                sim_in.move_axis[1] -= 1.0;
+            }
             let (rx, ry) = gframe.mapped.sticks[1];
             sim_in.orbit_delta[0] -= rx * dt * 2.2;
             sim_in.orbit_delta[1] += ry * dt * 1.5;
+            if gframe.mapped.down(Button::R1) {
+                sim_in.zoom_delta += dt * 18.0;
+            }
+            if gframe.mapped.down(Button::L1) {
+                sim_in.zoom_delta -= dt * 18.0;
+            }
             if gframe.presses[Button::A as usize] || gframe.presses[Button::X as usize] {
                 sim_in.attack_pressed = true;
             }
@@ -550,6 +620,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 st.triangles,
                 renderer.missing_texture_count()
             );
+            let _ = io::stdout().flush();
             break;
         }
 
@@ -582,6 +653,19 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             st
         };
 
+        if frame_count == 1 {
+            eprintln!(
+                "[frame1] {} | draws={} | tris={} | vram={:.1} MiB | missing_tex={} | {} ms{}",
+                stats.backend_tag,
+                stats.draw_calls,
+                stats.triangles,
+                stats.vram_bytes as f32 / (1024.0 * 1024.0),
+                renderer.missing_texture_count(),
+                start.elapsed().as_millis(),
+                rss_tag()
+            );
+        }
+
         if let Some(ref win) = window {
             audio.pump(win);
         }
@@ -591,13 +675,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         if elapsed >= 0.5 {
             fps_est = bench_frames as f32 / elapsed;
             if args.bench {
-                println!(
-                    "[bench] {} {:.1} FPS | draws={} | tris={} | vram={:.1} MiB",
+                eprintln!(
+                    "[bench] {} {:.1} FPS | draws={} | tris={} | vram={:.1} MiB{}",
                     stats.backend_tag,
                     fps_est,
                     stats.draw_calls,
                     stats.triangles,
-                    stats.vram_bytes as f32 / (1024.0 * 1024.0)
+                    stats.vram_bytes as f32 / (1024.0 * 1024.0),
+                    rss_tag()
                 );
             }
             bench_timer = Instant::now();

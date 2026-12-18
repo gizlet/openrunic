@@ -11,7 +11,7 @@
 //! - All dynamic/stream buffer and font-atlas uploads strictly outside `Pass`
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use game_kit_gfx::{
     slice_as_bytes, upload_font_atlas_dirty, BackendKind, Bindings, BlendFactor, BlendOp,
@@ -30,7 +30,7 @@ use openrunic_formats::ogre_skeleton::skin_vertices;
 use openrunic_formats::texture::{self, DecodedTexture};
 use openrunic_formats::vfs::Vfs;
 use openrunic_pack::PackedDataset;
-use openrunic_world::scene::{SceneMaterial, StaticBatch};
+use openrunic_world::scene::{SceneMaterial, StaticBatch, StaticVertex};
 use openrunic_world::GameWorld;
 
 use crate::hud::{build_arpg_hud, HudBatch};
@@ -47,6 +47,11 @@ pub struct RendererConfig {
     pub compact_textures: bool,
     pub force_handheld: bool,
     pub vram_budget_bytes: usize,
+    /// Optional explicit TTF/OTF/TTC font path for the HUD.
+    pub font_path: Option<PathBuf>,
+    /// Auto-discover a system/CJK font via `fontdue`. Disabled by default because the M0 HUD is
+    /// pure ASCII and `fontdue` eagerly parses full multi-megabyte CJK fonts (150–480 MiB RAM).
+    pub use_system_font: bool,
 }
 
 impl Default for RendererConfig {
@@ -57,10 +62,12 @@ impl Default for RendererConfig {
             compact_textures: true,
             force_handheld: false,
             vram_budget_bytes: if cfg!(target_os = "linux") {
-                64 * 1024 * 1024
+                48 * 1024 * 1024
             } else {
                 128 * 1024 * 1024
             },
+            font_path: None,
+            use_system_font: false,
         }
     }
 }
@@ -370,7 +377,14 @@ impl Renderer {
             ..Default::default()
         })?;
 
-        let font_atlas = FontAtlas::from_config(&FontConfig::default());
+        let font_atlas = if cfg.font_path.is_some() || cfg.use_system_font {
+            FontAtlas::from_config(&FontConfig {
+                explicit_path: cfg.font_path.clone(),
+                force_bitmap: false,
+            })
+        } else {
+            FontAtlas::bitmap_only()
+        };
         let (fw, fh) = font_atlas.atlas_dims();
         let font_rgba = font_atlas.initial_rgba();
         let font_tex = gpu.create_texture(&TextureDesc {
@@ -460,6 +474,10 @@ impl Renderer {
 
     pub fn backend_tag(&self) -> &'static str {
         self.backend_tag
+    }
+
+    pub fn font_name(&self) -> &str {
+        self.font_atlas.font_name()
     }
 
     pub fn missing_texture_count(&self) -> usize {
@@ -614,7 +632,7 @@ impl Renderer {
             gm.last_used = self.frame_index;
             return Ok((gm.vbo, gm.ibo, gm.index_count));
         }
-        pack_world_verts(&batch.vertices, &mut self.scratch_world_verts);
+        pack_static_verts(&batch.vertices, &mut self.scratch_world_verts);
         let vbytes = slice_as_bytes(&self.scratch_world_verts);
         let ibytes = slice_as_bytes(&batch.indices);
         let vbo = gpu.create_buffer(&BufferDesc {
@@ -1417,6 +1435,19 @@ impl Renderer {
         for s in self.shaders {
             gpu.destroy_shader(s);
         }
+    }
+}
+
+fn pack_static_verts(src: &[StaticVertex], dst: &mut Vec<WorldVertex>) {
+    dst.clear();
+    dst.reserve(src.len());
+    for v in src {
+        dst.push(WorldVertex {
+            pos: v.pos,
+            normal: v.normal,
+            uv: v.uv,
+            color: v.color,
+        });
     }
 }
 

@@ -28,6 +28,8 @@ pub struct RunArgs {
     pub free_cam: bool,
     pub no_audio: bool,
     pub no_hud: bool,
+    pub font_path: Option<PathBuf>,
+    pub system_font: bool,
     pub screenshot: Option<PathBuf>,
     pub frames: Option<u64>,
     pub bench: bool,
@@ -52,6 +54,8 @@ impl Default for RunArgs {
             free_cam: false,
             no_audio: false,
             no_hud: false,
+            font_path: None,
+            system_font: false,
             screenshot: None,
             frames: None,
             bench: false,
@@ -122,6 +126,8 @@ RUN OPTIONS:
   --free-cam              Start in free orbit/fly camera mode
   --no-audio              Disable audio output
   --no-hud                Hide HUD overlay and minimap
+  --font <FILE>           Load an explicit TTF/OTF/TTC HUD font (default: embedded 8x8 bitmap)
+  --system-font           Auto-discover a system/CJK HUD font via fontdue
   --screenshot <OUT.ppm>  Render offscreen and write a binary P6 PPM screenshot
   --frames <N>            Exit automatically after N frames
   --bench                 Print per-second frame timing telemetry
@@ -191,6 +197,8 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--free-cam" => out.free_cam = true,
             "--no-audio" => out.no_audio = true,
             "--no-hud" => out.no_hud = true,
+            "--font" => out.font_path = Some(PathBuf::from(next_val(args, &mut i, "--font")?)),
+            "--system-font" => out.system_font = true,
             "--screenshot" => {
                 out.screenshot = Some(PathBuf::from(next_val(args, &mut i, "--screenshot")?));
             }

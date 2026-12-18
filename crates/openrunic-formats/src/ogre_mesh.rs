@@ -129,6 +129,40 @@ impl OgreMesh {
     pub fn total_triangles(&self) -> usize {
         self.submeshes.iter().map(|s| s.indices.len() / 3).sum()
     }
+
+    /// Split `shared_vertices` into compact per-submesh vertex buffers containing only the
+    /// vertices actually referenced by each submesh's index list, freeing `shared_vertices`.
+    /// Prevents multi-submesh OGRE assets from duplicating thousands of unused vertices on CPU/GPU.
+    pub fn compact_shared_vertices(&mut self) {
+        if self.shared_vertices.is_empty() {
+            return;
+        }
+        let shared = std::mem::take(&mut self.shared_vertices);
+        for sm in &mut self.submeshes {
+            if !sm.use_shared_vertices {
+                continue;
+            }
+            let mut remap: HashMap<u32, u32> = HashMap::new();
+            let mut compact_verts = Vec::new();
+            let mut compact_indices = Vec::with_capacity(sm.indices.len());
+            for &old_idx in &sm.indices {
+                let Some(&v) = shared.get(old_idx as usize) else {
+                    continue;
+                };
+                let new_idx = *remap.entry(old_idx).or_insert_with(|| {
+                    let ni = compact_verts.len() as u32;
+                    compact_verts.push(v);
+                    ni
+                });
+                compact_indices.push(new_idx);
+            }
+            compact_verts.shrink_to_fit();
+            compact_indices.shrink_to_fit();
+            sm.vertices = compact_verts;
+            sm.indices = compact_indices;
+            sm.use_shared_vertices = false;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

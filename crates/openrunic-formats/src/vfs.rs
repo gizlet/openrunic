@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
@@ -229,9 +230,11 @@ pub fn parse_pak_manifest(data: &[u8]) -> Result<PakManifest> {
     }
     let checksum = c.u32("PAK.MAN checksum")?;
     let root = c.utf16le_u16len("PAK.MAN root")?;
-    if version >= 2 {
-        let _total_entry_count = c.u32("PAK.MAN total_entry_count")?;
-    }
+    let total_hint = if version >= 2 {
+        c.u32("PAK.MAN total_entry_count")? as usize
+    } else {
+        0
+    };
     let dir_count = c.u32("PAK.MAN dir_count")? as usize;
     if dir_count > 1_000_000 {
         return Err(FormatError::InvalidData(format!(
@@ -241,7 +244,7 @@ pub fn parse_pak_manifest(data: &[u8]) -> Result<PakManifest> {
         )));
     }
 
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(total_hint.min(2_000_000));
     for _ in 0..dir_count {
         let dir_name = c.utf16le_u16len("PAK.MAN dir_name")?;
         let file_count = c.u32("PAK.MAN file_count")? as usize;
@@ -465,67 +468,81 @@ impl PakArchive {
     }
 
     pub fn read_entry(&self, entry: &PakEntry) -> Result<Vec<u8>> {
-        if entry.offset == 0 && entry.size == 0 {
-            return Ok(Vec::new());
-        }
-        if entry.offset + 8 > self.file_len {
+        read_pak_record(
+            &self.file,
+            self.file_len,
+            entry.offset,
+            entry.size,
+            &entry.path,
+        )
+    }
+}
+
+fn read_pak_record(
+    file: &File,
+    file_len: u64,
+    offset: u64,
+    size: u32,
+    label: &str,
+) -> Result<Vec<u8>> {
+    if offset == 0 && size == 0 {
+        return Ok(Vec::new());
+    }
+    if offset + 8 > file_len {
+        return Err(FormatError::UnexpectedEof {
+            context: "PAK record header",
+            offset: offset as usize,
+            need: 8,
+            len: file_len as usize,
+        });
+    }
+    let mut rec = [0u8; 8];
+    read_exact_at(file, offset, &mut rec)?;
+    let size_unpacked = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
+    let size_packed = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
+
+    if size_unpacked == 0 && size_packed == 0 {
+        return Ok(Vec::new());
+    }
+    if size_packed == 0 {
+        let need = size_unpacked;
+        if offset + 8 + need as u64 > file_len {
             return Err(FormatError::UnexpectedEof {
-                context: "PAK record header",
-                offset: entry.offset as usize,
-                need: 8,
-                len: self.file_len as usize,
+                context: "PAK raw payload",
+                offset: (offset + 8) as usize,
+                need,
+                len: file_len as usize,
             });
         }
-        let mut rec = [0u8; 8];
-        read_exact_at(&self.file, entry.offset, &mut rec)?;
-        let size_unpacked = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
-        let size_packed = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
+        let mut raw = vec![0u8; need];
+        read_exact_at(file, offset + 8, &mut raw)?;
+        return Ok(raw);
+    }
 
-        if size_unpacked == 0 && size_packed == 0 {
-            return Ok(Vec::new());
-        }
-        if size_packed == 0 {
-            let need = size_unpacked;
-            if entry.offset + 8 + need as u64 > self.file_len {
-                return Err(FormatError::UnexpectedEof {
-                    context: "PAK raw payload",
-                    offset: (entry.offset + 8) as usize,
-                    need,
-                    len: self.file_len as usize,
-                });
-            }
-            let mut raw = vec![0u8; need];
-            read_exact_at(&self.file, entry.offset + 8, &mut raw)?;
-            return Ok(raw);
-        }
+    if offset + 8 + size_packed as u64 > file_len {
+        return Err(FormatError::UnexpectedEof {
+            context: "PAK compressed payload",
+            offset: (offset + 8) as usize,
+            need: size_packed,
+            len: file_len as usize,
+        });
+    }
+    let mut packed = vec![0u8; size_packed];
+    read_exact_at(file, offset + 8, &mut packed)?;
 
-        if entry.offset + 8 + size_packed as u64 > self.file_len {
-            return Err(FormatError::UnexpectedEof {
-                context: "PAK compressed payload",
-                offset: (entry.offset + 8) as usize,
-                need: size_packed,
-                len: self.file_len as usize,
-            });
+    let mut decoder = ZlibDecoder::new(packed.as_slice());
+    let mut out = Vec::with_capacity(size_unpacked.min(64 * 1024 * 1024));
+    match decoder.read_to_end(&mut out) {
+        Ok(_) => Ok(out),
+        Err(e) if size_packed == size_unpacked => {
+            // Some tools write raw data with size_packed == size_unpacked.
+            let _ = e;
+            Ok(packed)
         }
-        let mut packed = vec![0u8; size_packed];
-        read_exact_at(&self.file, entry.offset + 8, &mut packed)?;
-
-        let mut decoder = ZlibDecoder::new(packed.as_slice());
-        let mut out = Vec::with_capacity(size_unpacked.min(64 * 1024 * 1024));
-        match decoder.read_to_end(&mut out) {
-            Ok(_) => Ok(out),
-            Err(e) if size_packed == size_unpacked => {
-                // Some tools write raw data with size_packed == size_unpacked.
-                let _ = e;
-                Ok(packed)
-            }
-            Err(e) => Err(FormatError::InvalidData(format!(
-                "zlib inflate failed for '{}' at 0x{:x} (packed={size_packed}, unpacked={size_unpacked}): {e}; bytes: {}",
-                entry.path,
-                entry.offset,
-                hex_preview(&packed, 0)
-            ))),
-        }
+        Err(e) => Err(FormatError::InvalidData(format!(
+            "zlib inflate failed for '{label}' at 0x{offset:x} (packed={size_packed}, unpacked={size_unpacked}): {e}; bytes: {}",
+            hex_preview(&packed, 0)
+        ))),
     }
 }
 
@@ -680,12 +697,26 @@ impl ZipArchive {
     }
 }
 
-/// Source mount backing a VFS file.
-#[derive(Clone, Debug)]
+/// Compact mounted PAK handle holding only `(offset, size)` per entry (16 bytes vs `PakEntry`'s
+/// 56 bytes + duplicated `String`).
+#[derive(Clone, Copy, Debug)]
+struct PakRecord {
+    offset: u64,
+    size: u32,
+}
+
+struct MountedPak {
+    file: File,
+    file_len: u64,
+    records: Vec<PakRecord>,
+}
+
+/// Compact source locator (8 bytes instead of 32 bytes with inline `PathBuf`).
+#[derive(Clone, Copy, Debug)]
 enum VfsSource {
-    Pak(usize, usize),
-    Zip(usize, usize),
-    Loose(PathBuf),
+    Pak(u16, u32),
+    Zip(u16, u32),
+    Loose(u32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -701,15 +732,16 @@ pub struct VfsStats {
 
 /// Layered, case-insensitive VFS. Later mounts override earlier mounts.
 pub struct Vfs {
-    paks: Vec<PakArchive>,
+    paks: Vec<MountedPak>,
     zips: Vec<ZipArchive>,
+    loose_paths: Vec<Box<Path>>,
     mod_count: usize,
     loose_count: usize,
-    index: HashMap<String, VfsSource>,
+    index: HashMap<Arc<str>, VfsSource>,
     /// Basename (lowercase) -> most recently mounted full VFS path (for O(1) OGRE asset lookups).
-    basename_index: HashMap<String, String>,
+    basename_index: HashMap<Box<str>, Arc<str>>,
     /// Directory prefix (lowercase, no trailing slash) -> normalized file paths in that directory.
-    dir_files: HashMap<String, Vec<String>>,
+    dir_files: HashMap<Box<str>, Vec<Arc<str>>>,
     warnings: Vec<String>,
 }
 
@@ -743,6 +775,7 @@ impl Vfs {
         Self {
             paks: Vec::new(),
             zips: Vec::new(),
+            loose_paths: Vec::new(),
             mod_count: 0,
             loose_count: 0,
             index: HashMap::new(),
@@ -752,12 +785,16 @@ impl Vfs {
         }
     }
 
-    fn insert_entry(&mut self, path: String, source: VfsSource) {
-        let is_new = !self.index.contains_key(&path);
-        self.index.insert(path.clone(), source);
+    fn insert_entry(&mut self, path: &str, source: VfsSource) {
+        if let Some(existing) = self.index.get_mut(path) {
+            *existing = source;
+            return;
+        }
+        let shared: Arc<str> = Arc::from(path);
+        self.index.insert(Arc::clone(&shared), source);
         let (dir, base) = match path.rfind('/') {
             Some(i) => (&path[..i], &path[i + 1..]),
-            None => ("", path.as_str()),
+            None => ("", path),
         };
         if !base.is_empty() {
             // Prefer non-translation / shorter paths unless already newer override.
@@ -769,14 +806,14 @@ impl Vfs {
                 }
             };
             if should_set {
-                self.basename_index.insert(base.to_string(), path.clone());
+                self.basename_index
+                    .insert(Box::from(base), Arc::clone(&shared));
             }
         }
-        if is_new {
-            self.dir_files
-                .entry(dir.to_string())
-                .or_default()
-                .push(path);
+        if let Some(list) = self.dir_files.get_mut(dir) {
+            list.push(shared);
+        } else {
+            self.dir_files.insert(Box::from(dir), vec![shared]);
         }
     }
 
@@ -878,51 +915,48 @@ impl Vfs {
         Ok(vfs)
     }
 
-    pub fn mount_pak(&mut self, pak_path: &Path, man_path: &Path) -> Result<usize> {
-        let archive = PakArchive::open(pak_path, man_path)?;
-        let idx = self.paks.len();
-        let count = archive.manifest.entries.len();
+    fn mount_pak_archive(&mut self, archive: PakArchive) -> usize {
+        let idx = self.paks.len() as u16;
+        let entries = archive.manifest.entries;
+        let count = entries.len();
         self.index.reserve(count);
         self.basename_index.reserve(count);
-        let paths: Vec<String> = archive
-            .manifest
-            .entries
-            .iter()
-            .map(|e| e.path.clone())
-            .collect();
-        self.paks.push(archive);
-        for (ei, p) in paths.into_iter().enumerate() {
-            self.insert_entry(p, VfsSource::Pak(idx, ei));
+        let mut records = Vec::with_capacity(count);
+        for (ei, entry) in entries.into_iter().enumerate() {
+            records.push(PakRecord {
+                offset: entry.offset,
+                size: entry.size,
+            });
+            self.insert_entry(&entry.path, VfsSource::Pak(idx, ei as u32));
         }
-        Ok(count)
+        self.paks.push(MountedPak {
+            file: archive.file,
+            file_len: archive.file_len,
+            records,
+        });
+        count
+    }
+
+    pub fn mount_pak(&mut self, pak_path: &Path, man_path: &Path) -> Result<usize> {
+        let archive = PakArchive::open(pak_path, man_path)?;
+        Ok(self.mount_pak_archive(archive))
     }
 
     pub fn mount_mod(&mut self, mod_path: &Path) -> Result<usize> {
         let archive = PakArchive::open_mod(mod_path)?;
-        let idx = self.paks.len();
-        let count = archive.manifest.entries.len();
-        let paths: Vec<String> = archive
-            .manifest
-            .entries
-            .iter()
-            .map(|e| e.path.clone())
-            .collect();
-        self.paks.push(archive);
-        for (ei, p) in paths.into_iter().enumerate() {
-            self.insert_entry(p, VfsSource::Pak(idx, ei));
-        }
+        let count = self.mount_pak_archive(archive);
         self.mod_count += 1;
         Ok(count)
     }
 
     pub fn mount_zip(&mut self, zip_path: &Path) -> Result<usize> {
         let archive = ZipArchive::open(zip_path)?;
-        let idx = self.zips.len();
+        let idx = self.zips.len() as u16;
         let count = archive.entries.len();
         let paths: Vec<String> = archive.entries.iter().map(|e| e.path.clone()).collect();
         self.zips.push(archive);
         for (ei, p) in paths.into_iter().enumerate() {
-            self.insert_entry(p, VfsSource::Zip(idx, ei));
+            self.insert_entry(&p, VfsSource::Zip(idx, ei as u32));
         }
         Ok(count)
     }
@@ -963,7 +997,9 @@ impl Vfs {
                     {
                         continue;
                     }
-                    self.insert_entry(vpath, VfsSource::Loose(path));
+                    let li = self.loose_paths.len() as u32;
+                    self.loose_paths.push(path.into_boxed_path());
+                    self.insert_entry(&vpath, VfsSource::Loose(li));
                     self.loose_count += 1;
                     added += 1;
                 }
@@ -976,17 +1012,20 @@ impl Vfs {
     pub fn files_in_dir(&self, dir: &str, suffix: &str) -> Vec<String> {
         let d = normalize_path(dir);
         let suf = suffix.to_ascii_lowercase();
-        let Some(list) = self.dir_files.get(&d) else {
+        let Some(list) = self.dir_files.get(d.as_str()) else {
             return Vec::new();
         };
-        list.iter().filter(|p| p.ends_with(&suf)).cloned().collect()
+        list.iter()
+            .filter(|p| p.ends_with(&suf))
+            .map(|p| p.to_string())
+            .collect()
     }
 
     /// O(1) lookup by lowercase basename.
     pub fn resolve_by_basename(&self, name: &str) -> Option<String> {
         let norm = normalize_path(name);
         let base = norm.rsplit('/').next()?;
-        self.basename_index.get(base).cloned()
+        self.basename_index.get(base).map(|p| p.to_string())
     }
 
     /// Resolve an OGRE material texture reference (handling relative `..`, `preferred_dir`,
@@ -1064,22 +1103,32 @@ impl Vfs {
 
     pub fn exists(&self, path: &str) -> bool {
         let norm = normalize_path(path);
-        self.index.contains_key(&norm)
+        self.index.contains_key(norm.as_str())
     }
 
     /// Resolve a path directly, or try appending/stripping `media/` and `.adm`/`.cmp`.
     pub fn resolve(&self, path: &str) -> Option<String> {
         let norm = normalize_path(path);
-        if self.index.contains_key(&norm) {
+        if self.index.contains_key(norm.as_str()) {
             return Some(norm);
         }
         if !norm.starts_with("media/") {
             let with_media = format!("media/{norm}");
-            if self.index.contains_key(&with_media) {
+            if self.index.contains_key(with_media.as_str()) {
                 return Some(with_media);
             }
         }
         None
+    }
+
+    /// Return the backing filesystem path if `path` resolves to a loose file on disk (e.g.
+    /// `music/*.ogg`), allowing callers to stream large assets without buffering them in RAM.
+    pub fn loose_path(&self, path: &str) -> Option<&Path> {
+        let resolved = self.resolve(path)?;
+        match self.index.get(resolved.as_str())? {
+            VfsSource::Loose(li) => self.loose_paths.get(*li as usize).map(|p| p.as_ref()),
+            _ => None,
+        }
     }
 
     /// Read a file by case-insensitive virtual path.
@@ -1087,22 +1136,23 @@ impl Vfs {
         let resolved = self
             .resolve(path)
             .ok_or_else(|| FormatError::NotFound(format!("VFS file not found: {path}")))?;
-        match &self.index[&resolved] {
+        match self.index[resolved.as_str()] {
             VfsSource::Pak(pi, ei) => {
-                let pak = &self.paks[*pi];
-                pak.read_entry(&pak.manifest.entries[*ei])
+                let pak = &self.paks[pi as usize];
+                let rec = pak.records[ei as usize];
+                read_pak_record(&pak.file, pak.file_len, rec.offset, rec.size, &resolved)
             }
             VfsSource::Zip(zi, ei) => {
-                let zip = &self.zips[*zi];
-                zip.read_entry(&zip.entries[*ei])
+                let zip = &self.zips[zi as usize];
+                zip.read_entry(&zip.entries[ei as usize])
             }
-            VfsSource::Loose(p) => Ok(fs::read(p)?),
+            VfsSource::Loose(li) => Ok(fs::read(&self.loose_paths[li as usize])?),
         }
     }
 
     /// Return all normalized virtual paths sorted lexicographically.
     pub fn list(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.index.keys().cloned().collect();
+        let mut out: Vec<String> = self.index.keys().map(|k| k.to_string()).collect();
         out.sort();
         out
     }
@@ -1114,7 +1164,7 @@ impl Vfs {
             .index
             .keys()
             .filter(|k| k.contains(&q))
-            .cloned()
+            .map(|k| k.to_string())
             .collect();
         out.sort();
         out
@@ -1127,7 +1177,7 @@ impl Vfs {
             .index
             .keys()
             .filter(|k| lower.iter().any(|s| k.ends_with(s)))
-            .cloned()
+            .map(|k| k.to_string())
             .collect();
         out.sort();
         out

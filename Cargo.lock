@@ -264,6 +264,7 @@ dependencies = [
  "game-kit-gfx",
  "game-kit-host",
  "game-kit-pack",
+ "lewton",
  "openrunic-formats",
  "openrunic-pack",
  "openrunic-world",
