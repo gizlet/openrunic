@@ -111,11 +111,11 @@ pub fn optimize_mesh(mesh: &OgreMesh, lod_ratio: f32) -> (OgreMesh, usize, usize
             if ratio < 0.999 && in_t > 24 {
                 let cfg = QemConfig {
                     target_ratio: ratio,
-                    max_err_dist: (diag * 0.018).max(0.08),
-                    max_edge_len: (diag * 0.28).max(0.5),
+                    max_err_dist: (diag * 0.008).max(0.025),
+                    max_edge_len: (diag * 0.20).max(0.35),
                     pos_quant_scale: 200.0,
-                    boundary_weight_mul: 8.0,
-                    min_normal_dot: 0.20,
+                    boundary_weight_mul: 40.0,
+                    min_normal_dot: 0.45,
                     min_tri_area2: 1e-6,
                     ..QemConfig::default()
                 };
