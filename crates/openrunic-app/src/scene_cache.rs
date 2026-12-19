@@ -28,7 +28,7 @@ pub fn cache_file_path(
     static_count: usize,
     collision_count: usize,
     catalog_pieces: usize,
-    has_pack: bool,
+    pack_fingerprint: u64,
     weld_static: bool,
 ) -> PathBuf {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -43,7 +43,8 @@ pub fn cache_file_path(
     mix(&(static_count as u64).to_le_bytes());
     mix(&(collision_count as u64).to_le_bytes());
     mix(&(catalog_pieces as u64).to_le_bytes());
-    mix(&[u8::from(has_pack), u8::from(weld_static)]);
+    mix(&pack_fingerprint.to_le_bytes());
+    mix(&[u8::from(weld_static)]);
     cache_dir.join(format!("{h:016x}.orscn"))
 }
 
@@ -554,7 +555,7 @@ mod tests {
 
         let mut col = CollisionWorld::new(4.0);
         col.ingest_walkable_mesh(&verts, &[0, 2, 1], &Mat4::IDENTITY);
-        let path = cache_file_path(&dir, "test.layout", 1, 1, 10, false, false);
+        let path = cache_file_path(&dir, "test.layout", 1, 1, 10, 0, false);
         assert!(save(&path, &scene, &col));
 
         let mut scene2 = WorldScene::default();

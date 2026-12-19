@@ -36,7 +36,12 @@ pub const TEX_PACK_SPEC: TexPackSpec = TexPackSpec {
 #[derive(Clone, Debug)]
 pub struct PackConfig {
     pub max_tex: u32,
+    /// Higher resolution cap for large ground/terrain surface textures in `/levelsets/` (non-props),
+    /// encoded as 4 bpp hardware ETC2 RGB8 so oblique ground stays crisp at low VRAM cost.
+    pub terrain_max_tex: u32,
     pub lod_ratio: f32,
+    /// Preserve full geometry (`lod_ratio = 1.0`) for hero, wardrobe, weapon, pet, NPC & boss meshes.
+    pub keep_hero_lod: bool,
     pub max_textures: Option<usize>,
     pub max_meshes: Option<usize>,
     /// Optional case-insensitive substring filter applied to texture and mesh VFS paths.
@@ -48,14 +53,41 @@ pub struct PackConfig {
 impl Default for PackConfig {
     fn default() -> Self {
         Self {
-            max_tex: 256,
+            max_tex: 512,
+            terrain_max_tex: 1024,
             lod_ratio: 0.60,
+            keep_hero_lod: true,
             max_textures: None,
             max_meshes: None,
             filter: None,
             jobs: 0,
         }
     }
+}
+
+/// Returns `true` for large ground/floor/wall terrain textures under `/levelsets/` (excluding props)
+/// that benefit from `terrain_max_tex` (up to `1024×1024` hardware ETC2).
+pub fn is_terrain_surface_texture(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.contains("/levelsets/") && !p.contains("/props/")
+}
+
+/// Returns `true` for UI sprite sheets and HUD textures which should stay lossless `Rgba8` in VFS
+/// rather than block-compressed ETC2.
+pub fn is_ui_texture(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("/ui/")
+}
+
+/// Returns `true` for hero, wardrobe, weapon, pet, boss, or NPC meshes that should preserve
+/// full original silhouette detail (`lod_ratio = 1.0`).
+pub fn is_hero_or_actor_mesh(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.contains("/models/pcs/")
+        || p.contains("/wardrobe/")
+        || p.contains("/models/weapons/")
+        || p.contains("/models/bosses/")
+        || p.contains("/models/pets/")
+        || p.contains("/models/npcs/")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -221,6 +253,8 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
 
     let filter_lc = cfg.filter.as_deref().map(str::to_ascii_lowercase);
     let mut all_textures = vfs.filter_suffixes(&[".dds", ".png", ".tga"]);
+    // Keep UI sprite atlases lossless Rgba8 from VFS rather than block-compressed ETC2.
+    all_textures.retain(|p| !is_ui_texture(p));
     if let Some(ref f) = filter_lc {
         all_textures.retain(|p| p.contains(f.as_str()));
     }
@@ -247,10 +281,18 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
         for path in chunk {
             inputs.push((path, vfs.read(path).ok()));
         }
+        let terrain_max_tex = cfg.terrain_max_tex.max(cfg.max_tex);
         let encoded: Vec<Option<(u64, EncodedEtc2Texture)>> = if workers == 1 || inputs.len() < 4 {
             inputs
                 .iter()
-                .map(|(path, raw)| encode_one_texture(path, raw.as_deref(), cfg.max_tex))
+                .map(|(path, raw)| {
+                    let cap = if is_terrain_surface_texture(path) {
+                        terrain_max_tex
+                    } else {
+                        cfg.max_tex
+                    };
+                    encode_one_texture(path, raw.as_deref(), cap)
+                })
                 .collect()
         } else {
             let n = inputs.len();
@@ -269,7 +311,12 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
                             break;
                         }
                         let (path, ref raw) = inputs_ref[i];
-                        if let Some(res) = encode_one_texture(path, raw.as_deref(), max_tex) {
+                        let cap = if is_terrain_surface_texture(path) {
+                            terrain_max_tex
+                        } else {
+                            max_tex
+                        };
+                        if let Some(res) = encode_one_texture(path, raw.as_deref(), cap) {
                             if let Ok(mut g) = slots_ref[i].lock() {
                                 *g = Some(res);
                             }
@@ -321,10 +368,18 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
             inputs.push((path, vfs.read(path).ok()));
         }
         type OptMesh = (u64, OgreMesh, usize, usize);
+        let keep_hero_lod = cfg.keep_hero_lod;
         let optimized: Vec<Option<OptMesh>> = if workers == 1 || inputs.len() < 4 {
             inputs
                 .iter()
-                .map(|(_, raw)| optimize_one_mesh(raw.as_deref(), cfg.lod_ratio))
+                .map(|(path, raw)| {
+                    let ratio = if keep_hero_lod && is_hero_or_actor_mesh(path) {
+                        1.0
+                    } else {
+                        cfg.lod_ratio
+                    };
+                    optimize_one_mesh(raw.as_deref(), ratio)
+                })
                 .collect()
         } else {
             let n = inputs.len();
@@ -342,8 +397,13 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
                         if i >= n {
                             break;
                         }
-                        let (_, ref raw) = inputs_ref[i];
-                        if let Some(res) = optimize_one_mesh(raw.as_deref(), lod_ratio) {
+                        let (path, ref raw) = inputs_ref[i];
+                        let ratio = if keep_hero_lod && is_hero_or_actor_mesh(path) {
+                            1.0
+                        } else {
+                            lod_ratio
+                        };
+                        if let Some(res) = optimize_one_mesh(raw.as_deref(), ratio) {
                             if let Ok(mut g) = slots_ref[i].lock() {
                                 *g = Some(res);
                             }
@@ -400,6 +460,7 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
             "{{\n",
             "  \"schema\": {},\n",
             "  \"max_tex\": {},\n",
+            "  \"terrain_max_tex\": {},\n",
             "  \"lod_ratio\": {:.3},\n",
             "  \"textures_packed\": {},\n",
             "  \"textures_failed\": {},\n",
@@ -417,6 +478,7 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
         ),
         PACK_SCHEMA_VERSION,
         cfg.max_tex,
+        cfg.terrain_max_tex.max(cfg.max_tex),
         cfg.lod_ratio,
         stats.textures_packed,
         stats.textures_failed,
@@ -591,6 +653,18 @@ mod tests {
         assert_eq!(loaded.submeshes.len(), 1);
         assert!(loaded.submeshes[0].has_skinning);
         assert_eq!(loaded.skeleton_name.as_deref(), Some("hero.skeleton"));
+
+        assert!(is_terrain_surface_texture(
+            "media/levelsets/z1tundra/grass_ridge01.dds"
+        ));
+        assert!(!is_terrain_surface_texture(
+            "media/levelsets/props/z1tundra_props/bush_03.dds"
+        ));
+        assert!(is_ui_texture("media/ui/hud/ingametexturesheets.dds"));
+        assert!(is_hero_or_actor_mesh("media/models/pcs/hum_m/hum_m.mesh"));
+        assert!(!is_hero_or_actor_mesh(
+            "media/levelsets/props/z1tundra_props/tree_01.mesh"
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

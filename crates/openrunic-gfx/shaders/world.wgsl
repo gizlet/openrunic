@@ -289,7 +289,7 @@ fn shade_desktop(inp: DesktopOut, front_facing: bool, tex: vec4<f32>) -> vec4<f3
 
 @fragment
 fn fs_desktop_opaque(inp: DesktopOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    let tex = textureSample(u_tex, u_smp, inp.uv);
+    let tex = textureSampleBias(u_tex, u_smp, inp.uv, -0.55);
     return shade_desktop(inp, front_facing, tex);
 }
 
@@ -298,7 +298,7 @@ fn fs_desktop_alpha(inp: DesktopOut, @builtin(front_facing) front_facing: bool) 
     if (should_dither_occluder(inp.rel_pos, inp.clip_pos.xy)) {
         discard;
     }
-    let tex = textureSample(u_tex, u_smp, inp.uv);
+    let tex = textureSampleBias(u_tex, u_smp, inp.uv, -0.55);
     let alpha = tex.a * inp.color.a;
     if (u_draw.params.x > 0.0 && alpha < u_draw.params.x) {
         discard;
@@ -515,7 +515,7 @@ fn vs_handheld_alpha(inp: VertexIn) -> HandheldAlphaOut {
 
 @fragment
 fn fs_handheld_opaque(inp: HandheldOpaqueOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(u_tex, u_smp, inp.uv_fog_a.xy);
+    let tex = textureSampleBias(u_tex, u_smp, inp.uv_fog_a.xy, -0.55);
     var vis = 1.0;
     if (u_frame.shadow_params.z > 0.001 && inp.shadow_uvz_spec.z > 0.0 && inp.shadow_uvz_spec.z < 0.99) {
         let suv = inp.shadow_uvz_spec.xy;
@@ -535,7 +535,7 @@ fn fs_handheld_alpha(inp: HandheldAlphaOut) -> @location(0) vec4<f32> {
     if (should_dither_occluder(inp.rel_pos, inp.clip_pos.xy)) {
         discard;
     }
-    let tex = textureSample(u_tex, u_smp, inp.uv_fog_a.xy);
+    let tex = textureSampleBias(u_tex, u_smp, inp.uv_fog_a.xy, -0.55);
     let alpha = tex.a * inp.uv_fog_a.w;
     if (u_draw.params.x > 0.0 && alpha < u_draw.params.x) {
         discard;

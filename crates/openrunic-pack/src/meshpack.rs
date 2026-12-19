@@ -108,7 +108,7 @@ pub fn optimize_mesh(mesh: &OgreMesh, lod_ratio: f32) -> (OgreMesh, usize, usize
                     uv_scale: 1024.0,
                 },
             );
-            if ratio < 0.999 {
+            if ratio < 0.999 && in_t > 24 {
                 let cfg = QemConfig {
                     target_ratio: ratio,
                     max_err_dist: (diag * 0.018).max(0.08),

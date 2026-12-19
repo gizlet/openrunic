@@ -100,6 +100,7 @@ pub struct PackArgs {
     pub input: PathBuf,
     pub output: PathBuf,
     pub max_tex: u32,
+    pub terrain_max_tex: u32,
     pub lod_ratio: f32,
     pub max_textures: Option<usize>,
     pub max_meshes: Option<usize>,
@@ -113,7 +114,8 @@ impl Default for PackArgs {
         Self {
             input: PathBuf::new(),
             output: PathBuf::new(),
-            max_tex: 256,
+            max_tex: 512,
+            terrain_max_tex: 1024,
             lod_ratio: 0.60,
             max_textures: None,
             max_meshes: None,
@@ -131,7 +133,7 @@ USAGE:
   openrunic --demo-scene [OPTIONS]
   openrunic --data <DIR> [--layout <PATH> | --levelset <PATH> [--seed <N>] | --mesh <PATH> | --unit <PATH>] [OPTIONS]
   openrunic inspect --data <DIR> [--stats] [--audit] [--filter <SUBSTR>] [--list-layouts] [--list-meshes] [--list-units] [--dump-dat <PATH>] [--extract <PATH> --out <FILE>]
-  openrunic pack --input <DIR> --output <OUT> [--max-tex 256] [--lod-ratio 0.65] [--jobs <N>] [--filter <SUBSTR>] [--transcode-intro] [--max-textures <N>] [--max-meshes <N>]
+  openrunic pack --input <DIR> --output <OUT> [--max-tex 512] [--terrain-max-tex 1024] [--lod-ratio 0.60] [--jobs <N>] [--filter <SUBSTR>] [--transcode-intro] [--max-textures <N>] [--max-meshes <N>]
 
 RUN OPTIONS:
   --demo-scene            Launch built-in zero-asset procedural courtyard showcase
@@ -305,6 +307,11 @@ fn parse_pack(args: &[String]) -> Result<PackArgs, String> {
                 out.max_tex = next_val(args, &mut i, "--max-tex")?
                     .parse()
                     .map_err(|_| "invalid --max-tex")?;
+            }
+            "--terrain-max-tex" => {
+                out.terrain_max_tex = next_val(args, &mut i, "--terrain-max-tex")?
+                    .parse()
+                    .map_err(|_| "invalid --terrain-max-tex")?;
             }
             "--lod-ratio" => {
                 out.lod_ratio = next_val(args, &mut i, "--lod-ratio")?
