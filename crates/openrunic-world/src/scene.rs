@@ -28,6 +28,8 @@ pub struct SceneMaterial {
     pub scroll_anim: [f32; 2],
     pub address_u: AddressMode,
     pub address_v: AddressMode,
+    /// Whether per-vertex RGBA should multiply albedo/alpha (`true` for procedural/unlit/vertexcolour).
+    pub vertex_colour: bool,
 }
 
 impl Default for SceneMaterial {
@@ -49,6 +51,7 @@ impl Default for SceneMaterial {
             scroll_anim: [0.0; 2],
             address_u: AddressMode::Wrap,
             address_v: AddressMode::Wrap,
+            vertex_colour: true,
         }
     }
 }
@@ -83,6 +86,7 @@ impl From<&OgreMaterial> for SceneMaterial {
             scroll_anim: p.scroll_anim,
             address_u: p.address_u,
             address_v: p.address_v,
+            vertex_colour: p.vertex_colour || !p.lighting,
         }
     }
 }
@@ -249,8 +253,13 @@ pub struct WorldScene {
     pub interactables: Vec<Interactable>,
     pub music_tracks: Vec<String>,
     pub bounds: Aabb,
+    /// Opt-in cross-mesh vertex welding inside each chunk batch (disabled by default because OGRE
+    /// meshes and `meshes.ormsh` are already indexed, and SipHash welding dominates load time on
+    /// Cortex-A35 handhelds).
+    pub weld_static: bool,
     batch_lookup: HashMap<([i32; 2], String, bool), usize>,
     batch_welds: Vec<HashMap<WeldKey, u32>>,
+    scratch_remap: Vec<u32>,
     next_batch_id: u64,
 }
 
@@ -305,6 +314,20 @@ impl WorldScene {
         self.materials.get(&key.to_ascii_lowercase())
     }
 
+    /// Replace all static batches and update `bounds`/`next_batch_id` (used by `ORSCN01` cache load).
+    pub fn restore_static_batches(&mut self, batches: Vec<StaticBatch>) {
+        self.batch_lookup.clear();
+        self.batch_welds.clear();
+        self.next_batch_id = 0;
+        self.bounds = Aabb::EMPTY;
+        for b in &batches {
+            self.next_batch_id = self.next_batch_id.max(b.id);
+            self.bounds.expand(b.bounds.min);
+            self.bounds.expand(b.bounds.max);
+        }
+        self.static_batches = batches;
+    }
+
     /// Append a static triangle mesh transformed by `world` into chunked `(chunk_xz, material)` batches.
     ///
     /// Compacts and remaps only vertices actually referenced by `indices` so multi-submesh OGRE
@@ -330,13 +353,23 @@ impl WorldScene {
         if vertices.is_empty() || indices.is_empty() {
             return;
         }
+        let mkey = material_key.to_ascii_lowercase();
+        let use_vcol = self.materials.get(&mkey).is_none_or(|m| m.vertex_colour);
+
         // Gather & remap only referenced vertices while computing the true referenced-geometry bounds.
-        let mut local_verts: Vec<StaticVertex> = Vec::new();
+        let mut local_verts: Vec<StaticVertex> =
+            Vec::with_capacity(indices.len().min(vertices.len()));
         let mut local_indices: Vec<u32> = Vec::with_capacity(indices.len());
         let mut local_bounds = Aabb::EMPTY;
+        let mut local_has_v_alpha = false;
 
-        if vertices.len() <= 2048 {
-            let mut remap = vec![u32::MAX; vertices.len()];
+        if vertices.len() <= 8192 {
+            let vlen = vertices.len();
+            if self.scratch_remap.len() < vlen {
+                self.scratch_remap.resize(vlen, u32::MAX);
+            }
+            let remap = &mut self.scratch_remap[..vlen];
+            let mut touched: Vec<usize> = Vec::with_capacity(indices.len().min(vlen));
             for &raw_idx in indices {
                 let ui = raw_idx as usize;
                 let Some(slot) = remap.get_mut(ui) else {
@@ -348,16 +381,24 @@ impl WorldScene {
                     let wn = world
                         .transform_vector(Vec3::from_array(v.normal))
                         .normalize_or(Vec3::Y);
+                    let color = if use_vcol { v.color } else { [255; 4] };
+                    if color[3] < 248 {
+                        local_has_v_alpha = true;
+                    }
                     local_bounds.expand(wp);
                     *slot = local_verts.len() as u32;
+                    touched.push(ui);
                     local_verts.push(StaticVertex {
                         pos: wp.to_array(),
                         normal: wn.to_array(),
                         uv: v.uv,
-                        color: v.color,
+                        color,
                     });
                 }
                 local_indices.push(*slot);
+            }
+            for ui in touched {
+                remap[ui] = u32::MAX;
             }
         } else {
             let mut remap: HashMap<u32, u32> =
@@ -371,13 +412,17 @@ impl WorldScene {
                     let wn = world
                         .transform_vector(Vec3::from_array(v.normal))
                         .normalize_or(Vec3::Y);
+                    let color = if use_vcol { v.color } else { [255; 4] };
+                    if color[3] < 248 {
+                        local_has_v_alpha = true;
+                    }
                     local_bounds.expand(wp);
                     let id = local_verts.len() as u32;
                     local_verts.push(StaticVertex {
                         pos: wp.to_array(),
                         normal: wn.to_array(),
                         uv: v.uv,
-                        color: v.color,
+                        color,
                     });
                     id
                 });
@@ -389,7 +434,6 @@ impl WorldScene {
         }
 
         let center = local_bounds.center();
-        let mkey = material_key.to_ascii_lowercase();
         let chunk = [
             (center.x / CHUNK_SIZE).floor() as i32,
             (center.z / CHUNK_SIZE).floor() as i32,
@@ -415,41 +459,41 @@ impl WorldScene {
                 bounds: Aabb::EMPTY,
             });
             self.batch_lookup.insert((chunk, mkey, is_shadow_decal), bi);
-            if self.batch_welds.len() == bi {
+            if self.weld_static && self.batch_welds.len() == bi {
                 self.batch_welds.push(HashMap::new());
             }
             bi
         };
 
         let batch = &mut self.static_batches[idx];
-        if !batch.has_vertex_alpha && local_verts.iter().any(|v| v.color[3] < 248) {
-            batch.has_vertex_alpha = true;
-        }
+        batch.has_vertex_alpha |= local_has_v_alpha;
         batch.bounds.expand(local_bounds.min);
         batch.bounds.expand(local_bounds.max);
         self.bounds.expand(local_bounds.min);
         self.bounds.expand(local_bounds.max);
         batch.indices.reserve(local_indices.len());
-        if let Some(weld_map) = self.batch_welds.get_mut(idx) {
-            let mut local_to_batch = vec![0u32; local_verts.len()];
-            for (li, v) in local_verts.iter().enumerate() {
-                let wk = WeldKey::from_vert(v);
-                let bi = *weld_map.entry(wk).or_insert_with(|| {
-                    let ni = batch.vertices.len() as u32;
-                    batch.vertices.push(*v);
-                    ni
-                });
-                local_to_batch[li] = bi;
+        if self.weld_static {
+            if let Some(weld_map) = self.batch_welds.get_mut(idx) {
+                let mut local_to_batch = vec![0u32; local_verts.len()];
+                for (li, v) in local_verts.iter().enumerate() {
+                    let wk = WeldKey::from_vert(v);
+                    let bi = *weld_map.entry(wk).or_insert_with(|| {
+                        let ni = batch.vertices.len() as u32;
+                        batch.vertices.push(*v);
+                        ni
+                    });
+                    local_to_batch[li] = bi;
+                }
+                for i in local_indices {
+                    batch.indices.push(local_to_batch[i as usize]);
+                }
+                return;
             }
-            for i in local_indices {
-                batch.indices.push(local_to_batch[i as usize]);
-            }
-        } else {
-            let base = batch.vertices.len() as u32;
-            batch.vertices.extend_from_slice(&local_verts);
-            for i in local_indices {
-                batch.indices.push(base + i);
-            }
+        }
+        let base = batch.vertices.len() as u32;
+        batch.vertices.extend_from_slice(&local_verts);
+        for i in local_indices {
+            batch.indices.push(base + i);
         }
     }
 
@@ -464,6 +508,8 @@ impl WorldScene {
         self.batch_lookup.shrink_to_fit();
         self.batch_welds.clear();
         self.batch_welds.shrink_to_fit();
+        self.scratch_remap.clear();
+        self.scratch_remap.shrink_to_fit();
     }
 
     pub fn push_static_ogre_mesh(&mut self, mesh: &OgreMesh, world: &Mat4) {

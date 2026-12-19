@@ -1,6 +1,8 @@
 //! Asset & scene loader bridging `openrunic-formats` / `openrunic-pack` into `openrunic-world`.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use openrunic_formats::dat::{self, HashDict};
@@ -21,6 +23,7 @@ use openrunic_world::scene::{EnvironmentState, Interactable, PointLight, SceneMa
 use openrunic_world::{GameWorld, PlayerProfile};
 
 use crate::cli::RunArgs;
+use crate::scene_cache;
 
 pub const MAINMENU_LAYOUT: &str =
     "media/layouts/mainmenus/1x1single_room_town/mainmenu_town.layout";
@@ -76,7 +79,8 @@ const SIBLING_ANIM_FILES: &[(&str, &str)] = &[
 pub struct LoaderState {
     pub mat_lib: MaterialLibrary,
     pub loaded_mat_dirs: HashSet<String>,
-    pub mesh_cache: HashMap<String, Option<OgreMesh>>,
+    pub registered_meshes: HashSet<String>,
+    pub mesh_cache: HashMap<String, Option<Arc<OgreMesh>>>,
 }
 
 impl LoaderState {
@@ -84,6 +88,7 @@ impl LoaderState {
         let mut st = Self {
             mat_lib: MaterialLibrary::new(),
             loaded_mat_dirs: HashSet::new(),
+            registered_meshes: HashSet::new(),
             mesh_cache: HashMap::new(),
         };
         // Preload only tiny shared base material directories if present.
@@ -139,12 +144,12 @@ impl LoaderState {
         vfs: &Vfs,
         pack: Option<&PackedDataset>,
         path: &str,
-    ) -> Option<&OgreMesh> {
+    ) -> Option<Arc<OgreMesh>> {
         let norm = normalize_path(path);
         self.mesh_cache
             .entry(norm.clone())
-            .or_insert_with(|| load_mesh(vfs, pack, &norm).ok())
-            .as_ref()
+            .or_insert_with(|| load_mesh(vfs, pack, &norm).ok().map(Arc::new))
+            .clone()
     }
 }
 
@@ -645,6 +650,18 @@ pub fn load_world_with_profile(
     profile: &PlayerProfile,
     showcase: bool,
 ) -> Result<GameWorld, String> {
+    load_world_with_options(vfs, pack, args, profile, showcase, None, None)
+}
+
+pub fn load_world_with_options(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    args: &RunArgs,
+    profile: &PlayerProfile,
+    showcase: bool,
+    cached_catalog: Option<&RoomPieceCatalog>,
+    cache_dir: Option<&Path>,
+) -> Result<GameWorld, String> {
     let t0 = Instant::now();
     let mut world = GameWorld::new();
     let handheld = args.handheld || cfg!(target_os = "linux");
@@ -696,7 +713,13 @@ pub fn load_world_with_profile(
         let node = dat::parse_auto(&raw, Some(dict)).map_err(|e| e.to_string())?;
         let ls = LevelSet::from_dat(&node);
         let placed = ls.stitch(args.seed);
-        let catalog = RoomPieceCatalog::load(vfs);
+        let owned_catalog;
+        let catalog = if let Some(c) = cached_catalog {
+            c
+        } else {
+            owned_catalog = RoomPieceCatalog::load(vfs);
+            &owned_catalog
+        };
         world.scene.name = format!("{} (seed={}, {} pcs)", ls.name, args.seed, placed.len());
         apply_default_environment(&mut world, ls_path);
         let diff_mult = profile.difficulty_multipliers();
@@ -706,12 +729,13 @@ pub fn load_world_with_profile(
                     vfs,
                     pack,
                     &mut st,
-                    Some(&catalog),
+                    Some(catalog),
                     &mut world,
                     &layout,
                     p.transform,
                     diff_mult,
                     showcase,
+                    None,
                 );
             }
         }
@@ -729,7 +753,13 @@ pub fn load_world_with_profile(
     };
     if let Some(lp) = layout_path {
         let t_cat = Instant::now();
-        let catalog = RoomPieceCatalog::load(vfs);
+        let owned_catalog;
+        let catalog = if let Some(c) = cached_catalog {
+            c
+        } else {
+            owned_catalog = RoomPieceCatalog::load(vfs);
+            &owned_catalog
+        };
         let cat_ms = t_cat.elapsed().as_secs_f32() * 1000.0;
 
         let t_lay = Instant::now();
@@ -752,16 +782,18 @@ pub fn load_world_with_profile(
                 world.scene.apply_time_of_day(tod, world.camera.distance);
             }
         }
+        let effective_cache = if showcase { None } else { cache_dir };
         append_layout(
             vfs,
             pack,
             &mut st,
-            Some(&catalog),
+            Some(catalog),
             &mut world,
             &layout,
             Transform::IDENTITY,
             profile.difficulty_multipliers(),
             showcase,
+            effective_cache,
         );
         world.scene.shrink_static_batches();
         world.scene.source_path = lp.clone();
@@ -949,6 +981,7 @@ fn load_mesh(vfs: &Vfs, pack: Option<&PackedDataset>, path: &str) -> Result<Ogre
     let mut mesh = ogre_mesh::parse_mesh(&bytes)
         .map_err(|e| format!("failed to parse mesh '{resolved}': {e}"))?;
     mesh.compact_shared_vertices();
+    mesh.weld_static_vertices();
     Ok(mesh)
 }
 
@@ -1285,37 +1318,124 @@ fn append_layout(
     offset: Transform,
     diff_mult: (f32, f32),
     showcase: bool,
+    cache_dir: Option<&Path>,
 ) {
+    let t_ing = Instant::now();
     let ingest = world.scene.ingest_layout_with_catalog(layout, catalog);
+    let ing_ms = t_ing.elapsed().as_secs_f32() * 1000.0;
     let offset_m = offset.to_mat4();
+    let n_static = ingest.static_meshes.len();
+    let n_col = ingest.collision_meshes.len();
+    let n_actors = ingest.mesh_actors.len() + ingest.unit_actors.len();
 
-    for (xform, mpath, is_shadow) in ingest.static_meshes {
-        let norm = normalize_path(&mpath);
-        let dir = norm
-            .rsplit_once('/')
-            .map(|(d, _)| d)
-            .unwrap_or("")
-            .to_string();
-        let mesh_clone = st.get_mesh(vfs, pack, &norm).cloned();
-        if let Some(mesh) = mesh_clone {
-            st.register_mesh_materials(vfs, world, &dir, &mesh);
-            let m = offset_m * xform.to_mat4();
-            world
-                .scene
-                .push_static_ogre_mesh_tagged(&mesh, &m, is_shadow);
-        }
-    }
+    let cache_path = if n_static >= 16 {
+        let cat_len = catalog.map(|c| c.pieces.len()).unwrap_or(0);
+        let pack_hit = pack.and_then(|pk| {
+            let p = scene_cache::cache_file_path(
+                &pk.root.join("scenes"),
+                &layout.source_path,
+                n_static,
+                n_col,
+                cat_len,
+                true,
+                world.scene.weld_static,
+            );
+            p.is_file().then_some(p)
+        });
+        pack_hit.or_else(|| {
+            cache_dir.map(|dir| {
+                scene_cache::cache_file_path(
+                    dir,
+                    &layout.source_path,
+                    n_static,
+                    n_col,
+                    cat_len,
+                    pack.is_some(),
+                    world.scene.weld_static,
+                )
+            })
+        })
+    } else {
+        None
+    };
 
-    for (xform, cpath) in ingest.collision_meshes {
-        let norm = normalize_path(&cpath);
-        if let Some(mesh) = st.get_mesh(vfs, pack, &norm).cloned() {
-            let m = offset_m * xform.to_mat4();
-            for (si, sm) in mesh.submeshes.iter().enumerate() {
+    let t_sm = Instant::now();
+    let loaded_from_cache = cache_path
+        .as_deref()
+        .filter(|p| p.is_file())
+        .is_some_and(|p| scene_cache::load(p, &mut world.scene, &mut world.collision));
+    if loaded_from_cache {
+        eprintln!(
+            "[load:sub] cache=HIT ingest={ing_ms:.0}ms restore={:.0}ms (n={n_static} col={n_col}) actors_n={n_actors}",
+            t_sm.elapsed().as_secs_f32() * 1000.0,
+        );
+    } else {
+        let mut mesh_io_ns = 0u128;
+        let mut mat_reg_ns = 0u128;
+        let mut push_ns = 0u128;
+        for (xform, mpath, is_shadow) in ingest.static_meshes {
+            let norm = normalize_path(&mpath);
+            let tm0 = Instant::now();
+            let mesh_arc = st.get_mesh(vfs, pack, &norm);
+            mesh_io_ns += tm0.elapsed().as_nanos();
+            if let Some(mesh) = mesh_arc {
+                if st.registered_meshes.insert(norm.clone()) {
+                    let tr0 = Instant::now();
+                    let dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    st.register_mesh_materials(vfs, world, dir, &mesh);
+                    mat_reg_ns += tr0.elapsed().as_nanos();
+                }
+                let tp0 = Instant::now();
+                let m = offset_m * xform.to_mat4();
                 world
-                    .collision
-                    .ingest_walkable_mesh(mesh.submesh_vertices(si), &sm.indices, &m);
+                    .scene
+                    .push_static_ogre_mesh_tagged(&mesh, &m, is_shadow);
+                push_ns += tp0.elapsed().as_nanos();
             }
         }
+        let sm_ms = t_sm.elapsed().as_secs_f32() * 1000.0;
+
+        let t_col = Instant::now();
+        for (xform, cpath) in ingest.collision_meshes {
+            let norm = normalize_path(&cpath);
+            if let Some(mesh) = st.get_mesh(vfs, pack, &norm) {
+                let m = offset_m * xform.to_mat4();
+                for (si, sm) in mesh.submeshes.iter().enumerate() {
+                    world.collision.ingest_walkable_mesh(
+                        mesh.submesh_vertices(si),
+                        &sm.indices,
+                        &m,
+                    );
+                }
+            }
+        }
+        let col_ms = t_col.elapsed().as_secs_f32() * 1000.0;
+        let saved_tag = if let Some(dir) = cache_dir.filter(|_| n_static >= 16) {
+            let cat_len = catalog.map(|c| c.pieces.len()).unwrap_or(0);
+            let out = scene_cache::cache_file_path(
+                dir,
+                &layout.source_path,
+                n_static,
+                n_col,
+                cat_len,
+                pack.is_some(),
+                world.scene.weld_static,
+            );
+            let ts = Instant::now();
+            if scene_cache::save(&out, &world.scene, &world.collision) {
+                format!(" cache_save={:.0}ms", ts.elapsed().as_secs_f32() * 1000.0)
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "[load:sub] ingest={ing_ms:.0}ms static={sm_ms:.0}ms (n={n_static} io={:.0} mat={:.0} push={:.0}) col={col_ms:.0}ms (n={n_col}) actors_n={n_actors}{saved_tag}",
+            mesh_io_ns as f64 / 1e6,
+            mat_reg_ns as f64 / 1e6,
+            push_ns as f64 / 1e6,
+        );
     }
 
     for (pos, half) in ingest.collision_boxes {
@@ -1436,10 +1556,10 @@ fn append_layout(
                 "media/models/monsters/goblins/goblin_winter_melee01.mesh"
             };
             if !world.meshes.contains_key(mpath) {
-                if let Some(m) = st.get_mesh(vfs, pack, mpath).cloned() {
+                if let Some(m) = st.get_mesh(vfs, pack, mpath) {
                     let dir = mpath.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
                     st.register_mesh_materials(vfs, world, dir, &m);
-                    world.meshes.insert(mpath.to_string(), m);
+                    world.meshes.insert(mpath.to_string(), (*m).clone());
                 } else {
                     continue;
                 }
@@ -1629,9 +1749,9 @@ fn append_layout(
             .to_string();
         let mesh_opt = if world.meshes.contains_key(&norm) {
             Some(())
-        } else if let Some(m) = st.get_mesh(vfs, pack, &norm).cloned() {
+        } else if let Some(m) = st.get_mesh(vfs, pack, &norm) {
             st.register_mesh_materials(vfs, world, &dir, &m);
-            world.meshes.insert(norm.clone(), m);
+            world.meshes.insert(norm.clone(), (*m).clone());
             Some(())
         } else {
             None
