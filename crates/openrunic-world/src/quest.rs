@@ -177,6 +177,29 @@ pub fn make_quest(id: &str) -> Option<QuestState> {
             reward_xp: 400,
             reward_gold: 450,
         }),
+        "q_wellspring_temple" => Some(QuestState {
+            id: "q_wellspring_temple".into(),
+            title_en: "The Wellspring Temple".into(),
+            title_zh: "涌泉神殿决战".into(),
+            objectives: vec![
+                QuestObjective {
+                    id: "visit_wellspring".into(),
+                    label_en: "Enter the Wellspring Temple".into(),
+                    label_zh: "深入涌泉神殿地牢".into(),
+                    current: 0,
+                    target: 1,
+                },
+                QuestObjective {
+                    id: "defeat_guardian".into(),
+                    label_en: "Defeat the Corrupted Regent".into(),
+                    label_zh: "击败腐化的神殿主宰".into(),
+                    current: 0,
+                    target: 1,
+                },
+            ],
+            reward_xp: 750,
+            reward_gold: 900,
+        }),
         _ => None,
     }
 }
@@ -263,6 +286,7 @@ impl QuestLog {
                     "q_echo_pass" => Some("q_grand_regent"),
                     "q_grand_regent" => Some("q_temple_steppes"),
                     "q_temple_steppes" => Some("q_defeat_boss"),
+                    "q_defeat_boss" => Some("q_wellspring_temple"),
                     _ => None,
                 };
                 self.completed.push(q.id.clone());
@@ -350,6 +374,13 @@ mod tests {
         );
         assert_eq!(log2.active[0].id, "q_defeat_boss");
         assert_eq!(log2.record_progress("defeat_boss", 1)[0].0, "q_defeat_boss");
+        assert_eq!(log2.active.len(), 1);
+        assert_eq!(log2.active[0].id, "q_wellspring_temple");
+        assert!(log2.record_progress("visit_wellspring", 1).is_empty());
+        assert_eq!(
+            log2.record_progress("defeat_guardian", 1)[0].0,
+            "q_wellspring_temple"
+        );
         assert!(log2.active.is_empty());
     }
 }

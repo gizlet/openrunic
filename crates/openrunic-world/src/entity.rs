@@ -315,6 +315,10 @@ pub struct Entity {
     pub ai_stuck_timer: f32,
     pub ai_strafe_sign: f32,
     pub tier: MonsterTier,
+    /// Boss phase (`0` = normal, `1` = enraged below 50% HP).
+    pub boss_phase: u8,
+    /// Tracks whether a boss has already triggered its Phase-2 add summon.
+    pub boss_summoned: bool,
     pub ai_skill_cooldown: f32,
     pub buffs: Vec<ActiveBuff>,
     pub mesh_key: String,
@@ -375,6 +379,8 @@ impl Entity {
             ai_stuck_timer: 0.0,
             ai_strafe_sign: 1.0,
             tier: MonsterTier::Normal,
+            boss_phase: 0,
+            boss_summoned: false,
             ai_skill_cooldown: 2.5,
             buffs: Vec::new(),
             mesh_key: String::new(),

@@ -16,6 +16,9 @@ pub struct ArpgCamera {
     pub free_cam: bool,
     pub follow_speed: f32,
     pub turntable_speed: f32,
+    /// Damped screen-shake trauma (`0.0..=1.0`) triggered by crits, finishers, and boss slams.
+    pub shake_trauma: f32,
+    pub shake_time: f32,
 }
 
 impl Default for ArpgCamera {
@@ -34,6 +37,8 @@ impl Default for ArpgCamera {
             free_cam: false,
             follow_speed: 8.5,
             turntable_speed: 0.0,
+            shake_trauma: 0.0,
+            shake_time: 0.0,
         }
     }
 }
@@ -67,8 +72,33 @@ impl ArpgCamera {
         (fwd_xz, right_xz)
     }
 
+    pub fn add_shake(&mut self, trauma: f32) {
+        self.shake_trauma = (self.shake_trauma + trauma).clamp(0.0, 1.0);
+    }
+
+    pub fn tick_shake(&mut self, dt: f32) {
+        if self.shake_trauma > 0.0 {
+            self.shake_time += dt;
+            self.shake_trauma = (self.shake_trauma - dt * 2.6).max(0.0);
+        }
+    }
+
+    pub fn shake_offset(&self) -> Vec3 {
+        if self.shake_trauma <= 0.002 {
+            return Vec3::ZERO;
+        }
+        let amp = self.shake_trauma * self.shake_trauma * 0.34;
+        let t = self.shake_time;
+        Vec3::new(
+            (t * 47.0).sin() * amp,
+            (t * 61.0).sin() * amp * 0.45,
+            (t * 41.0).cos() * amp,
+        )
+    }
+
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_at_rh(self.eye(), self.target, Vec3::Y)
+        let off = self.shake_offset();
+        Mat4::look_at_rh(self.eye() + off, self.target + off, Vec3::Y)
     }
 
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {

@@ -64,14 +64,29 @@ impl From<&OgreMaterial> for SceneMaterial {
     fn from(m: &OgreMaterial) -> Self {
         let p = &m.pass;
         // 3ds Max / OgreMax writes `diffuse 0.588 0.588 0.588` as its default neutral tint.
+        // Keep additive light overlays subdued (their stacked passes blow out to white at 1.0).
         let mut diffuse = p.diffuse;
+        let mut emissive = p.emissive;
         let is_max_gray = (diffuse[0] - diffuse[1]).abs() < 0.02
             && (diffuse[1] - diffuse[2]).abs() < 0.02
             && (0.50..=0.66).contains(&diffuse[0]);
-        if is_max_gray {
+        if is_max_gray && p.blend != BlendMode::Additive {
             diffuse[0] = 1.0;
             diffuse[1] = 1.0;
             diffuse[2] = 1.0;
+        }
+        if p.blend == BlendMode::Additive && !p.depth_check && !p.lighting {
+            diffuse[0] *= 0.42;
+            diffuse[1] *= 0.42;
+            diffuse[2] *= 0.42;
+        }
+        // Multi-unit scrolling fog blankets (`fogbanknolight`: `fogbank.png` * `fogbankmask.png`
+        // with `emissive 1 1 1`) lack their 2nd-unit edge mask in single-texture shading and would
+        // otherwise wash out dungeon rooms as solid bright white slabs.
+        let lc_name = m.name.to_ascii_lowercase();
+        if p.blend == BlendMode::AlphaBlend && !p.depth_write && lc_name.contains("fogbank") {
+            emissive = [0.0; 3];
+            diffuse[3] = diffuse[3].min(0.16);
         }
         Self {
             name: m.name.clone(),
@@ -86,7 +101,7 @@ impl From<&OgreMaterial> for SceneMaterial {
             diffuse,
             specular: p.specular,
             shininess: p.shininess,
-            emissive: p.emissive,
+            emissive,
             emissive_modulates_albedo: true,
             rim_strength: 0.0,
             scroll_anim: p.scroll_anim,

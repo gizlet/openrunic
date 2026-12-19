@@ -7,7 +7,7 @@ use openrunic_formats::math::Vec3;
 
 use crate::entity::{EntityKind, EntityState, Faction, PetState};
 use crate::skills::{BuffKind, MonsterTier, SkillKind};
-use crate::{GameWorld, Projectile};
+use crate::{AoETelegraph, GameWorld, Projectile};
 
 #[derive(Clone, Debug, Default)]
 pub struct SimInput {
@@ -48,6 +48,7 @@ pub enum InteractTarget {
     Loot {
         id: u64,
     },
+    TownPortal,
 }
 
 impl GameWorld {
@@ -59,6 +60,14 @@ impl GameWorld {
             return None;
         }
         let pp = p.transform.position;
+        if let Some(ref tp) = self.town_portal {
+            if pp.distance(tp.pos) <= 2.7 {
+                return Some((
+                    format!("Enter: {}", tp.label_en),
+                    InteractTarget::TownPortal,
+                ));
+            }
+        }
         if let Some((_, prompt, id)) = self
             .ground_loot
             .iter()
@@ -172,16 +181,39 @@ pub enum SimEvent {
     },
     PlayerDied,
     PetReturned,
+    UseTownPortal,
+    BossEnraged {
+        boss_id: u32,
+        name: String,
+    },
+    BossSummonAdds {
+        pos: Vec3,
+        count: usize,
+    },
 }
 
-pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<SimEvent> {
+pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Vec<SimEvent> {
     let mut events = Vec::new();
+    world.camera.tick_shake(raw_dt);
+    let dt = if world.hitstop_timer > 0.0 {
+        world.hitstop_timer = (world.hitstop_timer - raw_dt).max(0.0);
+        raw_dt * 0.14
+    } else {
+        raw_dt
+    };
+    if world.combo_reset_timer > 0.0 {
+        world.combo_reset_timer = (world.combo_reset_timer - dt).max(0.0);
+        if world.combo_reset_timer <= 0.0 {
+            world.combo_step = 0;
+        }
+    }
     if world.warp_cooldown > 0.0 {
         world.warp_cooldown = (world.warp_cooldown - dt).max(0.0);
     }
     if !world.showcase_mode {
         world.skills.tick(dt);
         step_buffs(world, dt, &mut events);
+        step_telegraphs(world, dt, &mut events);
     }
 
     if input.zoom_delta.abs() > 1e-5 {
@@ -230,6 +262,9 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                     InteractTarget::Loot { id } => {
                         events.push(SimEvent::PickupLoot { id });
                     }
+                    InteractTarget::TownPortal => {
+                        events.push(SimEvent::UseTownPortal);
+                    }
                 }
             }
         }
@@ -253,13 +288,14 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
             world.move_path.clear();
         }
 
-        let mut pending_attack: Option<(u32, Vec3, Vec3, f32, f32)> = None;
+        let mut pending_attack: Option<(u32, Vec3, Vec3, f32, f32, u8)> = None;
         let mut player_pos = Vec3::ZERO;
         let mut player_fwd = Vec3::Z;
         let mut player_alive = false;
         let mp_regen = world.derived.mp_regen.max(4.0);
         let hp_regen = world.derived.hp_regen.max(0.0);
         let frenzied = world.skills.is_frenzied();
+        let active_combo = world.combo_step;
 
         if let Some(p) = world.entities.iter_mut().find(|e| e.id == pid) {
             p.attack_cooldown = (p.attack_cooldown - dt).max(0.0);
@@ -299,11 +335,23 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                     && p.state != EntityState::Attack
                 {
                     p.state = EntityState::Attack;
-                    p.attack_timer = 0.42;
-                    p.attack_cooldown = if p.weapon_style.is_ranged() {
-                        0.40
+                    let is_ranged = p.weapon_style.is_ranged();
+                    let next_step = if is_ranged {
+                        0
+                    } else if world.combo_reset_timer > 0.0 {
+                        (world.combo_step + 1) % 3
                     } else {
-                        0.46
+                        0
+                    };
+                    world.combo_step = next_step;
+                    world.combo_reset_timer = 1.35;
+                    p.attack_timer = if next_step == 2 { 0.44 } else { 0.38 };
+                    p.attack_cooldown = if is_ranged {
+                        0.40
+                    } else if next_step == 2 {
+                        0.50
+                    } else {
+                        0.39
                     };
                     p.attack_hit_applied = false;
                     world.move_target = None;
@@ -323,7 +371,7 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                     EntityState::Attack => {
                         p.attack_timer -= dt;
                         p.velocity = Vec3::ZERO;
-                        let hit_rem = (0.42 - p.attack_hit_time.clamp(0.06, 0.34)).max(0.05);
+                        let hit_rem = (0.40 - p.attack_hit_time.clamp(0.06, 0.32)).max(0.05);
                         if !p.attack_hit_applied && p.attack_timer <= hit_rem {
                             p.attack_hit_applied = true;
                             pending_attack = Some((
@@ -332,6 +380,7 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                                 p.forward_xz(),
                                 p.attack_range,
                                 p.damage,
+                                world.combo_step.max(active_combo),
                             ));
                         }
                         if p.attack_timer <= 0.0 {
@@ -421,7 +470,7 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
             }
         }
 
-        if let Some((attacker, origin, fwd, range, dmg)) = pending_attack {
+        if let Some((attacker, origin, fwd, range, dmg, combo_idx)) = pending_attack {
             let style = world.player().map(|p| p.weapon_style).unwrap_or_default();
             if style.is_ranged() {
                 let is_cannon = style == crate::entity::WeaponAnimStyle::Cannon;
@@ -442,14 +491,34 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                     hit_ids: Vec::new(),
                 });
             } else {
-                apply_melee_arc(
+                // 3-hit melee combo cadence: Hit 1 (1.0x), Hit 2 (1.1x), Hit 3 Finisher (1.45x wide cleave).
+                let is_finisher = combo_idx >= 2;
+                let (mult, eff_range, min_dot, kb) = if is_finisher {
+                    (1.45, range + 0.55, -0.20, 7.2)
+                } else if combo_idx == 1 {
+                    (1.10, range + 0.15, 0.20, 4.8)
+                } else {
+                    (1.0, range, 0.25, 4.4)
+                };
+                if is_finisher {
+                    world.particles.spawn_burst(
+                        origin + Vec3::new(0.0, 1.0, 0.0) + fwd * 1.1,
+                        16,
+                        [1.0, 0.84, 0.32, 1.0],
+                        5.2,
+                    );
+                }
+                apply_melee_arc_ex(
                     world,
                     attacker,
                     Faction::Player,
                     origin,
                     fwd,
-                    range,
-                    dmg,
+                    eff_range,
+                    dmg * mult,
+                    min_dot,
+                    kb,
+                    is_finisher,
                     &mut events,
                 );
             }
@@ -591,7 +660,8 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
         .map(|p| (p.id, p.transform.position));
     let mut monster_attacks = Vec::new();
     let mut monster_projectiles: Vec<Projectile> = Vec::new();
-    let mut monster_slams: Vec<(u32, Vec3, f32, f32, [f32; 4])> = Vec::new();
+    let mut monster_telegraphs: Vec<AoETelegraph> = Vec::new();
+    let mut boss_enrages: Vec<(u32, String, Vec3, bool)> = Vec::new();
     let entity_count = world.entities.len();
     for i in 0..entity_count {
         if world.entities[i].kind != EntityKind::Monster
@@ -651,7 +721,15 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
         e.ai_repath_timer = (e.ai_repath_timer - dt).max(0.0);
         if let Some((_, ppos)) = player_info {
             let d = e.transform.position.distance(ppos);
-            if e.tier != MonsterTier::Normal && e.ai_skill_cooldown <= 0.0 && d < 12.5 {
+            // Multi-phase Boss Enrage below 50% HP: faster skills, summon adds once, dual telegraphs.
+            if e.tier == MonsterTier::Boss && e.boss_phase == 0 && e.hp < e.max_hp * 0.50 {
+                e.boss_phase = 1;
+                let summon = !e.boss_summoned;
+                e.boss_summoned = true;
+                e.ai_skill_cooldown = e.ai_skill_cooldown.min(0.6);
+                boss_enrages.push((e.id, e.name.clone(), e.transform.position, summon));
+            }
+            if e.tier != MonsterTier::Normal && e.ai_skill_cooldown <= 0.0 && d < 13.0 {
                 let to = Vec3::new(
                     ppos.x - e.transform.position.x,
                     0.0,
@@ -661,19 +739,59 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                 e.facing_yaw = to.x.atan2(to.z);
                 e.sync_rotation_from_yaw();
                 let is_boss = e.tier == MonsterTier::Boss;
-                e.ai_skill_cooldown = if is_boss { 3.4 } else { 5.0 };
+                let enraged = is_boss && e.boss_phase >= 1;
+                e.ai_skill_cooldown = if enraged {
+                    2.5
+                } else if is_boss {
+                    3.4
+                } else {
+                    4.8
+                };
                 e.attack_cooldown = e.attack_cooldown.max(0.8);
-                if d <= 3.8 {
-                    let rad = if is_boss { 4.2 } else { 3.2 };
-                    let col = if is_boss {
-                        [1.0, 0.28, 0.16, 1.0]
+                if d <= 4.4 || (enraged && ((e.ai_phase * 10.0) as i32) % 2 == 0) {
+                    // Spawn a visible 3D telegraphed ground danger ring before impact.
+                    let rad = if is_boss { 4.1 } else { 3.1 };
+                    let col = if enraged {
+                        [1.0, 0.18, 0.14, 1.0]
+                    } else if is_boss {
+                        [1.0, 0.34, 0.16, 1.0]
                     } else {
                         [1.0, 0.62, 0.18, 1.0]
                     };
-                    monster_slams.push((e.id, e.transform.position, rad, e.damage * 1.4, col));
+                    monster_telegraphs.push(AoETelegraph {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        center: e.transform.position,
+                        radius: rad,
+                        damage: e.damage * if enraged { 1.55 } else { 1.35 },
+                        elapsed: 0.0,
+                        duration: if enraged { 0.92 } else { 1.08 },
+                        color: col,
+                        debuff: is_boss.then_some((BuffKind::Burn, 3.0, e.damage * 0.25)),
+                    });
+                    if enraged && d > 2.2 {
+                        // Phase-2 Enraged Boss also drops a second predictive danger ring at player's feet!
+                        monster_telegraphs.push(AoETelegraph {
+                            owner: e.id,
+                            faction: Faction::Hostile,
+                            center: ppos,
+                            radius: 3.2,
+                            damage: e.damage * 1.25,
+                            elapsed: 0.0,
+                            duration: 1.15,
+                            color: [1.0, 0.22, 0.42, 1.0],
+                            debuff: Some((BuffKind::Shock, 2.8, e.damage * 0.20)),
+                        });
+                    }
                 } else {
-                    let bolts: i32 = if is_boss { 3 } else { 1 };
-                    let spread = 0.24f32;
+                    let bolts: i32 = if enraged {
+                        5
+                    } else if is_boss {
+                        3
+                    } else {
+                        1
+                    };
+                    let spread = if enraged { 0.20 } else { 0.24 };
                     for b in 0..bolts {
                         let ang = e.facing_yaw + (b - bolts / 2) as f32 * spread;
                         let dir = Vec3::new(ang.sin(), 0.0, ang.cos());
@@ -682,7 +800,14 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                             owner: e.id,
                             faction: Faction::Hostile,
                             pos: e.transform.position + Vec3::new(0.0, 1.15, 0.0) + dir * 0.8,
-                            vel: dir * if is_boss { 12.0 } else { 10.5 },
+                            vel: dir
+                                * if enraged {
+                                    13.0
+                                } else if is_boss {
+                                    12.0
+                                } else {
+                                    10.5
+                                },
                             radius: if is_boss { 0.42 } else { 0.34 },
                             damage: e.damage * 1.05,
                             knockback: 3.5,
@@ -694,7 +819,9 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                             } else {
                                 None
                             },
-                            color: if is_boss {
+                            color: if enraged {
+                                [1.0, 0.24, 0.56, 1.0]
+                            } else if is_boss {
                                 [0.96, 0.32, 0.96, 1.0]
                             } else {
                                 [1.0, 0.60, 0.18, 1.0]
@@ -795,6 +922,30 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
         }
     }
 
+    for (boss_id, bname, bpos, summon) in boss_enrages {
+        world.camera.add_shake(0.48);
+        world.push_floating_text(
+            bpos + Vec3::new(0.0, 2.8, 0.0),
+            "ENRAGED!",
+            [1.0, 0.24, 0.18, 1.0],
+        );
+        world.particles.spawn_burst(
+            bpos + Vec3::new(0.0, 1.2, 0.0),
+            28,
+            [1.0, 0.26, 0.16, 1.0],
+            6.5,
+        );
+        events.push(SimEvent::BossEnraged {
+            boss_id,
+            name: bname,
+        });
+        if summon {
+            events.push(SimEvent::BossSummonAdds {
+                pos: bpos,
+                count: 2,
+            });
+        }
+    }
     for (aid, origin, fwd, range, dmg) in monster_attacks {
         apply_melee_arc(
             world,
@@ -810,20 +961,8 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
     for pr in monster_projectiles {
         world.spawn_projectile(pr);
     }
-    for (aid, center, rad, dmg, col) in monster_slams {
-        world
-            .particles
-            .spawn_burst(center + Vec3::new(0.0, 0.6, 0.0), 22, col, 6.2);
-        apply_aoe_damage(
-            world,
-            aid,
-            Faction::Hostile,
-            center,
-            rad,
-            dmg,
-            6.5,
-            &mut events,
-        );
+    for tg in monster_telegraphs {
+        world.spawn_telegraph(tg);
     }
 
     step_summons(world, dt);
@@ -1081,6 +1220,15 @@ pub fn apply_direct_damage(
         return;
     }
     let mut final_dmg = damage.max(1.0);
+    // Shocked targets take +25% bonus damage from all sources.
+    if world.entities[idx].buff_magnitude(BuffKind::Shock) > 0.0
+        || world.entities[idx]
+            .buffs
+            .iter()
+            .any(|b| b.kind == BuffKind::Shock)
+    {
+        final_dmg *= 1.25;
+    }
     let mut rolled_crit = is_crit;
     let is_player_atk = world.player_id == Some(attacker);
     if is_player_atk {
@@ -1109,8 +1257,18 @@ pub fn apply_direct_damage(
         }
     }
     if world.entities[idx].kind == EntityKind::Player {
+        let poison_shred = if world.entities[idx]
+            .buffs
+            .iter()
+            .any(|b| b.kind == BuffKind::Poison)
+        {
+            0.80
+        } else {
+            1.0
+        };
         if world.derived.armor > 0.0 {
-            let mit = (world.derived.armor / (world.derived.armor + 100.0)).clamp(0.0, 0.72);
+            let eff_arm = world.derived.armor * poison_shred;
+            let mit = (eff_arm / (eff_arm + 100.0)).clamp(0.0, 0.72);
             final_dmg = (final_dmg * (1.0 - mit)).max(1.0);
         }
         let arm_up = world.entities[idx].buff_magnitude(BuffKind::ArmorUp);
@@ -1118,6 +1276,7 @@ pub fn apply_direct_damage(
             final_dmg = (final_dmg * (1.0 - arm_up.clamp(0.0, 0.65))).max(1.0);
         }
     }
+    let target_tier = world.entities[idx].tier;
     let e = &mut world.entities[idx];
     e.hp = (e.hp - final_dmg).max(0.0);
     e.hit_flash = 1.0;
@@ -1134,7 +1293,7 @@ pub fn apply_direct_damage(
         e.anim.play("Die", false, 0.15);
     } else if e.state != EntityState::Attack {
         e.state = EntityState::Hit;
-        e.state_timer = 0.20;
+        e.state_timer = if rolled_crit { 0.26 } else { 0.20 };
         let has_hit = e
             .skeleton_key
             .as_ref()
@@ -1143,6 +1302,23 @@ pub fn apply_direct_damage(
         if has_hit {
             e.anim.play("Hit", false, 0.06);
         }
+    }
+    if is_player_atk && !is_player {
+        if died && target_tier == MonsterTier::Boss {
+            world.camera.add_shake(0.62);
+            world.hitstop_timer = world.hitstop_timer.max(0.060);
+            world.particles.spawn_burst(
+                pos + Vec3::new(0.0, 1.2, 0.0),
+                32,
+                [1.0, 0.78, 0.22, 1.0],
+                7.2,
+            );
+        } else if rolled_crit {
+            world.camera.add_shake(0.24);
+            world.hitstop_timer = world.hitstop_timer.max(0.038);
+        }
+    } else if is_player {
+        world.camera.add_shake(0.16);
     }
     let col = if is_player {
         [1.0, 0.28, 0.26, 1.0]
@@ -1210,6 +1386,35 @@ fn apply_melee_arc(
     damage: f32,
     events: &mut Vec<SimEvent>,
 ) {
+    apply_melee_arc_ex(
+        world,
+        attacker,
+        attacker_faction,
+        origin,
+        fwd,
+        range,
+        damage,
+        0.25,
+        4.5,
+        false,
+        events,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_melee_arc_ex(
+    world: &mut GameWorld,
+    attacker: u32,
+    attacker_faction: Faction,
+    origin: Vec3,
+    fwd: Vec3,
+    range: f32,
+    damage: f32,
+    min_dot: f32,
+    knockback_strength: f32,
+    is_finisher: bool,
+    events: &mut Vec<SimEvent>,
+) {
     let mut hit_positions = Vec::new();
     let mut floaters: Vec<(Vec3, String, [f32; 4])> = Vec::new();
     let is_player_atk = world.player_id == Some(attacker);
@@ -1233,6 +1438,8 @@ fn apply_melee_arc(
             0.0
         };
     let mut hits_landed = 0usize;
+    let mut any_crit = false;
+    let mut boss_killed = false;
     for e in &mut world.entities {
         if e.id == attacker
             || !e.is_alive()
@@ -1255,13 +1462,17 @@ fn apply_melee_arc(
             } else {
                 1.0
             };
-            if dot >= 0.25 {
+            if dot >= min_dot {
                 let mut dmg_out = (damage * atk_bonus).max(1.0);
+                if e.buffs.iter().any(|b| b.kind == BuffKind::Shock) {
+                    dmg_out *= 1.25;
+                }
                 let mut crit = false;
                 if is_player_atk && eff_crit > 0.0 {
                     let r = ((world.time.to_bits() ^ e.id.wrapping_mul(2654435761)) % 100) as f32;
                     if r < eff_crit {
                         crit = true;
+                        any_crit = true;
                         dmg_out *= world.derived.crit_mult.max(1.5);
                     }
                 }
@@ -1281,13 +1492,15 @@ fn apply_melee_arc(
                 e.hit_flash = 1.0;
                 if e.move_speed > 0.01 {
                     let push_dir = if dist > 1e-4 { to / dist } else { fwd };
-                    e.knockback_vel = push_dir * 4.5;
+                    e.knockback_vel = push_dir * knockback_strength;
                 }
                 hit_positions.push(e.transform.position + Vec3::new(0.0, 0.9, 0.0));
                 let col = if e.faction == Faction::Player {
                     [1.0, 0.30, 0.28, 1.0]
                 } else if crit {
                     [1.0, 0.62, 0.16, 1.0]
+                } else if is_finisher {
+                    [1.0, 0.84, 0.26, 1.0]
                 } else {
                     [1.0, 0.92, 0.38, 1.0]
                 };
@@ -1311,6 +1524,9 @@ fn apply_melee_arc(
                     if e.kind == EntityKind::Player {
                         events.push(SimEvent::PlayerDied);
                     } else {
+                        if e.tier == MonsterTier::Boss {
+                            boss_killed = true;
+                        }
                         events.push(SimEvent::EntityDied {
                             entity: e.id,
                             name: e.name.clone(),
@@ -1318,18 +1534,37 @@ fn apply_melee_arc(
                     }
                 } else if e.state != EntityState::Attack {
                     e.state = EntityState::Hit;
-                    e.state_timer = 0.22;
+                    e.state_timer = if crit || is_finisher { 0.28 } else { 0.22 };
                 }
             }
+        }
+    }
+    if is_player_atk && hits_landed > 0 {
+        if boss_killed {
+            world.camera.add_shake(0.62);
+            world.hitstop_timer = world.hitstop_timer.max(0.060);
+        } else if any_crit {
+            world.camera.add_shake(0.26);
+            world.hitstop_timer = world.hitstop_timer.max(0.040);
+        } else if is_finisher {
+            world.camera.add_shake(0.20);
+            world.hitstop_timer = world.hitstop_timer.max(0.028);
         }
     }
     for (fp, txt, col) in floaters {
         world.push_floating_text(fp, txt, col);
     }
     for hp in hit_positions {
-        world
-            .particles
-            .spawn_burst(hp, 14, [1.0, 0.78, 0.25, 1.0], 4.2);
+        world.particles.spawn_burst(
+            hp,
+            if is_finisher || any_crit { 20 } else { 14 },
+            if is_finisher {
+                [1.0, 0.86, 0.30, 1.0]
+            } else {
+                [1.0, 0.78, 0.25, 1.0]
+            },
+            if is_finisher { 5.4 } else { 4.2 },
+        );
     }
     if is_player_atk && hits_landed > 0 && world.skills.add_charge(10.0 * hits_landed as f32) {
         if let Some(pp) = world.player().map(|p| p.transform.position) {
@@ -1348,25 +1583,76 @@ fn apply_melee_arc(
     }
 }
 
+fn step_telegraphs(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
+    if world.telegraphs.is_empty() {
+        return;
+    }
+    let mut ready = Vec::new();
+    let mut keep = Vec::with_capacity(world.telegraphs.len());
+    for mut tg in std::mem::take(&mut world.telegraphs) {
+        tg.elapsed += dt;
+        if tg.elapsed >= tg.duration {
+            ready.push(tg);
+        } else {
+            keep.push(tg);
+        }
+    }
+    world.telegraphs = keep;
+    for tg in ready {
+        world
+            .particles
+            .spawn_burst(tg.center + Vec3::new(0.0, 0.6, 0.0), 26, tg.color, 6.8);
+        world.camera.add_shake(0.36);
+        apply_aoe_damage(
+            world, tg.owner, tg.faction, tg.center, tg.radius, tg.damage, 6.5, events,
+        );
+        if let Some((bk, dur, mag)) = tg.debuff {
+            for e in &mut world.entities {
+                if e.id != tg.owner
+                    && e.is_alive()
+                    && !e.hidden
+                    && !e.invulnerable
+                    && e.faction != tg.faction
+                    && e.faction != Faction::Neutral
+                    && e.transform.position.distance(tg.center) <= tg.radius + e.radius
+                {
+                    e.apply_buff(bk, dur, mag);
+                }
+            }
+        }
+    }
+}
+
 fn step_buffs(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
     let mut dot_hits: Vec<(u32, f32)> = Vec::new();
+    let mut status_vfx: Vec<(Vec3, [f32; 4])> = Vec::new();
     for e in &mut world.entities {
         if !e.is_alive() || e.buffs.is_empty() {
             continue;
         }
+        let epos = e.transform.position + Vec3::new(0.0, 1.05, 0.0);
         e.buffs.retain_mut(|b| {
             b.remaining -= dt;
-            if matches!(b.kind, BuffKind::Burn | BuffKind::Poison | BuffKind::Shock)
-                && b.magnitude > 0.0
-            {
+            if matches!(
+                b.kind,
+                BuffKind::Burn | BuffKind::Poison | BuffKind::Shock | BuffKind::Freeze
+            ) {
                 b.tick_accum += dt;
-                if b.tick_accum >= 0.75 {
-                    b.tick_accum -= 0.75;
-                    dot_hits.push((e.id, b.magnitude));
+                if b.tick_accum >= 0.65 {
+                    b.tick_accum -= 0.65;
+                    status_vfx.push((epos, b.kind.color()));
+                    if matches!(b.kind, BuffKind::Burn | BuffKind::Poison | BuffKind::Shock)
+                        && b.magnitude > 0.0
+                    {
+                        dot_hits.push((e.id, b.magnitude));
+                    }
                 }
             }
             b.remaining > 0.0
         });
+    }
+    for (pos, col) in status_vfx {
+        world.particles.spawn_burst(pos, 4, col, 2.2);
     }
     let atk = world.player_id.unwrap_or(0);
     for (tid, dmg) in dot_hits {
@@ -1827,6 +2113,125 @@ mod tests {
         assert!(
             !world.entities.iter().any(|e| e.id == bot_id),
             "expired healing bot summon should despawn"
+        );
+    }
+
+    #[test]
+    fn combo_finisher_boss_enrage_telegraph_and_shock_vuln_work() {
+        let mut world = GameWorld::new();
+        let mut hero = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        hero.damage = 20.0;
+        hero.facing_yaw = 0.0;
+        hero.sync_rotation_from_yaw();
+        hero.hp = 500.0;
+        hero.max_hp = 500.0;
+        world.spawn_entity(hero);
+
+        let mut boss = Entity::new(
+            "General Grell",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(0.0, 0.0, 1.5),
+        );
+        boss.promote_tier(MonsterTier::Boss);
+        boss.hp = 120.0;
+        boss.max_hp = 120.0;
+        boss.damage = 12.0;
+        boss.move_speed = 0.0;
+        boss.ai_skill_cooldown = 0.1;
+        let bid = world.spawn_entity(boss);
+
+        // 3 consecutive melee attacks should cycle combo_step 0 -> 1 -> 2 (finisher: 1.45x + shake + hitstop).
+        let mut damages = Vec::new();
+        let mut saw_shake_and_hitstop = false;
+        for _ in 0..3 {
+            let evs = step_gameplay(
+                &mut world,
+                0.05,
+                &SimInput {
+                    attack_pressed: true,
+                    ..Default::default()
+                },
+            );
+            let _ = evs;
+            for _ in 0..12 {
+                let evs = step_gameplay(&mut world, 0.05, &SimInput::default());
+                if world.camera.shake_trauma > 0.05 && world.hitstop_timer > 0.0 {
+                    saw_shake_and_hitstop = true;
+                }
+                for ev in evs {
+                    if let SimEvent::EntityHit { target, damage, .. } = ev {
+                        if target == bid {
+                            damages.push(damage);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(damages.len() >= 3, "expected 3 combo hits, got {damages:?}");
+        assert!(
+            damages[2] > damages[0] * 1.3,
+            "3rd-hit finisher should deal ~1.45x damage: {damages:?}"
+        );
+        assert!(
+            saw_shake_and_hitstop,
+            "3rd-hit finisher should trigger camera shake and tactile hitstop"
+        );
+
+        // Drop boss below 50% HP and step -> should enrage, emit BossEnraged + BossSummonAdds + AoETelegraph.
+        if let Some(b) = world.entities.iter_mut().find(|e| e.id == bid) {
+            b.hp = b.max_hp * 0.40;
+            b.ai_skill_cooldown = 0.0;
+            b.attack_cooldown = 5.0;
+            b.state = EntityState::Idle;
+        }
+        let mut saw_enrage = false;
+        let mut saw_summon = false;
+        let mut saw_telegraph = false;
+        let hero_hp_before = world.player().unwrap().hp;
+        for _ in 0..40 {
+            let evs = step_gameplay(&mut world, 0.05, &SimInput::default());
+            if !world.telegraphs.is_empty() {
+                saw_telegraph = true;
+            }
+            for ev in evs {
+                if matches!(ev, SimEvent::BossEnraged { .. }) {
+                    saw_enrage = true;
+                }
+                if matches!(ev, SimEvent::BossSummonAdds { count: 2, .. }) {
+                    saw_summon = true;
+                }
+            }
+        }
+        assert!(saw_enrage, "boss below 50% HP should enrage");
+        assert!(saw_summon, "enraged boss should emit BossSummonAdds");
+        assert!(
+            saw_telegraph,
+            "enraged boss should spawn AoETelegraph danger rings"
+        );
+        assert!(
+            world.player().unwrap().hp < hero_hp_before,
+            "expired telegraph should detonate and damage player standing inside"
+        );
+
+        // Shock vulnerability (+25% damage taken).
+        let mut dummy = Entity::new(
+            "Dummy",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(4.0, 0.0, 0.0),
+        );
+        dummy.hp = 200.0;
+        dummy.max_hp = 200.0;
+        dummy.apply_buff(BuffKind::Shock, 5.0, 0.0);
+        let did = world.spawn_entity(dummy);
+        let mut evs = Vec::new();
+        let pid = world.player_id.unwrap();
+        apply_direct_damage(&mut world, pid, did, 20.0, Vec3::ZERO, false, &mut evs);
+        let dealt = 200.0 - world.entities.iter().find(|e| e.id == did).unwrap().hp;
+        assert!(
+            dealt >= 24.5,
+            "shocked target should take +25% bonus damage, got {dealt}"
         );
     }
 }

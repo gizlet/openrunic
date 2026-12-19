@@ -3767,6 +3767,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         advance_quest(&mut world, "visit_pass2", 1, zh, &mut toast);
                     } else if lower.contains("pass3") || lower.contains("crow") {
                         advance_quest(&mut world, "visit_pass3", 1, zh, &mut toast);
+                    } else if lower.contains("esthshrine") || lower.contains("wellspring") {
+                        advance_quest(&mut world, "visit_wellspring", 1, zh, &mut toast);
                     }
                     if preserve_player {
                         let _ = save_current_slot(
@@ -3903,7 +3905,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             gold_amt.round() as u32,
                         );
                         let drops = match tier {
-                            MonsterTier::Boss => 2,
+                            MonsterTier::Boss => 3,
                             MonsterTier::Champion => 1,
                             MonsterTier::Normal => usize::from((seed & 0xFF) < 150),
                         };
@@ -3911,7 +3913,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             + match tier {
                                 MonsterTier::Normal => 0,
                                 MonsterTier::Champion => 50,
-                                MonsterTier::Boss => 140,
+                                MonsterTier::Boss => 180,
                             };
                         for di in 0..drops {
                             let dseed = seed ^ (di as u64).wrapping_mul(0x2545_f491_4f6c_dd1d);
@@ -3927,6 +3929,22 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 tag,
                                 tpl.as_ref(),
                             );
+                            // Guarantee dramatic Rare + Unique boss loot pillars!
+                            if tier == MonsterTier::Boss {
+                                if di == 0
+                                    && matches!(
+                                        item.rarity,
+                                        openrunic_world::items::Rarity::Normal
+                                            | openrunic_world::items::Rarity::Magic
+                                    )
+                                {
+                                    item.rarity = openrunic_world::items::Rarity::Unique;
+                                } else if di == 1
+                                    && item.rarity == openrunic_world::items::Rarity::Normal
+                                {
+                                    item.rarity = openrunic_world::items::Rarity::Rare;
+                                }
+                            }
                             let col = item.rarity.color();
                             item.uid = world.inventory.alloc_uid();
                             let off =
@@ -3940,10 +3958,17 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             );
                         }
                     }
-                    if tier == MonsterTier::Boss
-                        && advance_quest(&mut world, "defeat_boss", 1, zh, &mut toast)
-                    {
-                        quest_autosave = true;
+                    if tier == MonsterTier::Boss {
+                        let zone_lc = world.scene.source_path.to_ascii_lowercase();
+                        let obj =
+                            if zone_lc.contains("esthshrine") || zone_lc.contains("wellspring") {
+                                "defeat_guardian"
+                            } else {
+                                "defeat_boss"
+                            };
+                        if advance_quest(&mut world, obj, 1, zh, &mut toast) {
+                            quest_autosave = true;
+                        }
                     }
                     if advance_quest(&mut world, "slay_foes", 1, zh, &mut toast) {
                         quest_autosave = true;
@@ -4039,6 +4064,28 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             },
                             2.5,
                         ));
+                    }
+                }
+                SimEvent::BossEnraged { name, .. } => {
+                    play_bank_sfx(&mut audio, "GoblinDeath", SFX_SWING, 1.0, None);
+                    toast = Some((
+                        if zh {
+                            format!("{name} 进入狂暴阶段！")
+                        } else {
+                            format!("{name} is ENRAGED!")
+                        },
+                        2.8,
+                    ));
+                }
+                SimEvent::BossSummonAdds { pos, count } => {
+                    if let Some(ref v) = vfs {
+                        let prof = world.profile.clone();
+                        loader::spawn_boss_adds(v, pack.as_ref(), &mut world, pos, count, &prof);
+                    }
+                }
+                SimEvent::UseTownPortal => {
+                    if let Some(tp) = world.town_portal.clone() {
+                        pending_warp = Some(tp.dest_layout);
                     }
                 }
                 SimEvent::PotionUsed { is_hp } => {

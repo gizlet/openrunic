@@ -199,13 +199,41 @@ impl PlayerProfile {
     }
 }
 
+/// Delayed ground AoE danger zone (telegraphed crimson ring rendered in 3D before detonation).
+#[derive(Clone, Debug)]
+pub struct AoETelegraph {
+    pub owner: u32,
+    pub faction: Faction,
+    pub center: Vec3,
+    pub radius: f32,
+    pub damage: f32,
+    pub elapsed: f32,
+    pub duration: f32,
+    pub color: [f32; 4],
+    pub debuff: Option<(BuffKind, f32, f32)>,
+}
+
+/// Active bidirectional Town Portal standing in the current zone.
+#[derive(Clone, Debug)]
+pub struct TownPortal {
+    pub pos: Vec3,
+    pub dest_layout: String,
+    pub dest_pos: Option<Vec3>,
+    pub label_en: String,
+    pub label_zh: String,
+}
+
 /// Top-level runtime simulation container.
 pub struct GameWorld {
     pub scene: WorldScene,
     pub collision: CollisionWorld,
     pub entities: Vec<Entity>,
     pub projectiles: Vec<Projectile>,
+    pub telegraphs: Vec<AoETelegraph>,
     pub ground_loot: Vec<GroundLoot>,
+    pub town_portal: Option<TownPortal>,
+    /// Remembered `(field_layout, field_pos)` when player warped into town via Town Portal.
+    pub town_portal_return: Option<(String, Vec3)>,
     pub player_id: Option<u32>,
     pub pet_id: Option<u32>,
     pub camera: ArpgCamera,
@@ -226,6 +254,11 @@ pub struct GameWorld {
     pub showcase_mode: bool,
     pub time: f32,
     pub warp_cooldown: f32,
+    /// 3-hit melee combo index (`0`, `1`, `2` = cleave finisher) + idle reset timer.
+    pub combo_step: u8,
+    pub combo_reset_timer: f32,
+    /// Brief tactile impact hitstop (`~0.04s`) on crits, finishers, and boss kills.
+    pub hitstop_timer: f32,
     pub move_target: Option<Vec3>,
     pub move_path: Vec<Vec3>,
     pub next_entity_id: u32,
@@ -244,7 +277,10 @@ impl GameWorld {
             collision: CollisionWorld::new(4.0),
             entities: Vec::new(),
             projectiles: Vec::new(),
+            telegraphs: Vec::new(),
             ground_loot: Vec::new(),
+            town_portal: None,
+            town_portal_return: None,
             player_id: None,
             pet_id: None,
             camera: ArpgCamera::default(),
@@ -265,6 +301,9 @@ impl GameWorld {
             showcase_mode: false,
             time: 0.0,
             warp_cooldown: 2.0,
+            combo_step: 0,
+            combo_reset_timer: 0.0,
+            hitstop_timer: 0.0,
             move_target: None,
             move_path: Vec::new(),
             next_entity_id: 1,
@@ -292,6 +331,12 @@ impl GameWorld {
             self.projectiles.push(pr);
         }
         id
+    }
+
+    pub fn spawn_telegraph(&mut self, tg: AoETelegraph) {
+        if self.telegraphs.len() < 24 {
+            self.telegraphs.push(tg);
+        }
     }
 
     pub fn spawn_ground_loot(&mut self, pos: Vec3, item: Option<ItemInstance>, gold: u32) -> u64 {
