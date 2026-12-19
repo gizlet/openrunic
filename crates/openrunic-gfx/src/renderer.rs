@@ -178,6 +178,16 @@ struct PreparedDraw {
     uniform: WorldDrawUniforms,
 }
 
+struct ShadowCasterDraw {
+    alpha_test: bool,
+    vbo: BufferId,
+    ibo: BufferId,
+    index_type: IndexType,
+    index_count: u32,
+    tex: TextureId,
+    uniform: WorldDrawUniforms,
+}
+
 struct ScaledTarget {
     rt: RenderTargetId,
     width: u32,
@@ -194,12 +204,16 @@ pub struct Renderer {
     texture_evict_gen: u64,
     shaders: Vec<ShaderId>,
     world_pipes: HashMap<PipelineKey, PipelineId>,
+    pipe_shadow_map_opaque: PipelineId,
+    pipe_shadow_map_alpha: PipelineId,
     pipe_sky: PipelineId,
     pipe_shadow: PipelineId,
     pipe_part_alpha: PipelineId,
     pipe_part_add: PipelineId,
     pipe_hud: PipelineId,
     pipe_blit: PipelineId,
+    shadow_rt: RenderTargetId,
+    shadow_res: u32,
     white_tex: TextureId,
     particle_tex: TextureId,
     font_atlas: FontAtlas,
@@ -235,6 +249,7 @@ pub struct Renderer {
     scratch_padd_v: Vec<QuadVertex>,
     scratch_padd_i: Vec<u32>,
     scratch_draws: Vec<PreparedDraw>,
+    scratch_shadow_draws: Vec<ShadowCasterDraw>,
     default_mat: SceneMaterial,
 }
 
@@ -258,6 +273,8 @@ impl Renderer {
         } else {
             &shader::WORLD_DESKTOP_ALPHA
         })?;
+        let sh_shadow_map_opaque = gpu.create_shader(&shader::SHADOW_MAP_OPAQUE)?;
+        let sh_shadow_map_alpha = gpu.create_shader(&shader::SHADOW_MAP_ALPHA)?;
         let sh_shadow = gpu.create_shader(&shader::SHADOW)?;
         let sh_part = gpu.create_shader(&shader::PARTICLE)?;
         let sh_sky = gpu.create_shader(&shader::SKY)?;
@@ -321,6 +338,45 @@ impl Renderer {
                 world_pipes.insert(PipelineKey { bucket, cull }, pid);
             }
         }
+
+        let pipe_shadow_map_opaque = gpu.create_pipeline(&PipelineDesc {
+            shader: sh_shadow_map_opaque,
+            vertex_buffers: WORLD_VERTEX_LAYOUT,
+            cull: CullMode::None,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_WRITE,
+            blend: None,
+            polygon_offset: Some(PolygonOffset {
+                factor: 1.5,
+                units: 2.0,
+            }),
+            has_depth_attachment: true,
+            label: "shadow_map_opaque",
+            ..Default::default()
+        })?;
+        let pipe_shadow_map_alpha = gpu.create_pipeline(&PipelineDesc {
+            shader: sh_shadow_map_alpha,
+            vertex_buffers: WORLD_VERTEX_LAYOUT,
+            cull: CullMode::None,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_WRITE,
+            blend: None,
+            polygon_offset: Some(PolygonOffset {
+                factor: 1.5,
+                units: 2.0,
+            }),
+            has_depth_attachment: true,
+            label: "shadow_map_alpha",
+            ..Default::default()
+        })?;
+        let shadow_res = if handheld { 512u32 } else { 1024u32 };
+        let shadow_rt = gpu.create_render_target(&RenderTargetDesc {
+            width: shadow_res,
+            height: shadow_res,
+            with_depth: true,
+            sampler: SamplerDesc::nearest_clamp(),
+            label: "sun_shadow_rt",
+        })?;
 
         let pipe_sky = gpu.create_pipeline(&PipelineDesc {
             shader: sh_sky,
@@ -474,7 +530,8 @@ impl Renderer {
         let hud_vbo = mk_stream(gpu, BufferKind::Vertex, 262144, "hud_vbo")?;
         let hud_ibo = mk_stream(gpu, BufferKind::Index, 131072, "hud_ibo")?;
 
-        let base_vram_bytes = font_bytes + 64 * 64 * 4 + 4;
+        let shadow_rt_bytes = (shadow_res * shadow_res * 6) as usize;
+        let base_vram_bytes = font_bytes + 64 * 64 * 4 + 4 + shadow_rt_bytes;
         Ok(Self {
             cfg,
             handheld,
@@ -484,15 +541,27 @@ impl Renderer {
             base_vram_bytes,
             texture_evict_gen: 0,
             shaders: vec![
-                sh_opaque, sh_alpha, sh_shadow, sh_part, sh_sky, sh_hud, sh_blit,
+                sh_opaque,
+                sh_alpha,
+                sh_shadow_map_opaque,
+                sh_shadow_map_alpha,
+                sh_shadow,
+                sh_part,
+                sh_sky,
+                sh_hud,
+                sh_blit,
             ],
             world_pipes,
+            pipe_shadow_map_opaque,
+            pipe_shadow_map_alpha,
             pipe_sky,
             pipe_shadow,
             pipe_part_alpha,
             pipe_part_add,
             pipe_hud,
             pipe_blit,
+            shadow_rt,
+            shadow_res,
             white_tex,
             particle_tex,
             font_atlas,
@@ -528,6 +597,7 @@ impl Renderer {
             scratch_padd_v: Vec::new(),
             scratch_padd_i: Vec::new(),
             scratch_draws: Vec::new(),
+            scratch_shadow_draws: Vec::new(),
             default_mat: SceneMaterial::default(),
         })
     }
@@ -957,16 +1027,14 @@ impl Renderer {
         };
 
         // Try pre-packed ETC2 first, then VFS (DDS/PNG/TGA).
+        // Keep characters, armor, weapons, bosses, NPCs, pets, and UI in crisp 32-bit Rgba8.
+        let compact = self.cfg.compact_textures && !is_crisp_rgba8_texture(&resolved_key);
         if let Some(pk) = pack {
             if let Ok(etc2) = pk.read_texture(&resolved_key) {
                 let has_alpha = etc2.format.has_alpha();
-                if let Ok((id, bytes)) = upload_etc2_texture(
-                    gpu,
-                    &etc2,
-                    sampler,
-                    self.cfg.compact_textures,
-                    &resolved_key,
-                ) {
+                if let Ok((id, bytes)) =
+                    upload_etc2_texture(gpu, &etc2, sampler, compact, &resolved_key)
+                {
                     self.vram_bytes += bytes;
                     self.textures.insert(
                         resolved_key,
@@ -988,13 +1056,9 @@ impl Renderer {
                 {
                     let has_alpha = decoded.has_alpha
                         && decoded.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 248);
-                    if let Ok((id, bytes)) = upload_decoded_texture(
-                        gpu,
-                        &decoded,
-                        sampler,
-                        self.cfg.compact_textures,
-                        &resolved_key,
-                    ) {
+                    if let Ok((id, bytes)) =
+                        upload_decoded_texture(gpu, &decoded, sampler, compact, &resolved_key)
+                    {
                         self.vram_bytes += bytes;
                         self.textures.insert(
                             resolved_key,
@@ -1155,12 +1219,28 @@ impl Renderer {
             if is_mod {
                 0.0
             } else {
-                mat.rim_strength.max(0.32)
+                mat.rim_strength.max(0.38)
             }
         } else if is_mod {
             0.0
         } else {
             mat.rim_strength
+        };
+        let specular = if is_mod || mat.unlit {
+            [0.0; 4]
+        } else if mat.shininess > 0.5
+            && mat.specular[0].max(mat.specular[1]).max(mat.specular[2]) > 0.01
+        {
+            [
+                mat.specular[0].min(0.55),
+                mat.specular[1].min(0.55),
+                mat.specular[2].min(0.55),
+                mat.shininess.clamp(6.0, 96.0),
+            ]
+        } else if is_entity {
+            [0.24, 0.24, 0.28, 24.0]
+        } else {
+            [0.0; 4]
         };
         let is_null_placeholder = mat.texture.as_deref().is_some_and(|t| {
             let base = t
@@ -1199,6 +1279,7 @@ impl Renderer {
                 },
                 // w = 1.0 signals identity model matrix for the handheld vertex fast path.
                 uv_scroll: [0.0, 0.0, 0.0, if is_entity { 0.0 } else { 1.0 }],
+                specular,
             },
             scroll_anim: mat.scroll_anim,
             has_scroll,
@@ -1461,6 +1542,14 @@ impl Renderer {
             light_col_int[i] = [l.color[0], l.color[1], l.color[2], l.intensity];
         }
         let env = &world.scene.env;
+        let origin_top_left = if gpu.caps().origin_top_left { 1.0 } else { 0.0 };
+        let shadow_half_ext = if self.handheld { 15.0f32 } else { 22.0f32 };
+        let shadow_focus = player_focus.unwrap_or(world.camera.target);
+        let light_vp =
+            compute_sun_light_vp(env.sun_dir, shadow_focus, shadow_half_ext, self.shadow_res);
+        let shadow_vp_u = ViewProjUniforms {
+            view_proj: light_vp.to_cols_array(),
+        };
         let frame_u = WorldFrameUniforms {
             view_proj: vp.to_cols_array(),
             cam_pos: [cam_eye.x, cam_eye.y, cam_eye.z, 1.0],
@@ -1484,6 +1573,13 @@ impl Renderer {
             light_rel_rad,
             light_col_int,
             occlude_rel_rad,
+            light_vp: light_vp.to_cols_array(),
+            shadow_params: [
+                1.0 / self.shadow_res as f32,
+                if self.handheld { 0.0016 } else { 0.0012 },
+                0.62,
+                origin_top_left,
+            ],
         };
         let sky_u = SkyUniforms {
             sky_top: [env.sky_top[0], env.sky_top[1], env.sky_top[2], 1.0],
@@ -1501,29 +1597,41 @@ impl Renderer {
 
         // 2. Prepare draws & perform ALL GPU buffer/texture uploads strictly BEFORE begin_pass!
         self.scratch_draws.clear();
+        self.scratch_shadow_draws.clear();
         let time = world.time;
         let mut culled_batches = 0usize;
         let detail_dist = world.camera.distance + if self.handheld { 12.0 } else { 18.0 };
         let shadow_decal_dist = world.camera.distance + 20.0;
+        let shadow_pad = shadow_half_ext + 4.0;
 
         for batch in &world.scene.static_batches {
-            if !frustum.intersects_aabb(&batch.bounds) {
+            let in_frustum = frustum.intersects_aabb(&batch.bounds);
+            let in_shadow_box = !batch.is_shadow_decal
+                && batch.bounds.min.x <= shadow_focus.x + shadow_pad
+                && batch.bounds.max.x >= shadow_focus.x - shadow_pad
+                && batch.bounds.min.z <= shadow_focus.z + shadow_pad
+                && batch.bounds.max.z >= shadow_focus.z - shadow_pad
+                && batch.bounds.max.y >= shadow_focus.y - 8.0;
+            if !in_frustum && !in_shadow_box {
                 continue;
             }
             let bcenter = batch.bounds.center();
             let dist = bcenter.distance(cam_eye);
-            if self.handheld {
+            let mut draw_main = in_frustum;
+            if draw_main && self.handheld {
                 if batch.is_shadow_decal && dist > shadow_decal_dist - 10.0 {
                     culled_batches += 1;
-                    continue;
-                }
-                if dist > detail_dist {
+                    draw_main = false;
+                } else if dist > detail_dist {
                     let rad = batch.bounds.radius();
                     if rad < dist * 0.032 {
                         culled_batches += 1;
-                        continue;
+                        draw_main = false;
                     }
                 }
+            }
+            if !draw_main && !in_shadow_box {
+                continue;
             }
             let (vbo, ibo, index_type, ic) = self.ensure_static_batch(gpu, batch)?;
             if ic == 0 {
@@ -1559,6 +1667,26 @@ impl Renderer {
                 && !batch.has_vertex_alpha
             {
                 key.bucket = MaterialBucket::Opaque;
+            }
+            // Enqueue nearby solid static batches as real-time sun shadow casters.
+            if in_shadow_box
+                && matches!(
+                    key.bucket,
+                    MaterialBucket::Opaque | MaterialBucket::AlphaTest
+                )
+            {
+                self.scratch_shadow_draws.push(ShadowCasterDraw {
+                    alpha_test: key.bucket == MaterialBucket::AlphaTest,
+                    vbo,
+                    ibo,
+                    index_type,
+                    index_count: ic,
+                    tex: cached.tex,
+                    uniform,
+                });
+            }
+            if !draw_main {
+                continue;
             }
             if self.handheld
                 && key.bucket == MaterialBucket::AlphaBlend
@@ -1621,6 +1749,8 @@ impl Renderer {
             }
             let is_player = world.player_id == Some(ent.id);
             let ent_dist = ent.transform.position.distance(cam_eye);
+            let ent_casts_shadow =
+                ent.transform.position.distance(shadow_focus) <= shadow_half_ext + 4.0;
             let has_any_skinned = mesh.submeshes.iter().any(|s| s.has_skinning);
             let pose_hz: f32 = if is_player {
                 if self.handheld {
@@ -1738,6 +1868,22 @@ impl Renderer {
                     uniform.uv_scroll[0] = (cached.scroll_anim[0] * time).fract();
                     uniform.uv_scroll[1] = (cached.scroll_anim[1] * time).fract();
                 }
+                if ent_casts_shadow
+                    && matches!(
+                        cached.key.bucket,
+                        MaterialBucket::Opaque | MaterialBucket::AlphaTest
+                    )
+                {
+                    self.scratch_shadow_draws.push(ShadowCasterDraw {
+                        alpha_test: cached.key.bucket == MaterialBucket::AlphaTest,
+                        vbo,
+                        ibo,
+                        index_type,
+                        index_count: ic,
+                        tex: cached.tex,
+                        uniform,
+                    });
+                }
                 self.scratch_draws.push(PreparedDraw {
                     key: cached.key,
                     dist_bucket: (ent_dist / 10.0).clamp(0.0, 255.0) as u8,
@@ -1821,6 +1967,22 @@ impl Renderer {
                             uniform.emissive[1] += flash * 0.45;
                             uniform.emissive[2] += flash * 0.35;
                         }
+                        if ent_casts_shadow
+                            && matches!(
+                                cached.key.bucket,
+                                MaterialBucket::Opaque | MaterialBucket::AlphaTest
+                            )
+                        {
+                            self.scratch_shadow_draws.push(ShadowCasterDraw {
+                                alpha_test: cached.key.bucket == MaterialBucket::AlphaTest,
+                                vbo,
+                                ibo,
+                                index_type,
+                                index_count: ic,
+                                tex: cached.tex,
+                                uniform,
+                            });
+                        }
                         self.scratch_draws.push(PreparedDraw {
                             key: cached.key,
                             dist_bucket: (ent_dist / 10.0).clamp(0.0, 255.0) as u8,
@@ -1886,6 +2048,22 @@ impl Renderer {
                                 uniform.uv_scroll[0] = (cached.scroll_anim[0] * time).fract();
                                 uniform.uv_scroll[1] = (cached.scroll_anim[1] * time).fract();
                             }
+                            if ent_casts_shadow
+                                && matches!(
+                                    cached.key.bucket,
+                                    MaterialBucket::Opaque | MaterialBucket::AlphaTest
+                                )
+                            {
+                                self.scratch_shadow_draws.push(ShadowCasterDraw {
+                                    alpha_test: cached.key.bucket == MaterialBucket::AlphaTest,
+                                    vbo,
+                                    ibo,
+                                    index_type,
+                                    index_count: ic,
+                                    tex: cached.tex,
+                                    uniform,
+                                });
+                            }
                             self.scratch_draws.push(PreparedDraw {
                                 key: cached.key,
                                 dist_bucket: (ent_dist / 10.0).clamp(0.0, 255.0) as u8,
@@ -1933,7 +2111,7 @@ impl Renderer {
             } + 0.03;
             let cx = ent.transform.position.x;
             let cz = ent.transform.position.z;
-            let col = [0.02, 0.02, 0.06, if ent.is_alive() { 0.62 } else { 0.32 }];
+            let col = [0.02, 0.02, 0.06, if ent.is_alive() { 0.28 } else { 0.16 }];
             let b = self.scratch_shadow_v.len() as u32;
             self.scratch_shadow_v.push(QuadVertex {
                 pos: [cx - r, gy, cz - r],
@@ -2063,6 +2241,9 @@ impl Renderer {
         if show_hud {
             draw_calls += 1;
         }
+        // Sort shadow casters (opaque first, then alpha-test by texture) to minimize pipeline churn.
+        self.scratch_shadow_draws
+            .sort_unstable_by_key(|d| (d.alpha_test, d.tex.raw(), d.vbo.raw()));
         // Sort by (bucket, coarse front-to-back distance, cull, texture, vbo) for Early-Z + low churn.
         self.scratch_draws.sort_unstable_by_key(|d| {
             (
@@ -2134,10 +2315,20 @@ impl Renderer {
             screen: [w as f32, h as f32, 0.0, 0.0],
         };
 
-        // 3. Submit render passes (single tile-friendly pass when render_scale == 1.0)
+        // 3. Submit directional sun shadow pass first, then main scene pass.
+        {
+            let mut pass = gpu.begin_pass(
+                Some(self.shadow_rt),
+                PassAction::clear([1.0, 1.0, 1.0, 1.0]),
+            );
+            pass.set_viewport(0, 0, self.shadow_res as i32, self.shadow_res as i32);
+            pass.set_scissor(0, 0, self.shadow_res as i32, self.shadow_res as i32);
+            self.record_shadow_pass(&mut pass, &shadow_vp_u);
+        }
+        let shadow_tex = gpu.render_target_texture(self.shadow_rt);
+
         let scale = self.cfg.render_scale.clamp(0.5, 1.0);
         let clear_col = [env.fog_color[0], env.fog_color[1], env.fog_color[2], 1.0];
-        let origin_top_left = if gpu.caps().origin_top_left { 1.0 } else { 0.0 };
 
         let draw_sky =
             !self.handheld || world.camera.free_cam || world.camera.pitch < 30.0f32.to_radians();
@@ -2149,7 +2340,7 @@ impl Renderer {
                 let mut pass = gpu.begin_pass(Some(srt), PassAction::clear(clear_col));
                 pass.set_viewport(0, 0, sw as i32, sh as i32);
                 pass.set_scissor(0, 0, sw as i32, sh as i32);
-                self.record_scene_pass(&mut pass, draw_sky, &sky_u, &frame_u, &vp_u);
+                self.record_scene_pass(&mut pass, draw_sky, &sky_u, &frame_u, &vp_u, shadow_tex);
             }
             let srt_tex = gpu.render_target_texture(srt);
             let blit_u = BlitUniforms {
@@ -2174,7 +2365,7 @@ impl Renderer {
             let mut pass = gpu.begin_pass(target, PassAction::clear(clear_col));
             pass.set_viewport(0, 0, w as i32, h as i32);
             pass.set_scissor(0, 0, w as i32, h as i32);
-            self.record_scene_pass(&mut pass, draw_sky, &sky_u, &frame_u, &vp_u);
+            self.record_scene_pass(&mut pass, draw_sky, &sky_u, &frame_u, &vp_u, shadow_tex);
             if draw_overlay {
                 self.record_hud(&mut pass, &hud_u);
             }
@@ -2184,6 +2375,31 @@ impl Renderer {
         Ok(stats)
     }
 
+    fn record_shadow_pass(&self, pass: &mut Pass<'_>, shadow_vp_u: &ViewProjUniforms) {
+        let mut active_pipe: Option<PipelineId> = None;
+        for d in &self.scratch_shadow_draws {
+            let pid = if d.alpha_test {
+                self.pipe_shadow_map_alpha
+            } else {
+                self.pipe_shadow_map_opaque
+            };
+            if active_pipe != Some(pid) {
+                pass.set_pipeline(pid);
+                pass.set_uniform(0, shadow_vp_u);
+                active_pipe = Some(pid);
+            }
+            pass.set_uniform(1, &d.uniform);
+            let tex = if d.alpha_test { d.tex } else { self.white_tex };
+            pass.set_bindings(&Bindings {
+                vertex_buffers: &[d.vbo],
+                index_buffer: Some((d.ibo, d.index_type, 0)),
+                textures: &[tex],
+                ..Default::default()
+            });
+            pass.draw_indexed(0, d.index_count, 1);
+        }
+    }
+
     fn record_scene_pass(
         &self,
         pass: &mut Pass<'_>,
@@ -2191,6 +2407,7 @@ impl Renderer {
         sky_u: &SkyUniforms,
         frame_u: &WorldFrameUniforms,
         vp_u: &ViewProjUniforms,
+        shadow_tex: TextureId,
     ) {
         // Sky backdrop (skipped on steep isometric handheld views where `clear_col == fog_color`).
         if draw_sky {
@@ -2206,7 +2423,7 @@ impl Renderer {
             .partition_point(|d| (d.key.bucket as u8) <= (MaterialBucket::AlphaTest as u8));
 
         // Opaque & alpha-test world geometry
-        self.draw_sorted_slice(pass, &self.scratch_draws[..split], frame_u);
+        self.draw_sorted_slice(pass, &self.scratch_draws[..split], frame_u, shadow_tex);
 
         // Projected blob shadows
         if !self.scratch_shadow_i.is_empty() {
@@ -2221,7 +2438,7 @@ impl Renderer {
         }
 
         // Multiplicative decals (e.g. baked shadow meshes), alpha-blend & additive world geometry
-        self.draw_sorted_slice(pass, &self.scratch_draws[split..], frame_u);
+        self.draw_sorted_slice(pass, &self.scratch_draws[split..], frame_u, shadow_tex);
 
         // Particles (alpha, then additive)
         if !self.scratch_pa_i.is_empty() {
@@ -2253,6 +2470,7 @@ impl Renderer {
         pass: &mut Pass<'_>,
         draws: &[PreparedDraw],
         frame_u: &WorldFrameUniforms,
+        shadow_tex: TextureId,
     ) {
         let mut active_pipe: Option<PipelineId> = None;
         for d in draws {
@@ -2266,7 +2484,7 @@ impl Renderer {
             pass.set_bindings(&Bindings {
                 vertex_buffers: &[d.vbo],
                 index_buffer: Some((d.ibo, d.index_type, 0)),
-                textures: &[d.tex],
+                textures: &[d.tex, shadow_tex],
                 ..Default::default()
             });
             pass.draw_indexed(0, d.index_count, 1);
@@ -2394,6 +2612,7 @@ impl Renderer {
         ] {
             gpu.destroy_buffer(b);
         }
+        gpu.destroy_render_target(self.shadow_rt);
         if let Some(rt) = self.scene_rt {
             gpu.destroy_render_target(rt.rt);
         }
@@ -2407,6 +2626,8 @@ impl Renderer {
             gpu.destroy_pipeline(p);
         }
         for p in [
+            self.pipe_shadow_map_opaque,
+            self.pipe_shadow_map_alpha,
             self.pipe_sky,
             self.pipe_shadow,
             self.pipe_part_alpha,
@@ -2420,6 +2641,41 @@ impl Renderer {
             gpu.destroy_shader(s);
         }
     }
+}
+
+/// Build a texel-snapped directional sun orthographic view-projection matrix (`z ∈ [0, 1]`).
+fn compute_sun_light_vp(sun_dir: Vec3, focus: Vec3, half_ext: f32, shadow_res: u32) -> Mat4 {
+    let mut ldir = sun_dir.normalize_or(Vec3::new(0.45, 0.78, 0.42).normalize_or(Vec3::Y));
+    if ldir.y < 0.34 {
+        ldir = Vec3::new(ldir.x, 0.56, ldir.z).normalize_or(Vec3::Y);
+    }
+    let up_hint = if ldir.y.abs() > 0.96 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let view = Mat4::look_at_rh(focus + ldir * 42.0, focus, up_hint);
+    let texel = (half_ext * 2.0) / (shadow_res.max(1) as f32);
+    let origin_ls = view.transform_point(Vec3::ZERO);
+    let snap_x = (origin_ls.x / texel).round() * texel - origin_ls.x;
+    let snap_y = (origin_ls.y / texel).round() * texel - origin_ls.y;
+    let mut proj = Mat4::orthographic_rh_zo(-half_ext, half_ext, -half_ext, half_ext, 1.0, 90.0);
+    proj.cols[3][0] += snap_x / half_ext;
+    proj.cols[3][1] += snap_y / half_ext;
+    proj.mul_mat4(&view)
+}
+
+/// Keep characters, armor, weapons, bosses, NPCs, pets, and UI in crisp 32-bit `Rgba8`
+/// instead of `Rgb565` compaction so faces and painted gear never suffer 5-6-5 color banding.
+fn is_crisp_rgba8_texture(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.contains("/models/pcs/")
+        || p.contains("/wardrobe/")
+        || p.contains("/models/bosses/")
+        || p.contains("/models/pets/")
+        || p.contains("/models/weapons/")
+        || p.contains("/models/npcs/")
+        || p.contains("/ui/")
 }
 
 /// Slab test checking whether line segment `a..=b` passes through `aabb` inflated by `pad`.

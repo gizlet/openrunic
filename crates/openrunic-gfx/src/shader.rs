@@ -54,17 +54,23 @@ pub struct WorldFrameUniforms {
     pub light_col_int: [[f32; 4]; MAX_POINT_LIGHTS],
     /// `(player_world - cam_pos).xyz + cutout cylinder radius` (`w <= 0` disables).
     pub occlude_rel_rad: [f32; 4],
+    /// Directional sun shadow map matrix (world -> shadow clip, z in `[0, 1]`).
+    pub light_vp: [f32; 16],
+    /// `(inv_shadow_res, base_bias, shadow_strength, origin_top_left)`
+    pub shadow_params: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WorldDrawUniforms {
     pub model: [f32; 16],
-    /// `(alpha_ref, unlit, rim_strength, 0.0)`
+    /// `(alpha_ref, unlit, rim_strength, fog_mode)`
     pub params: [f32; 4],
     pub tint: [f32; 4],
     pub emissive: [f32; 4],
     pub uv_scroll: [f32; 4],
+    /// `(spec_r, spec_g, spec_b, shininess)`
+    pub specular: [f32; 4],
 }
 
 #[repr(C)]
@@ -200,8 +206,8 @@ mod tests {
         assert_eq!(size_of::<ViewProjUniforms>(), 64);
         assert_eq!(
             size_of::<WorldFrameUniforms>(),
-            64 + 8 * 16 + 2 * MAX_POINT_LIGHTS * 16 + 16
+            64 + 8 * 16 + 2 * MAX_POINT_LIGHTS * 16 + 16 + 64 + 16
         );
-        assert_eq!(size_of::<WorldDrawUniforms>(), 64 + 4 * 16);
+        assert_eq!(size_of::<WorldDrawUniforms>(), 64 + 5 * 16);
     }
 }

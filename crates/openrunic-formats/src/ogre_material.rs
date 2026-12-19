@@ -52,6 +52,8 @@ pub struct MaterialPass {
     pub lighting: bool,
     pub ambient: [f32; 4],
     pub diffuse: [f32; 4],
+    pub specular: [f32; 3],
+    pub shininess: f32,
     pub emissive: [f32; 3],
     pub scroll_anim: [f32; 2],
     /// True when the material explicitly reads per-vertex diffuse/ambient/emissive color
@@ -77,6 +79,8 @@ impl Default for MaterialPass {
             lighting: true,
             ambient: [1.0; 4],
             diffuse: [1.0; 4],
+            specular: [0.0; 3],
+            shininess: 0.0,
             emissive: [0.0; 3],
             scroll_anim: [0.0; 2],
             vertex_colour: false,
@@ -246,6 +250,10 @@ impl MaterialLibrary {
                 p.lighting = dp.lighting;
                 p.ambient = dp.ambient;
                 p.diffuse = dp.diffuse;
+                if dp.shininess > 0.0 {
+                    p.specular = dp.specular;
+                    p.shininess = dp.shininess;
+                }
                 p.emissive = dp.emissive;
                 p.scroll_anim = dp.scroll_anim;
                 if dp.vertex_colour {
@@ -433,6 +441,27 @@ fn parse_material_body(
                     mat.pass.diffuse = c;
                 }
             }
+            (Scope::Pass, "specular") if tokens.len() >= 4 => {
+                // OGRE syntax: `specular <r> <g> <b> [a] <shininess>`
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    tokens[1].parse::<f32>(),
+                    tokens[2].parse::<f32>(),
+                    tokens[3].parse::<f32>(),
+                ) {
+                    let shininess = if tokens.len() >= 6 {
+                        tokens[5].parse::<f32>().unwrap_or(16.0)
+                    } else if tokens.len() >= 5 {
+                        tokens[4].parse::<f32>().unwrap_or(16.0)
+                    } else {
+                        16.0
+                    };
+                    if r.max(g).max(b) > 0.01 && shininess > 0.5 {
+                        mat.pass.specular =
+                            [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+                        mat.pass.shininess = shininess.clamp(2.0, 128.0);
+                    }
+                }
+            }
             (Scope::Pass, "emissive") => {
                 if tokens.get(1).is_some_and(|t| is_vertex_colour_tok(t)) {
                     mat.pass.vertex_colour = true;
@@ -552,6 +581,7 @@ abstract material BaseUnit
             alpha_rejection greater_equal 128
             cull_hardware none
             diffuse 0.9 0.8 0.7 1.0
+            specular 0.45 0.40 0.35 1.0 32.0
             vertex_program_ref Ogre/SkinVS
             {
                 param_named_auto wvp worldviewproj_matrix
@@ -581,6 +611,8 @@ material HeroWarrior : BaseUnit
         assert_eq!(hero.pass.address_u, AddressMode::Clamp);
         assert_eq!(hero.pass.scroll_anim, [0.5, -0.25]);
         assert!(!hero.pass.vertex_colour);
+        assert!((hero.pass.specular[0] - 0.45).abs() < 1e-4);
+        assert!((hero.pass.shininess - 32.0).abs() < 1e-4);
 
         lib.parse_script(
             r#"

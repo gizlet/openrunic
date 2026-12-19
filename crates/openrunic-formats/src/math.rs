@@ -658,6 +658,34 @@ impl Mat4 {
         }
     }
 
+    /// Right-handed orthographic projection mapping `x ∈ [left, right]`, `y ∈ [bottom, top]`
+    /// to `[-1, 1]` and view-space depth `z ∈ [-near, -far]` to `[0, 1]` (zero-to-one).
+    pub fn orthographic_rh_zo(
+        left: f32,
+        right: f32,
+        bottom: f32,
+        top: f32,
+        near: f32,
+        far: f32,
+    ) -> Self {
+        let rml = (right - left).max(1e-6);
+        let tmb = (top - bottom).max(1e-6);
+        let fmn = (far - near).max(1e-6);
+        Self {
+            cols: [
+                [2.0 / rml, 0.0, 0.0, 0.0],
+                [0.0, 2.0 / tmb, 0.0, 0.0],
+                [0.0, 0.0, -1.0 / fmn, 0.0],
+                [
+                    -(right + left) / rml,
+                    -(top + bottom) / tmb,
+                    -near / fmn,
+                    1.0,
+                ],
+            ],
+        }
+    }
+
     #[inline]
     pub fn mul_mat4(&self, rhs: &Self) -> Self {
         let a = &self.cols;
@@ -1142,6 +1170,16 @@ mod tests {
         let far = p.mul_vec4(Vec4::new(0.0, 0.0, -100.0, 1.0));
         assert!((near.z / near.w - 0.0).abs() < 1e-5);
         assert!((far.z / far.w - 1.0).abs() < 1e-5);
+
+        let o = Mat4::orthographic_rh_zo(-10.0, 10.0, -10.0, 10.0, 1.0, 81.0);
+        let o_near = o.mul_vec4(Vec4::new(-10.0, 10.0, -1.0, 1.0));
+        let o_mid = o.mul_vec4(Vec4::new(0.0, 0.0, -41.0, 1.0));
+        let o_far = o.mul_vec4(Vec4::new(10.0, -10.0, -81.0, 1.0));
+        assert!((o_near.x + 1.0).abs() < 1e-5 && (o_near.y - 1.0).abs() < 1e-5);
+        assert!((o_near.z - 0.0).abs() < 1e-5 && (o_near.w - 1.0).abs() < 1e-5);
+        assert!((o_mid.z - 0.5).abs() < 1e-5);
+        assert!((o_far.x - 1.0).abs() < 1e-5 && (o_far.y + 1.0).abs() < 1e-5);
+        assert!((o_far.z - 1.0).abs() < 1e-5);
     }
 
     #[test]
