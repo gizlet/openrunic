@@ -11,6 +11,7 @@ pub mod demo_scene;
 pub mod entity;
 pub mod fog;
 pub mod gameplay;
+pub mod items;
 pub mod logic;
 pub mod particles;
 pub mod quest;
@@ -30,6 +31,11 @@ pub use entity::{
 };
 pub use fog::FogOfWar;
 pub use gameplay::{InteractTarget, SimEvent, SimInput};
+pub use items::{
+    pick_loot_slot_tag, roll_loot_item, roll_random_affix, DerivedStats, EquipSlot, GroundLoot,
+    ItemInstance, ItemKind, PlayerInventory, Rarity, RolledAffix, StatKind, ALL_EQUIP_SLOTS,
+    MAX_BAG_SLOTS,
+};
 pub use logic::{Affix, LogicGroup, LogicRuntime, LogicWire, SkillEvent, Timeline, TriggerBox};
 pub use particles::{Particle, ParticleEmitter, ParticleSystem};
 pub use quest::{QuestLog, QuestObjective, QuestState, TutorialTip};
@@ -192,6 +198,7 @@ pub struct GameWorld {
     pub collision: CollisionWorld,
     pub entities: Vec<Entity>,
     pub projectiles: Vec<Projectile>,
+    pub ground_loot: Vec<GroundLoot>,
     pub player_id: Option<u32>,
     pub pet_id: Option<u32>,
     pub camera: ArpgCamera,
@@ -203,6 +210,8 @@ pub struct GameWorld {
     pub skeletons: HashMap<String, OgreSkeleton>,
     pub floating_texts: Vec<FloatingText>,
     pub profile: PlayerProfile,
+    pub inventory: PlayerInventory,
+    pub derived: DerivedStats,
     pub quests: QuestLog,
     pub showcase_mode: bool,
     pub time: f32,
@@ -225,6 +234,7 @@ impl GameWorld {
             collision: CollisionWorld::new(4.0),
             entities: Vec::new(),
             projectiles: Vec::new(),
+            ground_loot: Vec::new(),
             player_id: None,
             pet_id: None,
             camera: ArpgCamera::default(),
@@ -236,6 +246,8 @@ impl GameWorld {
             skeletons: HashMap::new(),
             floating_texts: Vec::new(),
             profile: PlayerProfile::default(),
+            inventory: PlayerInventory::default(),
+            derived: DerivedStats::default(),
             quests: QuestLog::default(),
             showcase_mode: false,
             time: 0.0,
@@ -267,6 +279,77 @@ impl GameWorld {
             self.projectiles.push(pr);
         }
         id
+    }
+
+    pub fn spawn_ground_loot(&mut self, pos: Vec3, item: Option<ItemInstance>, gold: u32) -> u64 {
+        let id = self.next_entity_id as u64 | ((self.ground_loot.len() as u64) << 32);
+        self.next_entity_id += 1;
+        let (label, color) = if let Some(ref it) = item {
+            (it.display_name(false), it.rarity.color())
+        } else {
+            (format!("{gold} Gold"), [1.0, 0.86, 0.34, 1.0])
+        };
+        if self.ground_loot.len() >= 64 {
+            self.ground_loot.remove(0);
+        }
+        self.ground_loot.push(GroundLoot {
+            id,
+            pos,
+            item,
+            gold,
+            label,
+            color,
+            age: 0.0,
+        });
+        id
+    }
+
+    pub fn recompute_player_stats(
+        &mut self,
+        base_hp: f32,
+        base_mp: f32,
+        base_dmg: f32,
+        base_spd: f32,
+    ) {
+        let lv_bonus = self.profile.level.saturating_sub(1) as f32;
+        let d = self.inventory.compute_stats(
+            self.profile.strength,
+            self.profile.dexterity,
+            self.profile.focus,
+            self.profile.vitality,
+            base_hp + lv_bonus * 16.0,
+            base_mp + lv_bonus * 6.0,
+            base_dmg + lv_bonus * 2.5,
+            base_spd,
+        );
+        if let Some(mh) = self.inventory.get_equipped(EquipSlot::MainHand) {
+            self.profile.weapon_name = mh.name.clone();
+        }
+        let max_hp = d.max_hp;
+        let max_mp = d.max_mp;
+        let avg_dmg = (d.min_dmg + d.max_dmg) * 0.5;
+        let spd = d.move_speed;
+        self.derived = d;
+        if let Some(p) = self.player_mut() {
+            let hp_ratio = if p.max_hp > 0.01 {
+                (p.hp / p.max_hp).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let mp_ratio = if p.max_mp > 0.01 {
+                (p.mp / p.max_mp).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            p.max_hp = max_hp.max(1.0);
+            if p.hp > 0.0 {
+                p.hp = (p.max_hp * hp_ratio).clamp(1.0, p.max_hp);
+            }
+            p.max_mp = max_mp.max(1.0);
+            p.mp = (p.max_mp * mp_ratio).clamp(0.0, p.max_mp);
+            p.damage = avg_dmg.max(1.0);
+            p.move_speed = spd.max(2.0);
+        }
     }
 
     pub fn spawn_entity(&mut self, mut entity: Entity) -> u32 {
@@ -345,6 +428,9 @@ impl GameWorld {
         // & floating combat numbers.
         self.particles
             .step_around(dt, focus.or(Some(self.camera.target)), 34.0);
+        for gl in &mut self.ground_loot {
+            gl.age += dt;
+        }
         self.floating_texts.retain_mut(|ft| {
             ft.age += dt;
             ft.pos.y += dt * 1.15;

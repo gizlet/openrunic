@@ -42,6 +42,9 @@ pub enum InteractTarget {
         action: String,
         target: String,
     },
+    Loot {
+        id: u64,
+    },
 }
 
 impl GameWorld {
@@ -53,6 +56,17 @@ impl GameWorld {
             return None;
         }
         let pp = p.transform.position;
+        if let Some((_, prompt, id)) = self
+            .ground_loot
+            .iter()
+            .filter_map(|gl| {
+                let d = pp.distance(gl.pos);
+                (d <= 2.4).then_some((d, format!("Take: {}", gl.label), gl.id))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+        {
+            return Some((prompt, InteractTarget::Loot { id }));
+        }
         let mut best_prop: Option<(f32, String, InteractTarget)> = None;
         for it in &self.scene.interactables {
             if it.used {
@@ -138,6 +152,9 @@ pub enum SimEvent {
         action: String,
         target: String,
     },
+    PickupLoot {
+        id: u64,
+    },
     WarpEntered {
         name: String,
         target_layout: String,
@@ -197,6 +214,9 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                             action,
                             target,
                         });
+                    }
+                    InteractTarget::Loot { id } => {
+                        events.push(SimEvent::PickupLoot { id });
                     }
                 }
             }
@@ -843,8 +863,21 @@ pub fn apply_direct_damage(
     if !world.entities[idx].is_alive() || world.entities[idx].invulnerable {
         return;
     }
+    let mut final_dmg = damage.max(1.0);
+    let mut rolled_crit = is_crit;
+    if !is_crit && world.player_id == Some(attacker) && world.derived.crit_chance > 0.0 {
+        let roll = ((world.time.to_bits() ^ target.wrapping_mul(2654435761)) % 100) as f32;
+        if roll < world.derived.crit_chance {
+            rolled_crit = true;
+            final_dmg *= world.derived.crit_mult.max(1.5);
+        }
+    }
+    if world.entities[idx].kind == EntityKind::Player && world.derived.armor > 0.0 {
+        let mit = (world.derived.armor / (world.derived.armor + 100.0)).clamp(0.0, 0.72);
+        final_dmg = (final_dmg * (1.0 - mit)).max(1.0);
+    }
     let e = &mut world.entities[idx];
-    e.hp = (e.hp - damage.max(1.0)).max(0.0);
+    e.hp = (e.hp - final_dmg).max(0.0);
     e.hit_flash = 1.0;
     if e.move_speed > 0.01 {
         e.knockback_vel = knockback_vel;
@@ -871,21 +904,21 @@ pub fn apply_direct_damage(
     }
     let col = if is_player {
         [1.0, 0.28, 0.26, 1.0]
-    } else if is_crit {
+    } else if rolled_crit {
         [1.0, 0.62, 0.16, 1.0]
     } else {
         [1.0, 0.92, 0.38, 1.0]
     };
-    let label = if is_crit {
-        format!("-{:.0}!", damage.round())
+    let label = if rolled_crit {
+        format!("-{:.0}!", final_dmg.round())
     } else {
-        format!("-{:.0}", damage.round())
+        format!("-{:.0}", final_dmg.round())
     };
     world.push_floating_text(pos + Vec3::new(0.0, 1.85, 0.0), label, col);
     events.push(SimEvent::EntityHit {
         attacker,
         target,
-        damage,
+        damage: final_dmg,
     });
     if died {
         if is_player {
@@ -945,7 +978,21 @@ fn apply_melee_arc(
                 1.0
             };
             if dot >= 0.25 {
-                e.hp = (e.hp - damage).max(0.0);
+                let mut dmg_out = damage.max(1.0);
+                let mut crit = false;
+                if world.player_id == Some(attacker) && world.derived.crit_chance > 0.0 {
+                    let r = ((world.time.to_bits() ^ e.id.wrapping_mul(2654435761)) % 100) as f32;
+                    if r < world.derived.crit_chance {
+                        crit = true;
+                        dmg_out *= world.derived.crit_mult.max(1.5);
+                    }
+                }
+                if e.kind == EntityKind::Player && world.derived.armor > 0.0 {
+                    let mit =
+                        (world.derived.armor / (world.derived.armor + 100.0)).clamp(0.0, 0.72);
+                    dmg_out = (dmg_out * (1.0 - mit)).max(1.0);
+                }
+                e.hp = (e.hp - dmg_out).max(0.0);
                 e.hit_flash = 1.0;
                 if e.move_speed > 0.01 {
                     let push_dir = if dist > 1e-4 { to / dist } else { fwd };
@@ -954,18 +1001,24 @@ fn apply_melee_arc(
                 hit_positions.push(e.transform.position + Vec3::new(0.0, 0.9, 0.0));
                 let col = if e.faction == Faction::Player {
                     [1.0, 0.30, 0.28, 1.0]
+                } else if crit {
+                    [1.0, 0.62, 0.16, 1.0]
                 } else {
                     [1.0, 0.92, 0.38, 1.0]
                 };
                 floaters.push((
                     e.transform.position + Vec3::new(0.0, 1.85, 0.0),
-                    format!("-{:.0}", damage.round()),
+                    if crit {
+                        format!("-{:.0}!", dmg_out.round())
+                    } else {
+                        format!("-{:.0}", dmg_out.round())
+                    },
                     col,
                 ));
                 events.push(SimEvent::EntityHit {
                     attacker,
                     target: e.id,
-                    damage,
+                    damage: dmg_out,
                 });
                 if e.hp <= 0.0 {
                     e.state = EntityState::Dead;
