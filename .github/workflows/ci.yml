@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: store-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions: {}
 
 jobs:
@@ -32,6 +36,9 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Test workspace
         run: cargo test --locked --workspace
+      - name: Test runtime packaging scripts
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: python3 -m unittest discover -s scripts -v
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Headless Vulkan demo-scene smoke test (Lavapipe)
@@ -52,3 +59,47 @@ jobs:
           assert any(b != body[0] for b in body[::97]), "ppm output is completely flat"
           print("Lavapipe headless Vulkan smoke test passed:", len(data), "bytes")
           '
+
+  package:
+    name: Package Gizlet Runtime (ARM64)
+    needs: [rust]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - id: version
+        uses: gizlet/.github/.github/actions/version@latest
+      - name: Install SquashFS tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends squashfs-tools
+      - name: Build ARM64 release binary (with evdev)
+        run: |
+          cargo build --locked --release -p openrunic-app --features evdev
+          strip target/release/openrunic
+          ls -lh target/release/openrunic
+      - name: Package & verify Schema 3 runtime .gzl
+        run: |
+          python3 -m unittest discover -s scripts -v
+          python3 scripts/package-runtime.py --binary target/release/openrunic --out dist
+          ls -lh dist/*.gzl
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gizlet-packages
+          path: dist/*.gzl
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: [package]
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main'))
+    permissions:
+      contents: write
+      id-token: write
+    uses: gizlet/.github/.github/workflows/store-channels.yml@latest

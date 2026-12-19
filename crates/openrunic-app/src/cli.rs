@@ -1,6 +1,6 @@
 //! Zero-dependency CLI argument parser for `openrunic`.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -132,6 +132,7 @@ openrunic — Clean-room pure-Rust isometric ARPG engine for Runic/OGRE formats
 USAGE:
   openrunic --demo-scene [OPTIONS]
   openrunic --data <DIR> [--layout <PATH> | --levelset <PATH> [--seed <N>] | --mesh <PATH> | --unit <PATH>] [OPTIONS]
+  openrunic run --dir=<DIR> --entry=<RELPATH> --save=<SAVE_DIR> [-- [OPTIONS]]
   openrunic inspect --data <DIR> [--stats] [--audit] [--filter <SUBSTR>] [--list-layouts] [--list-meshes] [--list-units] [--dump-dat <PATH>] [--extract <PATH> --out <FILE>]
   openrunic pack --input <DIR> --output <OUT> [--max-tex 512] [--terrain-max-tex 1024] [--lod-ratio 0.60] [--jobs <N>] [--filter <SUBSTR>] [--transcode-intro] [--max-textures <N>] [--max-meshes <N>]
 
@@ -176,10 +177,144 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Command, St
         return Ok(Command::Help);
     }
     match args[0].as_str() {
+        "run" => parse_runner_or_run(&args[1..]).map(|r| Command::Run(Box::new(r))),
         "inspect" => parse_inspect(&args[1..]).map(Command::Inspect),
         "pack" => parse_pack(&args[1..]).map(Command::Pack),
         _ => parse_run(&args).map(|r| Command::Run(Box::new(r))),
     }
+}
+
+/// Gizlet OS Schema 3 runner entrypoint:
+/// `openrunic run --dir=<dir> --entry=<relpath> --save=<save_dir> [-- <app_args...>]`
+/// Falls back to standard `parse_run` when invoked without runner flags (e.g. `openrunic run --demo-scene`).
+fn parse_runner_or_run(args: &[String]) -> Result<RunArgs, String> {
+    let is_gizlet_runner = args.iter().any(|a| {
+        a == "--dir"
+            || a.starts_with("--dir=")
+            || a == "--entry"
+            || a.starts_with("--entry=")
+            || a == "--save"
+            || a.starts_with("--save=")
+    });
+    if !is_gizlet_runner {
+        return parse_run(args);
+    }
+
+    let mut dir: Option<PathBuf> = None;
+    let mut entry: Option<String> = None;
+    let mut save: Option<PathBuf> = None;
+    let mut tail: &[String] = &[];
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if cur == "--" {
+            tail = &args[i + 1..];
+            break;
+        } else if let Some(v) = cur.strip_prefix("--dir=") {
+            dir = Some(PathBuf::from(v));
+        } else if cur == "--dir" {
+            dir = Some(PathBuf::from(next_val(args, &mut i, "--dir")?));
+        } else if let Some(v) = cur.strip_prefix("--entry=") {
+            entry = Some(v.to_string());
+        } else if cur == "--entry" {
+            entry = Some(next_val(args, &mut i, "--entry")?.to_string());
+        } else if let Some(v) = cur.strip_prefix("--save=") {
+            save = Some(PathBuf::from(v));
+        } else if cur == "--save" {
+            save = Some(PathBuf::from(next_val(args, &mut i, "--save")?));
+        } else {
+            return Err(format!("unknown runner argument: {cur}"));
+        }
+        i += 1;
+    }
+
+    let dir = dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "openrunic run requires --dir=<DIR>".to_string())?;
+    let entry = entry
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "openrunic run requires --entry=<RELPATH>".to_string())?;
+    let save = save
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "openrunic run requires --save=<SAVE_DIR>".to_string())?;
+
+    let data_root = resolve_runner_data_dir(&dir, &entry)?;
+    let mut out = RunArgs {
+        data: Some(data_root),
+        width: 640,
+        height: 480,
+        render_scale: 0.80,
+        render_scale_set: true,
+        max_tex: 512,
+        compact_tex: true,
+        handheld: true,
+        title_screen: true,
+        save_dir: Some(save),
+        ..RunArgs::default()
+    };
+    apply_run_flags(&mut out, tail)?;
+    if !out.demo_scene && out.data.is_none() {
+        return Err("specify either --demo-scene or --data <DIR>".into());
+    }
+    Ok(out)
+}
+
+fn is_safe_relative_entry(rel: &str) -> bool {
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
+}
+
+fn looks_like_game_data_root(dir: &Path) -> bool {
+    dir.join("PAKS").is_dir()
+        || dir.join("paks").is_dir()
+        || dir.join(".openrunic").is_dir()
+        || dir.join("MEDIA").is_dir()
+        || dir.join("media").is_dir()
+}
+
+/// Resolve the game data root from Gizlet OS runner `--dir` and `--entry`.
+/// Supports `--entry` pointing either directly at a data directory (`Data`) or at a marker file
+/// inside a Schema 5 local asset slot (`Data/.openrunic/pack.json`, `Data/PAKS/DATA.PAK`, etc.).
+fn resolve_runner_data_dir(dir: &Path, entry: &str) -> Result<PathBuf, String> {
+    if !is_safe_relative_entry(entry) {
+        return Err(format!(
+            "--entry {entry:?} must be a relative path inside --dir"
+        ));
+    }
+    let joined = dir.join(entry);
+    let start = if joined.is_dir() {
+        joined.clone()
+    } else if joined.is_file() || joined.extension().is_some() {
+        joined.parent().unwrap_or(dir).to_path_buf()
+    } else {
+        joined.clone()
+    };
+
+    let mut cur = start.as_path();
+    loop {
+        if looks_like_game_data_root(cur) {
+            return Ok(cur.to_path_buf());
+        }
+        if cur == dir {
+            break;
+        }
+        match cur.parent() {
+            Some(p) if p.starts_with(dir) => cur = p,
+            _ => break,
+        }
+    }
+    Ok(start)
 }
 
 fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -191,6 +326,14 @@ fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
 
 fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     let mut out = RunArgs::default();
+    apply_run_flags(&mut out, args)?;
+    if !out.demo_scene && out.data.is_none() {
+        return Err("specify either --demo-scene or --data <DIR>".into());
+    }
+    Ok(out)
+}
+
+fn apply_run_flags(out: &mut RunArgs, args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -265,10 +408,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
         }
         i += 1;
     }
-    if !out.demo_scene && out.data.is_none() {
-        return Err("specify either --demo-scene or --data <DIR>".into());
-    }
-    Ok(out)
+    Ok(())
 }
 
 fn parse_inspect(args: &[String]) -> Result<InspectArgs, String> {
@@ -419,5 +559,52 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_parses_gizlet_schema3_runner_protocol() {
+        let tmp = std::env::temp_dir().join(format!("openrunic_runner_cli_{}", std::process::id()));
+        let data_dir = tmp.join("Data");
+        let pack_dir = data_dir.join(".openrunic");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join("pack.json"), b"{}").unwrap();
+        let save_dir = tmp.join("saves");
+
+        match parse_args(s(&[
+            "openrunic",
+            "run",
+            &format!("--dir={}", tmp.display()),
+            "--entry=Data/.openrunic/pack.json",
+            &format!("--save={}", save_dir.display()),
+            "--",
+            "--render-scale",
+            "0.75",
+            "--frames",
+            "10",
+        ]))
+        .unwrap()
+        {
+            Command::Run(r) => {
+                assert_eq!(r.data.as_deref(), Some(data_dir.as_path()));
+                assert_eq!(r.save_dir.as_deref(), Some(save_dir.as_path()));
+                assert_eq!((r.width, r.height, r.max_tex), (640, 480, 512));
+                assert!(r.handheld && r.title_screen);
+                assert!((r.render_scale - 0.75).abs() < 1e-5);
+                assert_eq!(r.frames, Some(10));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Rejects path traversal outside --dir.
+        let bad = parse_args(s(&[
+            "openrunic",
+            "run",
+            &format!("--dir={}", tmp.display()),
+            "--entry=../etc/passwd",
+            &format!("--save={}", save_dir.display()),
+        ]));
+        assert!(bad.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,0 +1,24 @@
+id = "io.gizlet.openrunic"
+name = "OpenRunic Runtime"
+version = "0.7.1"
+kind = "runtime"
+description = "Clean-room pure-Rust Runic/OGRE isometric ARPG engine runtime for Gizlet OS (powered by game-kit v0.3.1 RHI). Runs Torchlight II and compatible Runic game data mounted via Schema 5 local asset slots; zero copyrighted game assets are bundled."
+color = "#d9822b"
+license = "MIT"
+runtime = 1
+
+[names]
+zh-CN = "OpenRunic 游戏运行时"
+
+[descriptions]
+zh-CN = "面向质子 OS 的纯 Rust Clean-Room Runic/OGRE 等距 ARPG 引擎运行时（基于 game-kit v0.3.1 RHI），支持通过 Schema 5 本地数据槽位运行《火炬之光 2》等兼容正版游戏数据；不含任何受版权保护的游戏素材。"
+
+[links]
+website = "https://github.com/gizlet/openrunic"
+
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+entry = "bin/openrunic"
+rootfs = "runtime.sqfs"
+mount_names = ["openrunic.squashfs"]

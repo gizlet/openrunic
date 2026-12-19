@@ -1837,6 +1837,20 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     let resolved_font = resolve_font_path(&args, vfs.as_ref(), &fcache, lang);
 
     let t_gfx = Instant::now();
+    // On Gizlet OS Linux handhelds (no X11/Wayland session), default SDL2 to KMSDRM + ALSA
+    // unless the launcher or caller already configured explicit drivers.
+    #[cfg(target_os = "linux")]
+    if (args.handheld || std::env::var_os("GIZLET_RUNTIME_1").is_some())
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    {
+        if std::env::var_os("SDL_VIDEODRIVER").is_none() {
+            std::env::set_var("SDL_VIDEODRIVER", "kmsdrm");
+        }
+        if std::env::var_os("SDL_AUDIODRIVER").is_none() {
+            std::env::set_var("SDL_AUDIODRIVER", "alsa");
+        }
+    }
     let headless_vk = wants_headless_vulkan(&args);
     let offscreen_mode = args.screenshot.is_some() || args.replay.is_some();
     let (window, mut gpu, mut renderer, mut ui_art): (
