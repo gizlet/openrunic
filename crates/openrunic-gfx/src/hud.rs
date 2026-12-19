@@ -19,6 +19,61 @@ pub struct HudSpan {
     pub index_count: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SpriteRef {
+    pub tex: TextureId,
+    pub uv: [f32; 4],
+    pub w: f32,
+    pub h: f32,
+}
+
+/// 9-slice stretchable UI panel frame backed by official `.imageset` corner/edge/center tiles.
+#[derive(Clone, Copy, Debug)]
+pub struct NineSlice {
+    pub tl: SpriteRef,
+    pub t: SpriteRef,
+    pub tr: SpriteRef,
+    pub l: SpriteRef,
+    pub c: SpriteRef,
+    pub r: SpriteRef,
+    pub bl: SpriteRef,
+    pub b: SpriteRef,
+    pub br: SpriteRef,
+}
+
+/// Official Torchlight II HUD & 9-slice panel sprites loaded from `ingametexturesheets*.imageset`.
+/// Every field is `Option` so `--demo-scene` gracefully falls back to clean geometric art.
+#[derive(Clone, Debug, Default)]
+pub struct HudArt {
+    pub sphere_frame: Option<SpriteRef>,
+    pub hp_well: Option<SpriteRef>,
+    pub mp_well: Option<SpriteRef>,
+    pub sphere_grey: Option<SpriteRef>,
+    pub hp_liquid: Option<SpriteRef>,
+    pub mp_liquid: Option<SpriteRef>,
+    pub sphere_spec: Option<SpriteRef>,
+    pub hotkeys_bar: Option<SpriteRef>,
+    pub skill_slot_frame: Option<SpriteRef>,
+    pub xp_bar_base: Option<SpriteRef>,
+    pub xp_bar_fill: Option<SpriteRef>,
+    /// Per-class charge bar art indexed by `class_id` (0=Engineer, 1=Outlander, 2=Embermage, 3=Berserker).
+    pub charge_frame: [Option<SpriteRef>; 4],
+    pub charge_bar: [Option<SpriteRef>; 4],
+    pub charge_overlay: [Option<SpriteRef>; 4],
+    pub pet_health_base: Option<SpriteRef>,
+    pub pet_health_bar: Option<SpriteRef>,
+    pub automap_frame: Option<SpriteRef>,
+    pub boss_hp_base: Option<SpriteRef>,
+    pub boss_hp_bar: Option<SpriteRef>,
+    pub champ_hp_base: Option<SpriteRef>,
+    pub champ_hp_bar: Option<SpriteRef>,
+    pub panel_bold: Option<NineSlice>,
+    pub panel_frame: Option<NineSlice>,
+    pub panel_trans: Option<NineSlice>,
+    pub tooltip_frame: Option<NineSlice>,
+    pub row_frame: Option<NineSlice>,
+}
+
 #[derive(Default)]
 pub struct HudBatch {
     pub vertices: Vec<HudVertex>,
@@ -94,6 +149,96 @@ impl HudBatch {
         self.indices
             .extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
         self.finish_span();
+    }
+
+    #[inline]
+    pub fn sprite_ref(&mut self, sp: SpriteRef, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+        self.sprite(sp.tex, x, y, w, h, sp.uv, color);
+    }
+
+    /// Draw the bottom `fill ∈ [0, 1]` portion of `sp` (clips top UVs cleanly for HP/MP globes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sprite_crop_bottom(
+        &mut self,
+        sp: SpriteRef,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill: f32,
+        color: [f32; 4],
+    ) {
+        let f = fill.clamp(0.0, 1.0);
+        if f <= 0.002 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let [u0, v0, u1, v1] = sp.uv;
+        let vis_h = h * f;
+        let ny = y + (h - vis_h);
+        let nv0 = v1 - (v1 - v0) * f;
+        self.sprite(sp.tex, x, ny, w, vis_h, [u0, nv0, u1, v1], color);
+    }
+
+    /// Draw the left `fill ∈ [0, 1]` portion of `sp` (clips right UVs cleanly for XP/Charge/HP bars).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sprite_crop_right(
+        &mut self,
+        sp: SpriteRef,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill: f32,
+        color: [f32; 4],
+    ) {
+        let f = fill.clamp(0.0, 1.0);
+        if f <= 0.002 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let [u0, v0, u1, v1] = sp.uv;
+        let vis_w = w * f;
+        let nu1 = u0 + (u1 - u0) * f;
+        self.sprite(sp.tex, x, y, vis_w, h, [u0, v0, nu1, v1], color);
+    }
+
+    /// Draw a 9-slice stretchable UI panel frame using `corner` pixels for each corner tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nine_slice(
+        &mut self,
+        ns: &NineSlice,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner: f32,
+        color: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let c = corner.clamp(4.0, (w * 0.45).min(h * 0.45));
+        let mw = (w - 2.0 * c).max(0.0);
+        let mh = (h - 2.0 * c).max(0.0);
+        let x1 = x + c;
+        let x2 = x + w - c;
+        let y1 = y + c;
+        let y2 = y + h - c;
+        // Center & edges first, then crisp corners
+        if mw > 0.0 && mh > 0.0 {
+            self.sprite_ref(ns.c, x1, y1, mw, mh, color);
+        }
+        if mw > 0.0 {
+            self.sprite_ref(ns.t, x1, y, mw, c, color);
+            self.sprite_ref(ns.b, x1, y2, mw, c, color);
+        }
+        if mh > 0.0 {
+            self.sprite_ref(ns.l, x, y1, c, mh, color);
+            self.sprite_ref(ns.r, x2, y1, c, mh, color);
+        }
+        self.sprite_ref(ns.tl, x, y, c, c, color);
+        self.sprite_ref(ns.tr, x2, y, c, c, color);
+        self.sprite_ref(ns.bl, x, y2, c, c, color);
+        self.sprite_ref(ns.br, x2, y2, c, c, color);
     }
 
     pub fn rect(&mut self, atlas: &FontAtlas, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
@@ -332,7 +477,8 @@ pub fn build_arpg_hud(
     world: &GameWorld,
     stats: &FrameStats,
 ) {
-    build_arpg_hud_ex(batch, atlas, width, height, world, stats, true);
+    let empty = HudArt::default();
+    build_arpg_hud_with_art(batch, atlas, width, height, world, stats, true, &empty);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -345,11 +491,36 @@ pub fn build_arpg_hud_ex(
     stats: &FrameStats,
     show_telemetry: bool,
 ) {
+    let empty = HudArt::default();
+    build_arpg_hud_with_art(
+        batch,
+        atlas,
+        width,
+        height,
+        world,
+        stats,
+        show_telemetry,
+        &empty,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_arpg_hud_with_art(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    world: &GameWorld,
+    stats: &FrameStats,
+    show_telemetry: bool,
+    art: &HudArt,
+) {
     batch.clear();
     let s = (height / 360.0).clamp(0.75, 2.5);
     let pad = 10.0 * s;
     let bronze = [0.64, 0.49, 0.25, 0.92];
     let panel_bg = [0.05, 0.06, 0.11, 0.72];
+    let white = [1.0, 1.0, 1.0, 1.0];
 
     // 1. Top-left telemetry & scene badge (sized to fit measured telemetry text with padding)
     if show_telemetry {
@@ -367,8 +538,12 @@ pub fn build_arpg_hud_ex(
             (width - map_sz_hint(s) - 3.0 * pad).max(200.0 * s),
         );
         let bh = 50.0 * s;
-        batch.rect(atlas, pad, pad, bw, bh, panel_bg);
-        batch.border_rect(atlas, pad, pad, bw, bh, (1.2 * s).max(1.0), bronze);
+        if let Some(ref ns) = art.panel_bold.or(art.tooltip_frame) {
+            batch.nine_slice(ns, pad, pad, bw, bh, 9.0 * s, [1.0, 1.0, 1.0, 0.90]);
+        } else {
+            batch.rect(atlas, pad, pad, bw, bh, panel_bg);
+            batch.border_rect(atlas, pad, pad, bw, bh, (1.2 * s).max(1.0), bronze);
+        }
         let title = atlas.truncate_to_width(&world.scene.name, 0.85 * s, bw - 14.0 * s);
         batch.text(
             atlas,
@@ -396,14 +571,26 @@ pub fn build_arpg_hud_ex(
         );
     }
 
-    // 2. Top-right minimap radar
+    // 2. Top-right minimap radar (circular well inside official brass compass bezel when present)
     let map_sz = 82.0 * s;
     let mx = width - pad - map_sz;
     let my = pad;
-    batch.rect(atlas, mx, my, map_sz, map_sz, [0.025, 0.03, 0.055, 0.86]);
-    batch.border_rect(atlas, mx, my, map_sz, map_sz, (1.5 * s).max(1.0), bronze);
     let mcx = mx + map_sz * 0.5;
     let mcy = my + map_sz * 0.5;
+    let circular_map = art.automap_frame.is_some();
+    if circular_map {
+        batch.circle(
+            atlas,
+            mcx,
+            mcy,
+            map_sz * 0.49,
+            28,
+            [0.025, 0.03, 0.055, 0.86],
+        );
+    } else {
+        batch.rect(atlas, mx, my, map_sz, map_sz, [0.025, 0.03, 0.055, 0.86]);
+        batch.border_rect(atlas, mx, my, map_sz, map_sz, (1.5 * s).max(1.0), bronze);
+    }
     let focus = world
         .player()
         .map(|p| p.transform.position)
@@ -412,7 +599,11 @@ pub fn build_arpg_hud_ex(
     let to_map = |wx: f32, wz: f32| -> Option<(f32, f32)> {
         let nx = (wx - focus.x) / range;
         let nz = (wz - focus.z) / range;
-        if nx.abs() > 0.94 || nz.abs() > 0.94 {
+        if circular_map {
+            if nx * nx + nz * nz > 0.82 {
+                return None;
+            }
+        } else if nx.abs() > 0.94 || nz.abs() > 0.94 {
             return None;
         }
         Some((mcx + nx * (map_sz * 0.46), mcy + nz * (map_sz * 0.46)))
@@ -455,20 +646,25 @@ pub fn build_arpg_hud_ex(
         }
     }
     // Subtle crosshairs
+    let ch_half = if circular_map {
+        map_sz * 0.42
+    } else {
+        map_sz * 0.5 - 2.0
+    };
     batch.rect(
         atlas,
-        mx + 2.0,
+        mcx - ch_half,
         mcy,
-        map_sz - 4.0,
+        ch_half * 2.0,
         1.0,
         [0.3, 0.36, 0.5, 0.25],
     );
     batch.rect(
         atlas,
         mcx,
-        my + 2.0,
+        mcy - ch_half,
         1.0,
-        map_sz - 4.0,
+        ch_half * 2.0,
         [0.3, 0.36, 0.5, 0.25],
     );
     // Static collider pillars/walls
@@ -500,8 +696,18 @@ pub fn build_arpg_hud_ex(
     }
     // Objective quest marker on minimap (clamped to radar edge as a golden beacon)
     if let Some(mpos) = world.quests.objective_marker {
-        let nx = ((mpos.x - focus.x) / range).clamp(-0.92, 0.92);
-        let nz = ((mpos.z - focus.z) / range).clamp(-0.92, 0.92);
+        let mut nx = (mpos.x - focus.x) / range;
+        let mut nz = (mpos.z - focus.z) / range;
+        if circular_map {
+            let d = (nx * nx + nz * nz).sqrt();
+            if d > 0.88 {
+                nx = nx / d * 0.88;
+                nz = nz / d * 0.88;
+            }
+        } else {
+            nx = nx.clamp(-0.92, 0.92);
+            nz = nz.clamp(-0.92, 0.92);
+        }
         let px = mcx + nx * (map_sz * 0.46);
         let py = mcy + nz * (map_sz * 0.46);
         batch.circle(atlas, px, py, 3.6 * s, 8, [0.04, 0.04, 0.06, 0.95]);
@@ -530,6 +736,17 @@ pub fn build_arpg_hud_ex(
             batch.circle(atlas, px, py, rad, 10, col);
         }
     }
+    if let Some(frame) = art.automap_frame {
+        let pad_f = 5.5 * s;
+        batch.sprite_ref(
+            frame,
+            mx - pad_f,
+            my - pad_f,
+            map_sz + pad_f * 2.0,
+            map_sz + pad_f * 2.0,
+            white,
+        );
+    }
 
     // 3. Bottom-center ARPG action bar flanked by HP & MP globes
     if let Some(p) = world.player() {
@@ -542,23 +759,42 @@ pub fn build_arpg_hud_ex(
         let bar_y = height - pad - bar_h - 4.0 * s;
         let orb_y = height - pad - orb_r - 2.0 * s;
 
-        batch.rect(
-            atlas,
-            cx - bar_w * 0.5,
-            bar_y,
-            bar_w,
-            bar_h,
-            [0.06, 0.06, 0.10, 0.88],
-        );
-        batch.border_rect(
-            atlas,
-            cx - bar_w * 0.5,
-            bar_y,
-            bar_w,
-            bar_h,
-            (1.5 * s).max(1.0),
-            bronze,
-        );
+        if let Some(hkb) = art.hotkeys_bar {
+            batch.rect(
+                atlas,
+                cx - bar_w * 0.5,
+                bar_y,
+                bar_w,
+                bar_h,
+                [0.05, 0.05, 0.08, 0.86],
+            );
+            batch.sprite_ref(
+                hkb,
+                cx - bar_w * 0.5 - 8.0 * s,
+                bar_y - 2.5 * s,
+                bar_w + 16.0 * s,
+                bar_h + 5.0 * s,
+                white,
+            );
+        } else {
+            batch.rect(
+                atlas,
+                cx - bar_w * 0.5,
+                bar_y,
+                bar_w,
+                bar_h,
+                [0.06, 0.06, 0.10, 0.88],
+            );
+            batch.border_rect(
+                atlas,
+                cx - bar_w * 0.5,
+                bar_y,
+                bar_w,
+                bar_h,
+                (1.5 * s).max(1.0),
+                bronze,
+            );
+        }
 
         let slots = [
             ("A/X", [0.85, 0.62, 0.22, 0.9]),
@@ -574,16 +810,27 @@ pub fn build_arpg_hud_ex(
         let sy = bar_y + (bar_h - slot_sz) * 0.5;
         for (i, (label, accent)) in slots.iter().enumerate() {
             let sx = sx0 + i as f32 * (slot_sz + gap);
-            batch.rect(atlas, sx, sy, slot_sz, slot_sz, [0.11, 0.12, 0.18, 0.96]);
-            batch.rect(
-                atlas,
-                sx + 2.0 * s,
-                sy + 2.0 * s,
-                slot_sz - 4.0 * s,
-                4.0 * s,
-                *accent,
-            );
-            batch.border_rect(atlas, sx, sy, slot_sz, slot_sz, (1.0 * s).max(1.0), bronze);
+            batch.rect(atlas, sx, sy, slot_sz, slot_sz, [0.09, 0.10, 0.14, 0.96]);
+            if art.skill_slot_frame.is_none() {
+                batch.rect(
+                    atlas,
+                    sx + 2.0 * s,
+                    sy + 2.0 * s,
+                    slot_sz - 4.0 * s,
+                    4.0 * s,
+                    *accent,
+                );
+                batch.border_rect(atlas, sx, sy, slot_sz, slot_sz, (1.0 * s).max(1.0), bronze);
+            } else if i == 0 {
+                batch.rect(
+                    atlas,
+                    sx + 2.0 * s,
+                    sy + 2.0 * s,
+                    slot_sz - 4.0 * s,
+                    3.5 * s,
+                    *accent,
+                );
+            }
             let lw = atlas.measure_text(label, 0.54 * s);
             batch.text(
                 atlas,
@@ -593,19 +840,75 @@ pub fn build_arpg_hud_ex(
                 [0.92, 0.92, 0.96, 1.0],
                 label,
             );
+            if let Some(sf) = art.skill_slot_frame {
+                let pad_s = 2.0 * s;
+                batch.sprite_ref(
+                    sf,
+                    sx - pad_s,
+                    sy - pad_s,
+                    slot_sz + pad_s * 2.0,
+                    slot_sz + pad_s * 2.0,
+                    white,
+                );
+            }
         }
 
-        // HP orb (left)
-        let hp_x = cx - bar_w * 0.5 - orb_r - 2.0 * s;
-        batch.resource_orb(
-            atlas,
-            hp_x,
-            orb_y,
-            orb_r,
-            hp_frac,
-            [0.82, 0.12, 0.16, 0.96],
-            [1.0, 0.55, 0.52, 0.9],
-        );
+        // HP orb (left): backplate ring FIRST, then empty well, UV-cropped crimson liquid, glossy spec!
+        let hp_x = cx - bar_w * 0.5 - orb_r - 3.0 * s;
+        if let Some(hp_liq) = art.hp_liquid {
+            let frame_sz = orb_r * 2.28;
+            let well_sz = orb_r * 2.04;
+            let liq_sz = orb_r * 1.92;
+            if let Some(frame) = art.sphere_frame {
+                batch.sprite_ref(
+                    frame,
+                    hp_x - frame_sz * 0.5,
+                    orb_y - frame_sz * 0.5,
+                    frame_sz,
+                    frame_sz,
+                    white,
+                );
+            }
+            if let Some(grey) = art.sphere_grey {
+                batch.sprite_ref(
+                    grey,
+                    hp_x - liq_sz * 0.5,
+                    orb_y - liq_sz * 0.5,
+                    liq_sz,
+                    liq_sz,
+                    [0.30, 0.16, 0.18, 0.95],
+                );
+            }
+            batch.sprite_crop_bottom(
+                hp_liq,
+                hp_x - liq_sz * 0.5,
+                orb_y - liq_sz * 0.5,
+                liq_sz,
+                liq_sz,
+                hp_frac,
+                white,
+            );
+            if let Some(spec) = art.sphere_spec {
+                batch.sprite_ref(
+                    spec,
+                    hp_x - well_sz * 0.5,
+                    orb_y - well_sz * 0.5,
+                    well_sz,
+                    well_sz,
+                    [1.0, 1.0, 1.0, 0.65],
+                );
+            }
+        } else {
+            batch.resource_orb(
+                atlas,
+                hp_x,
+                orb_y,
+                orb_r,
+                hp_frac,
+                [0.82, 0.12, 0.16, 0.96],
+                [1.0, 0.55, 0.52, 0.9],
+            );
+        }
         let hp_txt = format!("{:.0}", p.hp);
         let htw = atlas.measure_text(&hp_txt, 0.72 * s);
         batch.text(
@@ -617,17 +920,62 @@ pub fn build_arpg_hud_ex(
             &hp_txt,
         );
 
-        // MP orb (right)
-        let mp_x = cx + bar_w * 0.5 + orb_r + 2.0 * s;
-        batch.resource_orb(
-            atlas,
-            mp_x,
-            orb_y,
-            orb_r,
-            mp_frac,
-            [0.14, 0.36, 0.88, 0.96],
-            [0.58, 0.82, 1.0, 0.9],
-        );
+        // MP orb (right): backplate ring FIRST, then empty well, UV-cropped azure liquid, glossy spec!
+        let mp_x = cx + bar_w * 0.5 + orb_r + 3.0 * s;
+        if let Some(mp_liq) = art.mp_liquid {
+            let frame_sz = orb_r * 2.28;
+            let well_sz = orb_r * 2.04;
+            let liq_sz = orb_r * 1.92;
+            if let Some(frame) = art.sphere_frame {
+                batch.sprite_ref(
+                    frame,
+                    mp_x - frame_sz * 0.5,
+                    orb_y - frame_sz * 0.5,
+                    frame_sz,
+                    frame_sz,
+                    white,
+                );
+            }
+            if let Some(grey) = art.sphere_grey {
+                batch.sprite_ref(
+                    grey,
+                    mp_x - liq_sz * 0.5,
+                    orb_y - liq_sz * 0.5,
+                    liq_sz,
+                    liq_sz,
+                    [0.14, 0.20, 0.34, 0.95],
+                );
+            }
+            batch.sprite_crop_bottom(
+                mp_liq,
+                mp_x - liq_sz * 0.5,
+                orb_y - liq_sz * 0.5,
+                liq_sz,
+                liq_sz,
+                mp_frac,
+                white,
+            );
+            if let Some(spec) = art.sphere_spec {
+                batch.sprite_ref(
+                    spec,
+                    mp_x - well_sz * 0.5,
+                    orb_y - well_sz * 0.5,
+                    well_sz,
+                    well_sz,
+                    [1.0, 1.0, 1.0, 0.65],
+                );
+            }
+        } else {
+            batch.resource_orb(
+                atlas,
+                mp_x,
+                orb_y,
+                orb_r,
+                mp_frac,
+                [0.14, 0.36, 0.88, 0.96],
+                [0.58, 0.82, 1.0, 0.9],
+            );
+        }
         let mp_txt = format!("{:.0}", p.mp);
         let mtw = atlas.measure_text(&mp_txt, 0.72 * s);
         batch.text(
