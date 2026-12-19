@@ -203,6 +203,76 @@ impl AnimController {
     }
 }
 
+/// Bitmask identifying Torchlight II's OGRE wardrobe submesh material slots (`Material/Pauldrons`,
+/// `Hum_M/Chest`, `HuM_head_eng01/Hair`, etc.).
+pub mod wardrobe_slot {
+    use crate::items::EquipSlot;
+
+    pub const CHEST: u16 = 1 << 0;
+    pub const PANTS: u16 = 1 << 1;
+    pub const BOOTS: u16 = 1 << 2;
+    pub const GLOVES: u16 = 1 << 3;
+    pub const SHOULDERS: u16 = 1 << 4;
+    pub const BELT: u16 = 1 << 5;
+    pub const HELM: u16 = 1 << 6;
+    pub const HEAD: u16 = 1 << 7;
+    pub const HAIR: u16 = 1 << 8;
+    pub const BODY_ARMOR: u16 = CHEST | PANTS | BOOTS | GLOVES | SHOULDERS | BELT;
+    pub const FULL_HEAD: u16 = HEAD | HAIR;
+    pub const ALL: u16 = 0xFFFF;
+
+    /// Map an OGRE submesh material name (e.g. `Material_#267/Pauldrons`) to its wardrobe slot bit.
+    pub fn from_material_name(mat: &str) -> u16 {
+        let suffix = mat.rsplit('/').next().unwrap_or(mat).to_ascii_lowercase();
+        match suffix.as_str() {
+            "chest" | "exchest" | "midarm" | "exmidarm" => CHEST,
+            "thighs" | "midleg" | "exmidleg" => PANTS,
+            "calf" | "excalf" | "foot" | "exfoot" => BOOTS,
+            "forearm" | "exforearm" | "hand" | "exhand" => GLOVES,
+            "pauldrons" | "shoulder" | "shoulders" => SHOULDERS,
+            "belt" | "guild" => BELT,
+            "helmet" | "helm" => HELM,
+            "eyes" | "jaw" | "jawside" | "scalp" | "ears" | "head" | "face" => HEAD,
+            "hair" | "beard" => HAIR,
+            _ => CHEST,
+        }
+    }
+
+    pub fn from_equip_slot(slot: EquipSlot) -> u16 {
+        match slot {
+            EquipSlot::Helm => HELM,
+            EquipSlot::Chest => CHEST,
+            EquipSlot::Shoulders => SHOULDERS,
+            EquipSlot::Gloves => GLOVES,
+            EquipSlot::Belt => BELT | PANTS,
+            EquipSlot::Boots => BOOTS,
+            _ => 0,
+        }
+    }
+}
+
+/// Skinned modular wardrobe overlay mesh sharing the parent entity's skeleton pose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModularPart {
+    pub mesh_key: String,
+    /// Bitmask of [`wardrobe_slot`] bits to render from this mesh.
+    pub slot_mask: u16,
+    /// Per-slot `SceneMaterial` keys (`wardrobe_mat://...`) used whenever a submesh resolves to
+    /// `null_01.*` / `Face1.dds` (or unconditionally when `force_override` is true, e.g. hero heads).
+    pub slot_materials: Vec<(u16, String)>,
+    /// When true, always prefer `slot_materials` over the mesh's `.material` (for style heads/hair).
+    pub force_override: bool,
+}
+
+impl ModularPart {
+    pub fn material_for_slot(&self, slot_bit: u16) -> Option<&str> {
+        self.slot_materials
+            .iter()
+            .find(|(mask, _)| (mask & slot_bit) != 0)
+            .map(|(_, key)| key.as_str())
+    }
+}
+
 /// Rigid mesh (weapon, shield, armor prop) mounted to a named skeleton bone.
 #[derive(Clone, Debug)]
 pub struct BoneAttachment {
@@ -249,10 +319,16 @@ pub struct Entity {
     pub buffs: Vec<ActiveBuff>,
     pub mesh_key: String,
     pub skeleton_key: Option<String>,
-    /// Additional skinned overlay meshes (e.g. TL2 wardrobe armor sets) sharing this entity's pose;
-    /// submeshes bound to `null_01.*` placeholder textures are skipped automatically.
-    pub modular_parts: Vec<String>,
+    /// When true and `modular_parts` is non-empty, skip rendering the base `mesh_key` submeshes
+    /// (used for `hum_m`/`hum_f` rigs whose visible body/head/armor comes from `modular_parts`).
+    pub hide_base_mesh: bool,
+    /// Skinned overlay meshes (TL2 wardrobe heads & per-slot armor sets) sharing this entity's pose.
+    pub modular_parts: Vec<ModularPart>,
     pub attachments: Vec<BoneAttachment>,
+    /// Remaining lifetime for temporary player summons (e.g. Engineer Healing Bot); `None` = permanent.
+    pub summon_ttl: Option<f32>,
+    /// Periodic pulse timer for support summons (e.g. Healing Bot aura).
+    pub heal_pulse_timer: f32,
     /// Subtle RGB appearance tint (used for hero style/gear variants and elite/champion shading).
     pub tint: [f32; 3],
     pub template: Option<UnitTemplate>,
@@ -303,8 +379,11 @@ impl Entity {
             buffs: Vec::new(),
             mesh_key: String::new(),
             skeleton_key: None,
+            hide_base_mesh: false,
             modular_parts: Vec::new(),
             attachments: Vec::new(),
+            summon_ttl: None,
+            heal_pulse_timer: 0.0,
             tint: [1.0; 3],
             template: None,
             anim: AnimController::default(),

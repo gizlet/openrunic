@@ -2943,6 +2943,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             loader::recompute_world_stats(&mut world);
                             if let Some(ref v) = vfs {
                                 loader::sync_player_equipment_visuals(v, pack.as_ref(), &mut world);
+                                if let (Some(pid), Some(r), Some(g)) =
+                                    (world.player_id, renderer.as_mut(), gpu.as_mut())
+                                {
+                                    r.evict_entity(g, pid);
+                                }
                             }
                             play_click(&mut audio, vfs.as_ref());
                             toast = Some((
@@ -3982,8 +3987,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         }
                     }
                 }
-                SimEvent::SkillCast { pos, .. } => {
+                SimEvent::SkillCast { skill_id, pos, .. } => {
                     play_bank_sfx(&mut audio, "SwordSwing", SFX_SWING, 1.0, Some(pos));
+                    if let Some(ref v) = vfs {
+                        loader::spawn_skill_vfx(v, &mut world, &skill_id, pos);
+                        if skill_id == "repairbot" {
+                            loader::spawn_healing_bot(v, pack.as_ref(), &mut world, pos);
+                        }
+                    }
                 }
                 SimEvent::PlayerDied => {
                     player_died_now = true;

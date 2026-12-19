@@ -33,7 +33,7 @@ use openrunic_formats::texture::{self, DecodedTexture};
 use openrunic_formats::vfs::Vfs;
 use openrunic_pack::PackedDataset;
 use openrunic_world::scene::{SceneMaterial, StaticBatch, StaticVertex};
-use openrunic_world::GameWorld;
+use openrunic_world::{wardrobe_slot, GameWorld};
 
 use crate::hud::{HudArt, HudBatch, NineSlice};
 use crate::shader::{
@@ -1132,6 +1132,48 @@ impl Renderer {
         let Some(ref raw_name) = mat.texture else {
             return (self.white_tex, false);
         };
+        // On-the-fly CPU alpha-composite (`composite://<base>+<overlay>`) for TL2 wardrobe body
+        // skin overlays (`*_chest.png`, `*_glove.png`, `*_pant.png`, `*_boot.png`, `*_face_*.png`)
+        // painted with alpha over `media/wardrobe/human/body.png`.
+        if let Some(spec) = raw_name.strip_prefix("composite://") {
+            let cache_key = raw_name.to_ascii_lowercase();
+            if let Some(entry) = self.textures.get_mut(&cache_key) {
+                entry.last_used = self.frame_index;
+                return (entry.id, entry.has_alpha);
+            }
+            if let (Some((base_p, ov_p)), Some(v)) = (spec.split_once('+'), vfs) {
+                let sampler = SamplerDesc {
+                    min_filter: Filter::Linear,
+                    mag_filter: Filter::Linear,
+                    mip_filter: Some(if self.handheld {
+                        Filter::Nearest
+                    } else {
+                        Filter::Linear
+                    }),
+                    wrap_u: map_wrap(mat.address_u),
+                    wrap_v: map_wrap(mat.address_v),
+                };
+                if let Some(decoded) = composite_vfs_textures(v, base_p, ov_p, self.cfg.max_tex) {
+                    if let Ok((id, bytes)) =
+                        upload_decoded_texture(gpu, &decoded, sampler, false, &cache_key)
+                    {
+                        self.vram_bytes += bytes;
+                        self.textures.insert(
+                            cache_key,
+                            CachedTexture {
+                                id,
+                                bytes,
+                                has_alpha: false,
+                                last_used: self.frame_index,
+                            },
+                        );
+                        self.evict_textures_if_needed(gpu);
+                        return (id, false);
+                    }
+                }
+            }
+            return (self.white_tex, false);
+        }
         let key = normalize_path(raw_name);
         // Fast path for preloaded / synthetic keys (e.g. `demo://...`).
         if let Some(entry) = self.textures.get_mut(&key) {
@@ -1391,7 +1433,12 @@ impl Renderer {
                 .next()
                 .unwrap_or(t)
                 .to_ascii_lowercase();
-            base.starts_with("null_01") || base == "null.png" || base == "null.dds"
+            base.starts_with("null_01")
+                || base == "null.png"
+                || base == "null.dds"
+                || (base == "face1.dds"
+                    && (mat_key.to_ascii_lowercase().starts_with("hum_m/")
+                        || mat_key.to_ascii_lowercase().starts_with("hum_f/")))
         });
         let entry = CachedStaticDraw {
             key: pkey,
@@ -1913,24 +1960,26 @@ impl Renderer {
                 24.0
             };
             let quantized_t = (ent.anim.time * pose_hz).floor() as u32;
-            let reuse_skin = if has_any_skinned && ent.anim.prev.is_none() {
-                self.skinned_pose_key
-                    .get(&ent.id)
-                    .is_some_and(|(clip, qt)| *qt == quantized_t && clip == &ent.anim.current)
-                    && (0..mesh.submeshes.len()).all(|si| {
-                        !mesh.submeshes[si].has_skinning
-                            || mesh.submeshes[si].indices.is_empty()
-                            || self.skinned_meshes.contains_key(&(ent.id, si))
-                    })
-            } else {
-                false
-            };
             let has_attachments = !ent.attachments.is_empty();
             let has_modular = !ent.modular_parts.is_empty();
+            let draw_base_mesh = !(ent.hide_base_mesh && has_modular);
             let skel_ref = ent
                 .skeleton_key
                 .as_ref()
                 .and_then(|sk| world.skeletons.get(sk));
+            let reuse_skin = if has_any_skinned && ent.anim.prev.is_none() {
+                self.skinned_pose_key
+                    .get(&ent.id)
+                    .is_some_and(|(clip, qt)| *qt == quantized_t && clip == &ent.anim.current)
+                    && (!draw_base_mesh
+                        || (0..mesh.submeshes.len()).all(|si| {
+                            !mesh.submeshes[si].has_skinning
+                                || mesh.submeshes[si].indices.is_empty()
+                                || self.skinned_meshes.contains_key(&(ent.id, si))
+                        }))
+            } else {
+                false
+            };
             let need_bone_worlds = has_attachments
                 && skel_ref.is_some()
                 && (!reuse_skin || !self.entity_bone_worlds.contains_key(&ent.id));
@@ -1952,31 +2001,48 @@ impl Renderer {
             };
             let flash = ent.hit_flash;
 
-            for (si, sm) in mesh.submeshes.iter().enumerate() {
-                if sm.indices.is_empty() {
-                    continue;
-                }
-                let cached =
-                    self.resolve_cached_material(gpu, &world.scene, &sm.material, true, vfs, pack);
-                let bind = mesh.submesh_vertices(si);
-                let (vbo, ibo, index_type, ic) = if sm.has_skinning {
-                    if reuse_skin {
-                        let gm = self.skinned_meshes.get_mut(&(ent.id, si)).unwrap();
-                        gm.last_used = self.frame_index;
-                        (gm.vbo, gm.ibo, gm.index_type, gm.index_count)
-                    } else if let Some(ref mats) = skin_mats {
-                        skin_vertices(bind, mats, &mut self.scratch_skinned);
-                        let skinned_clone = std::mem::take(&mut self.scratch_skinned);
-                        let res = self.upload_skinned_submesh(
-                            gpu,
-                            ent.id,
-                            si,
-                            &skinned_clone,
-                            &sm.indices,
-                            cached.vertex_colour,
-                        );
-                        self.scratch_skinned = skinned_clone;
-                        res?
+            if draw_base_mesh {
+                for (si, sm) in mesh.submeshes.iter().enumerate() {
+                    if sm.indices.is_empty() {
+                        continue;
+                    }
+                    let cached = self.resolve_cached_material(
+                        gpu,
+                        &world.scene,
+                        &sm.material,
+                        true,
+                        vfs,
+                        pack,
+                    );
+                    let bind = mesh.submesh_vertices(si);
+                    let (vbo, ibo, index_type, ic) = if sm.has_skinning {
+                        if reuse_skin {
+                            let gm = self.skinned_meshes.get_mut(&(ent.id, si)).unwrap();
+                            gm.last_used = self.frame_index;
+                            (gm.vbo, gm.ibo, gm.index_type, gm.index_count)
+                        } else if let Some(ref mats) = skin_mats {
+                            skin_vertices(bind, mats, &mut self.scratch_skinned);
+                            let skinned_clone = std::mem::take(&mut self.scratch_skinned);
+                            let res = self.upload_skinned_submesh(
+                                gpu,
+                                ent.id,
+                                si,
+                                &skinned_clone,
+                                &sm.indices,
+                                cached.vertex_colour,
+                            );
+                            self.scratch_skinned = skinned_clone;
+                            res?
+                        } else {
+                            self.ensure_static_entity_submesh(
+                                gpu,
+                                &ent.mesh_key,
+                                si,
+                                bind,
+                                &sm.indices,
+                                cached.vertex_colour,
+                            )?
+                        }
                     } else {
                         self.ensure_static_entity_submesh(
                             gpu,
@@ -1986,39 +2052,40 @@ impl Renderer {
                             &sm.indices,
                             cached.vertex_colour,
                         )?
+                    };
+                    let mut uniform = cached.uniform;
+                    uniform.model = model.to_cols_array();
+                    uniform.tint[0] *= ent.tint[0];
+                    uniform.tint[1] *= ent.tint[1];
+                    uniform.tint[2] *= ent.tint[2];
+                    if flash > 0.0 {
+                        uniform.emissive[0] += flash * 0.9;
+                        uniform.emissive[1] += flash * 0.45;
+                        uniform.emissive[2] += flash * 0.35;
                     }
-                } else {
-                    self.ensure_static_entity_submesh(
-                        gpu,
-                        &ent.mesh_key,
-                        si,
-                        bind,
-                        &sm.indices,
-                        cached.vertex_colour,
-                    )?
-                };
-                let mut uniform = cached.uniform;
-                uniform.model = model.to_cols_array();
-                uniform.tint[0] *= ent.tint[0];
-                uniform.tint[1] *= ent.tint[1];
-                uniform.tint[2] *= ent.tint[2];
-                if flash > 0.0 {
-                    uniform.emissive[0] += flash * 0.9;
-                    uniform.emissive[1] += flash * 0.45;
-                    uniform.emissive[2] += flash * 0.35;
-                }
-                if cached.has_scroll {
-                    uniform.uv_scroll[0] = (cached.scroll_anim[0] * time).fract();
-                    uniform.uv_scroll[1] = (cached.scroll_anim[1] * time).fract();
-                }
-                if ent_casts_shadow
-                    && matches!(
-                        cached.key.bucket,
-                        MaterialBucket::Opaque | MaterialBucket::AlphaTest
-                    )
-                {
-                    self.scratch_shadow_draws.push(ShadowCasterDraw {
-                        alpha_test: cached.key.bucket == MaterialBucket::AlphaTest,
+                    if cached.has_scroll {
+                        uniform.uv_scroll[0] = (cached.scroll_anim[0] * time).fract();
+                        uniform.uv_scroll[1] = (cached.scroll_anim[1] * time).fract();
+                    }
+                    if ent_casts_shadow
+                        && matches!(
+                            cached.key.bucket,
+                            MaterialBucket::Opaque | MaterialBucket::AlphaTest
+                        )
+                    {
+                        self.scratch_shadow_draws.push(ShadowCasterDraw {
+                            alpha_test: cached.key.bucket == MaterialBucket::AlphaTest,
+                            vbo,
+                            ibo,
+                            index_type,
+                            index_count: ic,
+                            tex: cached.tex,
+                            uniform,
+                        });
+                    }
+                    self.scratch_draws.push(PreparedDraw {
+                        key: cached.key,
+                        dist_bucket: (ent_dist / 10.0).clamp(0.0, 255.0) as u8,
                         vbo,
                         ibo,
                         index_type,
@@ -2027,36 +2094,67 @@ impl Renderer {
                         uniform,
                     });
                 }
-                self.scratch_draws.push(PreparedDraw {
-                    key: cached.key,
-                    dist_bucket: (ent_dist / 10.0).clamp(0.0, 255.0) as u8,
-                    vbo,
-                    ibo,
-                    index_type,
-                    index_count: ic,
-                    tex: cached.tex,
-                    uniform,
-                });
             }
 
-            // Skinned modular wardrobe overlays (e.g. equipped armor sets sharing hero's pose).
+            // Skinned modular wardrobe overlays (head, hair, and per-slot armor sets sharing pose).
             if has_modular {
-                for (pi, part_key) in ent.modular_parts.iter().enumerate() {
-                    let Some(pmesh) = world.meshes.get(part_key) else {
+                for (pi, part) in ent.modular_parts.iter().enumerate() {
+                    if part.slot_mask == 0 {
+                        continue;
+                    }
+                    let Some(pmesh) = world.meshes.get(&part.mesh_key) else {
                         continue;
                     };
                     for (si, sm) in pmesh.submeshes.iter().enumerate() {
                         if sm.indices.is_empty() {
                             continue;
                         }
-                        let cached = self.resolve_cached_material(
-                            gpu,
-                            &world.scene,
-                            &sm.material,
-                            true,
-                            vfs,
-                            pack,
-                        );
+                        let slot_bit = wardrobe_slot::from_material_name(&sm.material);
+                        if (slot_bit & part.slot_mask) == 0 {
+                            continue;
+                        }
+                        let mut cached = if part.force_override {
+                            if let Some(override_mat) = part.material_for_slot(slot_bit) {
+                                self.resolve_cached_material(
+                                    gpu,
+                                    &world.scene,
+                                    override_mat,
+                                    true,
+                                    vfs,
+                                    pack,
+                                )
+                            } else {
+                                self.resolve_cached_material(
+                                    gpu,
+                                    &world.scene,
+                                    &sm.material,
+                                    true,
+                                    vfs,
+                                    pack,
+                                )
+                            }
+                        } else {
+                            self.resolve_cached_material(
+                                gpu,
+                                &world.scene,
+                                &sm.material,
+                                true,
+                                vfs,
+                                pack,
+                            )
+                        };
+                        if cached.is_null_placeholder {
+                            if let Some(override_mat) = part.material_for_slot(slot_bit) {
+                                cached = self.resolve_cached_material(
+                                    gpu,
+                                    &world.scene,
+                                    override_mat,
+                                    true,
+                                    vfs,
+                                    pack,
+                                );
+                            }
+                        }
                         if cached.is_null_placeholder {
                             continue;
                         }
@@ -2083,7 +2181,7 @@ impl Renderer {
                             } else {
                                 self.ensure_static_entity_submesh(
                                     gpu,
-                                    part_key,
+                                    &part.mesh_key,
                                     si,
                                     bind,
                                     &sm.indices,
@@ -2093,7 +2191,7 @@ impl Renderer {
                         } else {
                             self.ensure_static_entity_submesh(
                                 gpu,
-                                part_key,
+                                &part.mesh_key,
                                 si,
                                 bind,
                                 &sm.indices,
@@ -2806,6 +2904,53 @@ fn compute_sun_light_vp(sun_dir: Vec3, focus: Vec3, half_ext: f32, shadow_res: u
     proj.cols[3][0] += snap_x / half_ext;
     proj.cols[3][1] += snap_y / half_ext;
     proj.mul_mat4(&view)
+}
+
+/// Alpha-composite a wardrobe overlay PNG/DDS over a base skin texture (`body.png`).
+fn composite_vfs_textures(
+    vfs: &Vfs,
+    base_path: &str,
+    overlay_path: &str,
+    max_dim: u32,
+) -> Option<DecodedTexture> {
+    let base_res = vfs.resolve(base_path)?;
+    let base_raw = vfs.read(&base_res).ok()?;
+    let mut base = texture::decode_texture(&base_raw, &base_res, max_dim).ok()?;
+    if let Some(ov_res) = vfs.resolve(overlay_path) {
+        if let Ok(ov_raw) = vfs.read(&ov_res) {
+            if let Ok(ov) = texture::decode_texture(&ov_raw, &ov_res, max_dim) {
+                let bw = base.width.max(1);
+                let bh = base.height.max(1);
+                let ow = ov.width.max(1);
+                let oh = ov.height.max(1);
+                for y in 0..bh {
+                    let oy = (y * oh / bh).min(oh - 1);
+                    for x in 0..bw {
+                        let ox = (x * ow / bw).min(ow - 1);
+                        let bi = ((y * bw + x) * 4) as usize;
+                        let oi = ((oy * ow + ox) * 4) as usize;
+                        let a = ov.rgba[oi + 3] as u32;
+                        if a == 0 {
+                            continue;
+                        }
+                        let inv = 255 - a;
+                        base.rgba[bi] =
+                            ((base.rgba[bi] as u32 * inv + ov.rgba[oi] as u32 * a + 127) / 255)
+                                as u8;
+                        base.rgba[bi + 1] =
+                            ((base.rgba[bi + 1] as u32 * inv + ov.rgba[oi + 1] as u32 * a + 127)
+                                / 255) as u8;
+                        base.rgba[bi + 2] =
+                            ((base.rgba[bi + 2] as u32 * inv + ov.rgba[oi + 2] as u32 * a + 127)
+                                / 255) as u8;
+                        base.rgba[bi + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    base.has_alpha = false;
+    Some(base)
 }
 
 /// Keep characters, armor, weapons, bosses, NPCs, pets, and UI in crisp 32-bit `Rgba8`

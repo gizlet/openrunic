@@ -826,9 +826,97 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
         );
     }
 
+    step_summons(world, dt);
     step_projectiles(world, dt, &mut events);
 
     events
+}
+
+/// Step temporary summoned companions (e.g. Engineer's Healing Bot): follow smoothly beside
+/// the hero, pulse emerald healing waves every 3s, and despawn cleanly when `summon_ttl` expires.
+fn step_summons(world: &mut GameWorld, dt: f32) {
+    let Some(ppos) = world.player().map(|p| p.transform.position) else {
+        return;
+    };
+    let mut heal_pulses: Vec<Vec3> = Vec::new();
+    let mut expired = false;
+    for e in &mut world.entities {
+        let Some(ref mut ttl) = e.summon_ttl else {
+            continue;
+        };
+        *ttl -= dt;
+        if *ttl <= 0.0 {
+            expired = true;
+            continue;
+        }
+        // Orbit slightly behind/beside the player
+        let target = ppos + Vec3::new(-1.35, 0.0, -1.15);
+        let to = Vec3::new(
+            target.x - e.transform.position.x,
+            0.0,
+            target.z - e.transform.position.z,
+        );
+        let dist = to.length();
+        if dist > 12.0 {
+            e.transform.position = world.collision.move_and_slide(target, [0.0, 0.0], e.radius);
+        } else if dist > 0.65 {
+            let dir = to / dist;
+            let spd = e.move_speed.max(6.8);
+            e.transform.position = world.collision.move_and_slide(
+                e.transform.position,
+                [dir.x * spd * dt, dir.z * spd * dt],
+                e.radius,
+            );
+            e.facing_yaw = lerp_angle(e.facing_yaw, dir.x.atan2(dir.z), (dt * 10.0).min(1.0));
+            e.sync_rotation_from_yaw();
+            e.state = EntityState::Move;
+            e.anim.play("Run", true, 0.12);
+        } else {
+            e.state = EntityState::Idle;
+            e.anim.play("Idle", true, 0.15);
+        }
+        e.heal_pulse_timer -= dt;
+        if e.heal_pulse_timer <= 0.0 {
+            e.heal_pulse_timer = 3.0;
+            heal_pulses.push(e.transform.position);
+        }
+    }
+    for bpos in heal_pulses {
+        world.particles.spawn_burst(
+            bpos + Vec3::new(0.0, 0.9, 0.0),
+            14,
+            [0.32, 0.96, 0.56, 1.0],
+            3.4,
+        );
+        if let Some(p) = world.player_mut() {
+            if p.is_alive() {
+                let heal = (p.max_hp * 0.08).max(6.0);
+                let before = p.hp;
+                p.hp = (p.hp + heal).min(p.max_hp);
+                let gained = p.hp - before;
+                if gained > 0.5 {
+                    let fp = p.transform.position + Vec3::new(0.0, 2.0, 0.0);
+                    world.push_floating_text(
+                        fp,
+                        format!("+{:.0}", gained.round()),
+                        [0.36, 0.98, 0.52, 1.0],
+                    );
+                }
+            }
+        }
+        if let Some(pet_id) = world.pet_id {
+            if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pet_id) {
+                if pet.is_alive() {
+                    pet.hp = (pet.hp + pet.max_hp * 0.10).min(pet.max_hp);
+                }
+            }
+        }
+    }
+    if expired {
+        world
+            .entities
+            .retain(|e| e.summon_ttl.is_none_or(|t| t > 0.0));
+    }
 }
 
 fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
@@ -1341,6 +1429,32 @@ fn try_cast_player_skill(
     }
     world.skills.start_cooldown(&sid, def.cooldown);
     let col = def.element.color();
+    // Mobility skills physically dash/leap through walkable terrain before triggering their impact.
+    let dash_dir_dist: Option<(Vec3, f32)> = match sid.as_str() {
+        "onslaught" | "shadowburst" | "shadowleap" | "wolfstrike" | "bladerush" => Some((fwd, 4.8)),
+        "dash" => Some((-fwd, 4.4)), // Outlander Rune Vault backflip
+        _ => None,
+    };
+    let mut cast_origin = origin;
+    if let Some((ddir, total_dist)) = dash_dir_dist {
+        let steps = 6usize;
+        let step_len = total_dist / steps as f32;
+        let mut cur = origin;
+        for s_i in 0..steps {
+            cur = world
+                .collision
+                .move_and_slide(cur, [ddir.x * step_len, ddir.z * step_len], 0.45);
+            if s_i % 2 == 0 {
+                world
+                    .particles
+                    .spawn_burst(cur + Vec3::new(0.0, 0.85, 0.0), 6, col, 2.8);
+            }
+        }
+        if let Some(p) = world.player_mut() {
+            p.transform.position = cur;
+        }
+        cast_origin = cur;
+    }
     let elem_bonus = if def.element != crate::Element::Physical {
         1.0 + world.derived.elem_bonus * 0.005
     } else {
@@ -1355,7 +1469,7 @@ fn try_cast_player_skill(
     match def.kind {
         SkillKind::MeleeArc => {
             world.particles.spawn_burst(
-                origin + fwd * 1.4 + Vec3::new(0.0, 0.9, 0.0),
+                cast_origin + fwd * 1.4 + Vec3::new(0.0, 0.9, 0.0),
                 18,
                 col,
                 5.2,
@@ -1364,7 +1478,7 @@ fn try_cast_player_skill(
                 world,
                 pid,
                 Faction::Player,
-                origin + fwd * (def.range * 0.55),
+                cast_origin + fwd * (def.range * 0.55),
                 def.radius.max(2.0),
                 dmg,
                 5.5,
@@ -1376,7 +1490,7 @@ fn try_cast_player_skill(
                 id: 0,
                 owner: pid,
                 faction: Faction::Player,
-                pos: origin + Vec3::new(0.0, 1.05, 0.0) + fwd * 0.7,
+                pos: cast_origin + Vec3::new(0.0, 1.05, 0.0) + fwd * 0.7,
                 vel: fwd * 17.5,
                 radius: 0.42,
                 damage: dmg,
@@ -1399,7 +1513,7 @@ fn try_cast_player_skill(
                     id: 0,
                     owner: pid,
                     faction: Faction::Player,
-                    pos: origin + Vec3::new(0.0, 1.05, 0.0) + dir * 0.65,
+                    pos: cast_origin + Vec3::new(0.0, 1.05, 0.0) + dir * 0.65,
                     vel: dir * 16.5,
                     radius: 0.34,
                     damage: dmg,
@@ -1414,7 +1528,11 @@ fn try_cast_player_skill(
             }
         }
         SkillKind::AoE => {
-            let center = origin + fwd * (def.range * 0.6).min(6.5);
+            let center = if dash_dir_dist.is_some() {
+                cast_origin
+            } else {
+                cast_origin + fwd * (def.range * 0.6).min(6.5)
+            };
             world
                 .particles
                 .spawn_burst(center + Vec3::new(0.0, 0.6, 0.0), 26, col, 6.0);
@@ -1443,13 +1561,22 @@ fn try_cast_player_skill(
             let rad = def.radius.max(3.8);
             world
                 .particles
-                .spawn_burst(origin + Vec3::new(0.0, 0.7, 0.0), 28, col, 6.8);
-            apply_aoe_damage(world, pid, Faction::Player, origin, rad, dmg, 6.5, events);
+                .spawn_burst(cast_origin + Vec3::new(0.0, 0.7, 0.0), 28, col, 6.8);
+            apply_aoe_damage(
+                world,
+                pid,
+                Faction::Player,
+                cast_origin,
+                rad,
+                dmg,
+                6.5,
+                events,
+            );
             if let Some((bk, dur, mag)) = debuff {
                 for e in &mut world.entities {
                     if e.is_alive()
                         && e.faction == Faction::Hostile
-                        && e.transform.position.distance(origin) <= rad + e.radius
+                        && e.transform.position.distance(cast_origin) <= rad + e.radius
                     {
                         e.apply_buff(bk, dur, mag);
                     }
@@ -1459,13 +1586,13 @@ fn try_cast_player_skill(
         SkillKind::Buff => {
             world
                 .particles
-                .spawn_burst(origin + Vec3::new(0.0, 1.0, 0.0), 16, col, 3.8);
+                .spawn_burst(cast_origin + Vec3::new(0.0, 1.0, 0.0), 16, col, 3.8);
         }
         SkillKind::Passive => {}
     }
     events.push(SimEvent::SkillCast {
         skill_id: sid,
-        pos: origin,
+        pos: cast_origin,
         color: col,
     });
 }
@@ -1641,5 +1768,65 @@ mod tests {
         }
         let hp_after = world.entities.iter().find(|e| e.id == boss_id).unwrap().hp;
         assert!(hp_after < hp_before, "burn DoT should reduce boss HP");
+    }
+
+    #[test]
+    fn dash_skill_timed_vfx_and_healing_bot_summon() {
+        let mut world = GameWorld::new();
+        world.skills.ensure_class(0); // Engineer
+        world.skills.learn("onslaught");
+        world.skills.bind_hotbar(1, "onslaught");
+        let mut hero = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        hero.hp = 50.0;
+        hero.max_hp = 140.0;
+        hero.mp = 100.0;
+        hero.max_mp = 100.0;
+        hero.facing_yaw = 0.0; // faces +Z
+        world.spawn_entity(hero);
+
+        let inp = SimInput {
+            cast_skill: Some(1),
+            ..Default::default()
+        };
+        step_gameplay(&mut world, 0.016, &inp);
+        let after_dash = world.player().unwrap().transform.position;
+        assert!(
+            after_dash.z > 3.5,
+            "onslaught should dash hero forward along +Z, got {after_dash:?}"
+        );
+
+        // Timed particle emitter should emit particles and clean itself up once expired.
+        let def = openrunic_formats::particle::ParticleEmitterDef::default();
+        world.spawn_timed_emitter(Vec3::ZERO, &[def], 0.25);
+        assert_eq!(world.particles.emitters.len(), 1);
+        for _ in 0..10 {
+            world.step(0.04, &SimInput::default());
+        }
+        assert!(
+            world.particles.emitters.is_empty(),
+            "timed skill VFX emitter should expire cleanly"
+        );
+
+        // Summoned Healing Bot should pulse healing and despawn after summon_ttl.
+        let mut bot = Entity::new("Healing Bot", EntityKind::Pet, Faction::Player, Vec3::ZERO);
+        bot.summon_ttl = Some(0.35);
+        bot.heal_pulse_timer = 0.05;
+        let bot_id = world.spawn_entity(bot);
+        assert!(
+            world.pet_id.is_none(),
+            "temporary summon must not overwrite primary pet_id"
+        );
+        let hp_before = world.player().unwrap().hp;
+        for _ in 0..12 {
+            world.step(0.04, &SimInput::default());
+        }
+        assert!(
+            world.player().unwrap().hp > hp_before + 5.0,
+            "healing bot pulse should restore player HP"
+        );
+        assert!(
+            !world.entities.iter().any(|e| e.id == bot_id),
+            "expired healing bot summon should despawn"
+        );
     }
 }
