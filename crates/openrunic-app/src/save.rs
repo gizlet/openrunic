@@ -435,10 +435,8 @@ impl SharedStash {
         atomic_write(&save_dir.join(STASH_FILENAME), &json, true)
     }
 
-    #[allow(dead_code)]
     pub const MAX_ITEMS: usize = 40;
 
-    #[allow(dead_code)]
     pub fn deposit_gold(&mut self, amount: u32, player_gold: &mut u32) -> u32 {
         let moved = amount.min(*player_gold);
         *player_gold -= moved;
@@ -446,7 +444,6 @@ impl SharedStash {
         moved
     }
 
-    #[allow(dead_code)]
     pub fn withdraw_gold(&mut self, amount: u32, player_gold: &mut u32) -> u32 {
         let moved = amount.min(self.gold);
         self.gold -= moved;
@@ -454,7 +451,6 @@ impl SharedStash {
         moved
     }
 
-    #[allow(dead_code)]
     pub fn deposit_item(&mut self, item: String) -> bool {
         if self.items.len() >= Self::MAX_ITEMS {
             return false;
@@ -463,7 +459,6 @@ impl SharedStash {
         true
     }
 
-    #[allow(dead_code)]
     pub fn withdraw_item(&mut self, idx: usize) -> Option<String> {
         if idx < self.items.len() {
             Some(self.items.remove(idx))
@@ -665,13 +660,29 @@ mod tests {
         s2.difficulty = 2;
         s2.active_quests = vec!["q_echo_pass:slay_foes=2".into()];
         s2.seen_tutorials = vec!["tut_move".into()];
+        s2.equipped_items = vec!["v1|axe|Iron Axe|E0|0|1||||10.0|15.0|0.0|1|1|0|25|;".into()];
+        s2.bag_items = vec!["v1|gem|Void Ember|G6:40|1|1||||0.0|0.0|0.0|0|1|0|30|;".into()];
+        s2.id_scrolls = 4;
+        s2.tp_scrolls = 2;
+        s2.skill_points = 3;
+        s2.learned_skills = vec!["eviscerate:2".into()];
+        s2.hotbar = vec!["eviscerate".into(), "".into(), "".into()];
         s2.saved_epoch_secs = 200;
         s2.save_slot(&dir, 1).unwrap();
         let loaded = SaveData::load_slot(&dir, 1).unwrap();
+        assert_eq!(loaded.schema, SAVE_SCHEMA_VERSION);
         assert_eq!(loaded.name, "狼牙战士");
         assert_eq!(loaded.pet_name, "灰狼");
         assert!(loaded.hardcore);
         assert_eq!(loaded.active_quests, vec!["q_echo_pass:slay_foes=2"]);
+        assert_eq!(loaded.equipped_items.len(), 1);
+        assert_eq!(loaded.bag_items.len(), 1);
+        assert_eq!(
+            (loaded.id_scrolls, loaded.tp_scrolls, loaded.skill_points),
+            (4, 2, 3)
+        );
+        assert_eq!(loaded.learned_skills, vec!["eviscerate:2"]);
+        assert_eq!(loaded.hotbar[0], "eviscerate");
         let all = SaveData::list_slots(&dir);
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].slot, 1);

@@ -910,14 +910,32 @@ pub fn roll_loot_item(
 
     let (base_name, icon, mesh, wardrobe, mut min_d, mut max_d, mut armor, tpl_id) =
         if let Some(t) = template {
+            // Scale stats smoothly down/up to the drop's level band so a Lv.1 shop or goblin
+            // never drops Lv.40 endgame armor (while keeping authentic TL2 names, icons & meshes).
+            let tl = t.level.max(1) as f32;
+            let scale = ((lv as f32 + 2.0) / (tl + 2.0)).clamp(0.12, 1.5);
+            let mut md = t.min_dmg * scale;
+            let mut xd = t.max_dmg * scale;
+            let mut ar = t.armor * scale;
+            if slot == EquipSlot::MainHand {
+                let cap = (16.0 + lv as f32 * 5.5) * 1.4;
+                md = md.clamp(8.0 + lv as f32 * 2.5, cap);
+                xd = xd.clamp(md * 1.18, cap * 1.35);
+            } else if !matches!(
+                slot,
+                EquipSlot::Ring1 | EquipSlot::Ring2 | EquipSlot::Amulet
+            ) {
+                let cap = 12.0 + lv as f32 * 5.0;
+                ar = ar.clamp(4.0 + lv as f32 * 1.5, cap);
+            }
             (
                 t.display_name.clone(),
                 t.icon.clone().unwrap_or_default(),
                 t.mesh.clone().unwrap_or_default(),
                 t.wardrobe_mesh.clone().unwrap_or_default(),
-                t.min_dmg,
-                t.max_dmg,
-                t.armor,
+                md,
+                xd,
+                ar,
                 t.id.clone(),
             )
         } else {

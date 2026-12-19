@@ -98,6 +98,16 @@ pub struct SaveSlotCard {
     pub playtime_label: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct ServiceEntry {
+    pub name: String,
+    pub sub: String,
+    pub price_label: String,
+    pub color: [f32; 4],
+    pub icon: String,
+    pub is_gem: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CharCreateView<'a> {
     pub row: usize,
@@ -170,6 +180,19 @@ pub enum UiScreen<'a> {
     NpcDialog {
         speaker: &'a str,
         body: &'a str,
+        options: &'a [&'a str],
+        cursor: usize,
+    },
+    ServiceList {
+        title: &'a str,
+        tabs: &'a [&'a str],
+        tab: usize,
+        cursor: usize,
+        gold: u32,
+        stash_gold: Option<u32>,
+        entries: &'a [ServiceEntry],
+        empty_msg: &'a str,
+        hint: &'a str,
     },
     Death {
         cursor: usize,
@@ -373,9 +396,28 @@ pub fn build_ui_frame(
         UiScreen::SkillTree { tree_idx, cursor } => draw_skill_tree(
             batch, atlas, width, height, s, art, zh, world, tree_idx, cursor,
         ),
-        UiScreen::NpcDialog { speaker, body } => {
-            draw_npc_dialog(batch, atlas, width, height, s, zh, speaker, body)
-        }
+        UiScreen::NpcDialog {
+            speaker,
+            body,
+            options,
+            cursor,
+        } => draw_npc_dialog(
+            batch, atlas, width, height, s, zh, speaker, body, options, cursor,
+        ),
+        UiScreen::ServiceList {
+            title,
+            tabs,
+            tab,
+            cursor,
+            gold,
+            stash_gold,
+            entries,
+            empty_msg,
+            hint,
+        } => draw_service_list(
+            batch, atlas, width, height, s, art, zh, title, tabs, tab, cursor, gold, stash_gold,
+            entries, empty_msg, hint,
+        ),
         UiScreen::Death {
             cursor,
             hardcore,
@@ -1800,10 +1842,10 @@ fn draw_playing_widgets(
                     .total_cmp(&b.transform.position.distance(ppos))
             })
         {
-            let bw = 208.0 * s;
+            let bw = 196.0 * s;
             let bh = 10.0 * s;
             let bx = (width - bw) * 0.5;
-            let by = 22.0 * s;
+            let by = if show_telemetry { 68.0 * s } else { 22.0 * s };
             let frac = (boss.hp / boss.max_hp.max(1.0)).clamp(0.0, 1.0);
             draw_centered(
                 batch,
@@ -2831,6 +2873,195 @@ fn draw_death(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_service_list(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    s: f32,
+    art: &UiArt,
+    zh: bool,
+    title: &str,
+    tabs: &[&str],
+    tab: usize,
+    cursor: usize,
+    gold: u32,
+    stash_gold: Option<u32>,
+    entries: &[ServiceEntry],
+    empty_msg: &str,
+    hint: &str,
+) {
+    batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
+    let pw = 426.0 * s;
+    let ph = 268.0 * s;
+    let px = (width - pw) * 0.5;
+    let py = (height - ph) * 0.5 - 6.0 * s;
+    batch.rect(atlas, px, py, pw, ph, PANEL_BG);
+    batch.border_rect(atlas, px, py, pw, ph, 1.6, GOLD);
+    batch.text(atlas, px + 14.0 * s, py + 8.0 * s, 0.86 * s, GOLD_HI, title);
+    let gold_str = if let Some(sg) = stash_gold {
+        format!(
+            "{}: {gold}G  |  {}: {sg}G",
+            tr(zh, "Gold", "金币"),
+            tr(zh, "Stash", "共享箱")
+        )
+    } else {
+        format!("{}: {gold}G", tr(zh, "Gold", "金币"))
+    };
+    let gw = atlas.measure_text(&gold_str, 0.56 * s);
+    batch.text(
+        atlas,
+        px + pw - gw - 12.0 * s,
+        py + 11.0 * s,
+        0.56 * s,
+        GOLD,
+        &gold_str,
+    );
+
+    let mut list_y = py + 29.0 * s;
+    if !tabs.is_empty() {
+        let tw = (pw - 28.0 * s) / tabs.len() as f32;
+        for (i, tlbl) in tabs.iter().enumerate() {
+            let tx = px + 14.0 * s + i as f32 * tw;
+            let sel = i == tab % tabs.len();
+            batch.rect(
+                atlas,
+                tx + 2.0 * s,
+                list_y,
+                tw - 4.0 * s,
+                17.0 * s,
+                if sel {
+                    ROW_HI
+                } else {
+                    [0.08, 0.09, 0.15, 0.92]
+                },
+            );
+            batch.border_rect(
+                atlas,
+                tx + 2.0 * s,
+                list_y,
+                tw - 4.0 * s,
+                17.0 * s,
+                if sel { 1.5 } else { 0.9 },
+                if sel { GOLD_HI } else { BRONZE },
+            );
+            draw_centered(
+                batch,
+                atlas,
+                tx + tw * 0.5,
+                list_y + 4.0 * s,
+                0.62 * s,
+                if sel { GOLD_HI } else { TEXT_DIM },
+                tlbl,
+            );
+        }
+        list_y += 23.0 * s;
+    }
+
+    let visible = 6usize;
+    let row_h = 30.0 * s;
+    let gap = 3.5 * s;
+    if entries.is_empty() {
+        draw_centered(
+            batch,
+            atlas,
+            px + pw * 0.5,
+            list_y + 72.0 * s,
+            0.70 * s,
+            TEXT_DIM,
+            empty_msg,
+        );
+    } else {
+        let sel_idx = cursor % entries.len();
+        let scroll = sel_idx.saturating_sub(visible - 1);
+        for (vi, idx) in (scroll..entries.len().min(scroll + visible)).enumerate() {
+            let e = &entries[idx];
+            let sel = idx == sel_idx;
+            let rx = px + 14.0 * s;
+            let rw = pw - 28.0 * s;
+            let ry = list_y + vi as f32 * (row_h + gap);
+            batch.rect(
+                atlas,
+                rx,
+                ry,
+                rw,
+                row_h,
+                if sel {
+                    ROW_HI
+                } else {
+                    [0.08, 0.09, 0.15, 0.92]
+                },
+            );
+            batch.border_rect(
+                atlas,
+                rx,
+                ry,
+                rw,
+                row_h,
+                if sel { 1.6 } else { 0.8 },
+                if sel {
+                    GOLD_HI
+                } else {
+                    [e.color[0], e.color[1], e.color[2], 0.7]
+                },
+            );
+            let isz = 22.0 * s;
+            let ix = rx + 5.0 * s;
+            let iy = ry + (row_h - isz) * 0.5;
+            let sp = art.icon(&e.icon).or(match e.icon.as_str() {
+                "hp" => art.icon_hp_potion,
+                "mp" => art.icon_mp_potion,
+                "id" => art.icon_id_scroll,
+                "tp" => art.icon_tp_scroll,
+                _ if e.is_gem => art.icon_ember,
+                _ => None,
+            });
+            if let Some(sp) = sp {
+                batch.sprite(sp.tex, ix, iy, isz, isz, sp.uv, WHITE);
+            } else {
+                batch.rect(
+                    atlas,
+                    ix,
+                    iy,
+                    isz,
+                    isz,
+                    [e.color[0] * 0.3, e.color[1] * 0.3, e.color[2] * 0.3, 0.9],
+                );
+            }
+            batch.border_rect(atlas, ix, iy, isz, isz, 0.8, e.color);
+            let tx = ix + isz + 8.0 * s;
+            let pr_w = atlas.measure_text(&e.price_label, 0.58 * s);
+            batch.text(
+                atlas,
+                tx,
+                ry + 3.5 * s,
+                0.60 * s,
+                e.color,
+                &atlas.truncate_to_width(&e.name, 0.60 * s, rw - isz - pr_w - 28.0 * s),
+            );
+            batch.text(
+                atlas,
+                tx,
+                ry + 16.0 * s,
+                0.48 * s,
+                TEXT_DIM,
+                &atlas.truncate_to_width(&e.sub, 0.48 * s, rw - isz - pr_w - 28.0 * s),
+            );
+            batch.text(
+                atlas,
+                rx + rw - pr_w - 8.0 * s,
+                ry + 9.5 * s,
+                0.58 * s,
+                GOLD_HI,
+                &e.price_label,
+            );
+        }
+    }
+
+    draw_hint_bar(batch, atlas, width, height, s, hint);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_npc_dialog(
     batch: &mut HudBatch,
     atlas: &mut FontAtlas,
@@ -2840,9 +3071,15 @@ fn draw_npc_dialog(
     zh: bool,
     speaker: &str,
     body: &str,
+    options: &[&str],
+    cursor: usize,
 ) {
-    let bw = (width - 60.0 * s).min(420.0 * s);
-    let bh = 78.0 * s;
+    let bw = (width - 60.0 * s).min(426.0 * s);
+    let bh = if options.len() > 1 {
+        98.0 * s
+    } else {
+        78.0 * s
+    };
     let bx = (width - bw) * 0.5;
     let by = height - bh - 76.0 * s;
     batch.rect(atlas, bx, by, bw, bh, [0.05, 0.06, 0.12, 0.94]);
@@ -2869,22 +3106,64 @@ fn draw_npc_dialog(
         bx + 12.0 * s,
         by + 29.0 * s,
         bw - 24.0 * s,
-        13.0 * s,
+        12.5 * s,
         3,
-        0.70 * s,
+        0.64 * s,
         TEXT_MAIN,
         body,
     );
-    let prompt = tr(zh, "[A / B] Close", "[A / B] 关闭");
-    let pw = atlas.measure_text(prompt, 0.60 * s);
-    batch.text(
-        atlas,
-        bx + bw - pw - 10.0 * s,
-        by + bh - 14.0 * s,
-        0.60 * s,
-        GOLD,
-        prompt,
-    );
+    if !options.is_empty() {
+        let oy = by + bh - 24.0 * s;
+        let ow = ((bw - 28.0 * s) / options.len().max(1) as f32).min(96.0 * s);
+        let total = ow * options.len() as f32 + 6.0 * s * options.len().saturating_sub(1) as f32;
+        let mut ox = bx + (bw - total) * 0.5;
+        let sel_idx = cursor % options.len();
+        for (i, opt) in options.iter().enumerate() {
+            let sel = i == sel_idx;
+            batch.rect(
+                atlas,
+                ox,
+                oy,
+                ow,
+                16.0 * s,
+                if sel {
+                    ROW_HI
+                } else {
+                    [0.09, 0.10, 0.16, 0.92]
+                },
+            );
+            batch.border_rect(
+                atlas,
+                ox,
+                oy,
+                ow,
+                16.0 * s,
+                if sel { 1.4 } else { 0.8 },
+                if sel { GOLD_HI } else { BRONZE },
+            );
+            draw_centered(
+                batch,
+                atlas,
+                ox + ow * 0.5,
+                oy + 3.5 * s,
+                0.56 * s,
+                if sel { GOLD_HI } else { TEXT_MAIN },
+                opt,
+            );
+            ox += ow + 6.0 * s;
+        }
+    } else {
+        let prompt = tr(zh, "[A / B] Close", "[A / B] 关闭");
+        let pw = atlas.measure_text(prompt, 0.60 * s);
+        batch.text(
+            atlas,
+            bx + bw - pw - 10.0 * s,
+            by + bh - 14.0 * s,
+            0.60 * s,
+            GOLD,
+            prompt,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3029,9 +3308,26 @@ mod tests {
                 cursor: 0,
                 stash_gold: 250,
             },
+            UiScreen::SkillTree {
+                tree_idx: 0,
+                cursor: 0,
+            },
             UiScreen::NpcDialog {
                 speaker: "Guard",
                 body: "Welcome to the Enclave.",
+                options: &["Shop", "Close"],
+                cursor: 0,
+            },
+            UiScreen::ServiceList {
+                title: "SHOP",
+                tabs: &["Buy", "Sell"],
+                tab: 0,
+                cursor: 0,
+                gold: 120,
+                stash_gold: None,
+                entries: &[],
+                empty_msg: "Empty",
+                hint: "[B] Close",
             },
             UiScreen::Death {
                 cursor: 0,
