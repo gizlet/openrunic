@@ -35,7 +35,7 @@ use openrunic_pack::PackedDataset;
 use openrunic_world::scene::{SceneMaterial, StaticBatch, StaticVertex};
 use openrunic_world::GameWorld;
 
-use crate::hud::HudBatch;
+use crate::hud::{HudArt, HudBatch, NineSlice};
 use crate::shader::{
     self, BlitUniforms, HudUniforms, QuadVertex, SkyUniforms, ViewProjUniforms, WorldDrawUniforms,
     WorldFrameUniforms, WorldVertex, HUD_VERTEX_LAYOUT, MAX_POINT_LIGHTS, QUAD_VERTEX_LAYOUT,
@@ -747,6 +747,26 @@ impl Renderer {
         })
     }
 
+    fn nine_slice_from_catalog(
+        &mut self,
+        gpu: &mut GfxDevice,
+        vfs: &Vfs,
+        cat: &ImagesetCatalog,
+        names: [&str; 9],
+    ) -> Option<NineSlice> {
+        Some(NineSlice {
+            tl: self.sprite_from_catalog(gpu, vfs, cat, names[0])?,
+            t: self.sprite_from_catalog(gpu, vfs, cat, names[1])?,
+            tr: self.sprite_from_catalog(gpu, vfs, cat, names[2])?,
+            l: self.sprite_from_catalog(gpu, vfs, cat, names[3])?,
+            c: self.sprite_from_catalog(gpu, vfs, cat, names[4])?,
+            r: self.sprite_from_catalog(gpu, vfs, cat, names[5])?,
+            bl: self.sprite_from_catalog(gpu, vfs, cat, names[6])?,
+            b: self.sprite_from_catalog(gpu, vfs, cat, names[7])?,
+            br: self.sprite_from_catalog(gpu, vfs, cat, names[8])?,
+        })
+    }
+
     /// Load curated official UI sprites & loading screens from the game VFS (graceful `None` on
     /// `--demo-scene` or if any sheet is absent).
     pub fn load_ui_art(&mut self, gpu: &mut GfxDevice, vfs: &Vfs) -> UiArt {
@@ -755,6 +775,10 @@ impl Renderer {
             &[
                 "media/ui/hud/mainmenutexturesheets.imageset",
                 "media/ui/hud/ingametexturesheets.imageset",
+                "media/ui/hud/ingametexturesheets1.imageset",
+                "media/ui/hud/ingametexturesheets2.imageset",
+                "media/ui/hud/ingametexturesheets3.imageset",
+                "media/ui/hud/ingametexturesheets4.imageset",
                 "media/ui/hud/ingametexturesheets5.imageset",
                 "media/ui/hud/ingametexturesheets6.imageset",
                 "media/ui/icons/characters/characters.imageset",
@@ -814,7 +838,126 @@ impl Renderer {
             .iter()
             .map(|k| self.sprite_from_catalog(gpu, vfs, &cat, k))
             .collect();
+        let hud = HudArt {
+            sphere_frame: self.sprite_from_catalog(gpu, vfs, &cat, "ig_hpmpsphere_base"),
+            hp_well: self.sprite_from_catalog(gpu, vfs, &cat, "ig_hpsphere_base"),
+            mp_well: self.sprite_from_catalog(gpu, vfs, &cat, "ig_mpsphere_base"),
+            sphere_grey: self.sprite_from_catalog(gpu, vfs, &cat, "ig_hpmpsphere_health_grey"),
+            hp_liquid: self.sprite_from_catalog(gpu, vfs, &cat, "ig_hpmpsphere_health"),
+            mp_liquid: self.sprite_from_catalog(gpu, vfs, &cat, "ig_hpmpsphere_mana"),
+            sphere_spec: self.sprite_from_catalog(gpu, vfs, &cat, "ig_sphere_spec"),
+            hotkeys_bar: self.sprite_from_catalog(gpu, vfs, &cat, "ig_hotkeys"),
+            skill_slot_frame: self.sprite_from_catalog(gpu, vfs, &cat, "ig_hud_skillframe"),
+            xp_bar_base: self.sprite_from_catalog(gpu, vfs, &cat, "ig_experiencebar_base"),
+            xp_bar_fill: self.sprite_from_catalog(gpu, vfs, &cat, "ig_experiencebar_bar"),
+            charge_frame: [
+                self.sprite_from_catalog(gpu, vfs, &cat, "ig_charge_engineer_frame"),
+                self.sprite_from_catalog(gpu, vfs, &cat, "ig_charge_outlander_frame"),
+                self.sprite_from_catalog(gpu, vfs, &cat, "ig_charge_embermage_frame"),
+                self.sprite_from_catalog(gpu, vfs, &cat, "ig_charge_berserk_frame"),
+            ],
+            charge_bar: [
+                self.sprite_from_catalog(gpu, vfs, &cat, "ig_charge_engineer_bar"),
+                self.sprite_from_catalog(gpu, vfs, &cat, "ig_charge_outlander_bar"),
+                self.sprite_from_catalog(gpu, vfs, &cat, "ig_charge_embermage_bar"),
+                self.sprite_from_catalog(gpu, vfs, &cat, "ig_charge_berserk_bar"),
+            ],
+            charge_overlay: [
+                None,
+                self.sprite_from_catalog(gpu, vfs, &cat, "ig_charge_outlander_overlay"),
+                self.sprite_from_catalog(gpu, vfs, &cat, "ig_charge_embermage_overlay"),
+                self.sprite_from_catalog(gpu, vfs, &cat, "ig_charge_berserk_overlay"),
+            ],
+            pet_health_base: self.sprite_from_catalog(gpu, vfs, &cat, "ig_pet_health_base"),
+            pet_health_bar: self.sprite_from_catalog(gpu, vfs, &cat, "ig_pet_health_bar"),
+            automap_frame: self.sprite_from_catalog(gpu, vfs, &cat, "ig_automap"),
+            boss_hp_base: self.sprite_from_catalog(gpu, vfs, &cat, "ig_boss_health_base"),
+            boss_hp_bar: self.sprite_from_catalog(gpu, vfs, &cat, "ig_boss_health_bar"),
+            champ_hp_base: self.sprite_from_catalog(gpu, vfs, &cat, "ig_champion_health_base"),
+            champ_hp_bar: self.sprite_from_catalog(gpu, vfs, &cat, "ig_champion_health_bar"),
+            panel_bold: self.nine_slice_from_catalog(
+                gpu,
+                vfs,
+                &cat,
+                [
+                    "ig_menu_frame_bold_topleft",
+                    "ig_menu_frame_bold_top",
+                    "ig_menu_frame_bold_topright",
+                    "ig_menu_frame_bold_left",
+                    "ig_menu_frame_bold_middle",
+                    "ig_menu_frame_bold_right",
+                    "ig_menu_frame_bold_bottomleft",
+                    "ig_menu_frame_bold_bottom",
+                    "ig_menu_frame_bold_bottomright",
+                ],
+            ),
+            panel_frame: self.nine_slice_from_catalog(
+                gpu,
+                vfs,
+                &cat,
+                [
+                    "ig_frameb_topleft_corner",
+                    "ig_frameb_top_tweener",
+                    "ig_frameb_topright_corner",
+                    "ig_frameb_left_tweener",
+                    "ig_frameb_center",
+                    "ig_frameb_right_tweener",
+                    "ig_frameb_btmleft_corner",
+                    "ig_frameb_btm_tweener",
+                    "ig_frameb_btmright_corner",
+                ],
+            ),
+            panel_trans: self.nine_slice_from_catalog(
+                gpu,
+                vfs,
+                &cat,
+                [
+                    "ig_frameb_transparency_topleft_corner",
+                    "ig_frameb_transparency_top_tweener",
+                    "ig_frameb_transparency_topright_corner",
+                    "ig_frameb_transparency_left_tweener",
+                    "ig_frameb_transparency_center",
+                    "ig_frameb_transparency_right_tweener",
+                    "ig_frameb_transparency_btmleft_corner",
+                    "ig_frameb_transparency_btm_tweener",
+                    "ig_frameb_transparency_btmright_corner",
+                ],
+            ),
+            tooltip_frame: self.nine_slice_from_catalog(
+                gpu,
+                vfs,
+                &cat,
+                [
+                    "tooltip_top_topleft_corner",
+                    "tooltip_top_top_tweener",
+                    "tooltip_top_topright_corner",
+                    "tooltip_top_left_tweener",
+                    "tooltip_top_center",
+                    "tooltip_top_right_tweener",
+                    "tooltip_top_btmleft_corner",
+                    "tooltip_top_btm_tweener",
+                    "tooltip_top_btmright_corner",
+                ],
+            ),
+            row_frame: self.nine_slice_from_catalog(
+                gpu,
+                vfs,
+                &cat,
+                [
+                    "framee1_topleft_corner",
+                    "framee1_top_tweener",
+                    "framee1_topright_corner",
+                    "framee1_left_tweener",
+                    "framee1_center",
+                    "framee1_right_tweener",
+                    "framee1_btmleft_corner",
+                    "framee1_btm_tweener",
+                    "framee1_btmright_corner",
+                ],
+            ),
+        };
         UiArt {
+            hud,
             runic_logo: self.sprite_from_catalog(gpu, vfs, &cat, "runiclogolarge"),
             mainmenu_logo: self.sprite_from_catalog(gpu, vfs, &cat, "mainmenu_logo"),
             letterbox_top: self.sprite_from_catalog(
@@ -882,7 +1025,7 @@ impl Renderer {
             return;
         }
         // Keep persistent UI texture count bounded on 1 GB handhelds.
-        let max_sheets = if self.handheld { 28 } else { 96 };
+        let max_sheets = if self.handheld { 36 } else { 96 };
         let sp = if self.ui_textures.len() < max_sheets {
             self.sprite_from_catalog(gpu, vfs, cat, &key)
         } else {
