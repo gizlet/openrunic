@@ -480,9 +480,19 @@ pub const QUICK_ZONES: &[(&str, &str, &str)] = &[
         "media/layouts/act1_pass2/1x1single_room_b/pass2_lm_a.layout",
     ),
     (
-        "Crows' Pass",
-        "乌鸦隘口",
+        "Defiled Crypt (Act 1 Dungeon)",
+        "亵渎墓穴（第一章随机地牢）",
+        "media/layouts/catacomb/defiledcrypt_small_rules.template",
+    ),
+    (
+        "Crows' Pass (General Grell)",
+        "乌鸦隘口（格雷尔将军）",
         "media/layouts/act1_pass3/1x1single_room_b/pass3_lm_a.layout",
+    ),
+    (
+        "Wellspring Temple (Act 1 Finale)",
+        "涌泉神殿（第一章终局 Boss）",
+        "media/layouts/esthshrine/rules.template",
     ),
     (
         "Zeryphesh (Act 2 Town)",
@@ -499,11 +509,25 @@ pub fn zone_display_name(path_or_name: &str, zh: bool) -> String {
         } else {
             "Echo Pass".into()
         }
-    } else if lower.contains("act1_town") || lower.contains("estherian") {
+    } else if lower.contains("act1_town")
+        || lower.contains("estherian") && !lower.contains("shrine")
+    {
         if zh {
             "埃斯特里亚飞地".into()
         } else {
             "Estherian Enclave".into()
+        }
+    } else if lower.contains("defiledcrypt") || lower.contains("catacomb") {
+        if zh {
+            "亵渎墓穴".into()
+        } else {
+            "Defiled Crypt".into()
+        }
+    } else if lower.contains("esthshrine") || lower.contains("wellspring") {
+        if zh {
+            "涌泉神殿".into()
+        } else {
+            "Wellspring Temple".into()
         }
     } else if lower.contains("pass2") || lower.contains("steppe") {
         if zh {
@@ -654,6 +678,14 @@ pub fn resolve_dungeon_target(vfs: &Vfs, target: &str) -> Option<(String, Option
         "crowspass" | "act1_pass3" | "pass3" => Some((
             "media/layouts/act1_pass3/1x1single_room_b/pass3_lm_a.layout",
             Some("music/1snow.ogg"),
+        )),
+        "defiledcrypt" | "catacombs" | "catacomb" => Some((
+            "media/layouts/catacomb/defiledcrypt_small_rules.template",
+            Some("music/1day.ogg"),
+        )),
+        "wellspring" | "wellspringtemple" | "estherianshrine" | "esthshrine" => Some((
+            "media/layouts/esthshrine/rules.template",
+            Some("music/townfight.ogg"),
         )),
         "zeryphesh" | "act2_town" => Some((
             "media/layouts/act2_town/1x1single_room_a/act2_town_pb_a.layout",
@@ -1689,7 +1721,16 @@ fn append_layout(
             }
             let up = sp.spawn_class.to_ascii_uppercase();
             if [
-                "LOOTABLE", "URN", "CHEST", "CRATE", "BARREL", "PROP", "SHRINE", "GOLD", "POTION",
+                "LOOTABLE",
+                "BREAKABLE",
+                "URN",
+                "CHEST",
+                "CRATE",
+                "BARREL",
+                "PROP",
+                "SHRINE",
+                "GOLD",
+                "POTION",
             ]
             .iter()
             .any(|k| up.contains(k))
@@ -2170,7 +2211,8 @@ fn finalize_world_spawn(
                 }
             }
         }
-        // Ensure Act 1 town has reachable Quartermaster (Shop/Stash) & Enchanter NPCs near spawn.
+        // Ensure Act 1 town has reachable service NPCs near spawn (Shop/Stash, Enchanter,
+        // Gambler, Transmuter, and Skill Respec Mystic).
         if lp.contains("act1_town") {
             spawn_town_service_npc_if_missing(
                 vfs,
@@ -2181,7 +2223,7 @@ fn finalize_world_spawn(
                 &["merchant", "vendor", "quartermaster", "trader", "smith"],
                 "Enclave Quartermaster",
                 "media/models/npcs/destroyer/destroyer.mesh",
-                Vec3::new(3.6, 0.0, 1.8),
+                Vec3::new(2.2, 0.0, 3.6),
             );
             spawn_town_service_npc_if_missing(
                 vfs,
@@ -2194,15 +2236,346 @@ fn finalize_world_spawn(
                 "media/models/npcs/est_m/grand_regent/grand_regent.mesh",
                 Vec3::new(-3.4, 0.0, 2.2),
             );
+            spawn_town_service_npc_if_missing(
+                vfs,
+                pack,
+                st,
+                world,
+                grounded,
+                &["gambler", "basko"],
+                "Basko the Gambler",
+                "media/models/npcs/est_m/npc_esm_town_01.mesh",
+                Vec3::new(-1.6, 0.0, 4.8),
+            );
+            spawn_town_service_npc_if_missing(
+                vfs,
+                pack,
+                st,
+                world,
+                grounded,
+                &["transmut", "stoker"],
+                "Professor Stoker (Transmuter)",
+                "media/models/npcs/blacksmith/blacksmith.mesh",
+                Vec3::new(-5.6, 0.0, 1.6),
+            );
+            spawn_town_service_npc_if_missing(
+                vfs,
+                pack,
+                st,
+                world,
+                grounded,
+                &["respec", "mystic"],
+                "Enclave Respec Mystic",
+                "media/models/npcs/est_f/npc_esf_town_02.mesh",
+                Vec3::new(0.4, 0.0, 4.6),
+            );
         }
-        // Ensure Act 1 finale Boss (General Grell) spawns in Crows' Pass (`act1_pass3`).
+        // Populate procedural Act 1 dungeons (Defiled Crypt & Wellspring Temple) with monster
+        // packs, treasure chest, dungeon boss, and return portal back to Estherian Enclave.
+        let is_crypt = lp.contains("defiledcrypt") || lp.contains("catacomb");
+        let is_wellspring = lp.contains("esthshrine") || lp.contains("wellspring");
+        if is_crypt || is_wellspring {
+            populate_procedural_dungeon(vfs, pack, st, world, grounded, profile, is_wellspring);
+        }
+        // Ensure Act 1 Boss (General Grell) spawns in Crows' Pass (`act1_pass3`).
         if (lp.contains("pass3") || lp.contains("crow"))
             && !world.entities.iter().any(|e| e.tier == MonsterTier::Boss)
         {
-            spawn_act1_boss(vfs, pack, st, world, grounded, profile);
+            spawn_act1_boss(
+                vfs,
+                pack,
+                st,
+                world,
+                grounded,
+                profile,
+                "General Grell",
+                &[
+                    "media/models/bosses/boss_sturm/boss_sturm.mesh",
+                    "media/models/bosses/troll_king/troll_king.mesh",
+                    "media/models/bosses/bloatfang/bloatfang.mesh",
+                ],
+                78.0,
+                11.0,
+            );
         }
         hydrate_world_quests(vfs, world);
     }
+}
+
+fn populate_procedural_dungeon(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    st: &mut LoaderState,
+    world: &mut GameWorld,
+    origin: Vec3,
+    profile: &PlayerProfile,
+    is_wellspring: bool,
+) {
+    let monster_meshes: &[&str] = if is_wellspring {
+        &[
+            "media/models/monsters/corrupted_sturmbeorn/c_sturm_melee/sturm_melee.mesh",
+            "media/models/monsters/corrupted_sturmbeorn/c_sturm_caster/sturm_caster.mesh",
+        ]
+    } else {
+        &[
+            "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_melee.mesh",
+            "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_armored.mesh",
+        ]
+    };
+    let existing_hostiles = world
+        .entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::Monster && e.faction == Faction::Hostile)
+        .count();
+    if existing_hostiles < 5 {
+        let (hp_mult, dmg_mult) = profile.difficulty_multipliers();
+        let mut spawned = 0usize;
+        for (idx, &(r, deg)) in [
+            (7.5f32, 20.0f32),
+            (9.0, 80.0),
+            (10.5, 145.0),
+            (12.0, 215.0),
+            (13.5, 290.0),
+            (15.0, 340.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let rad = deg.to_radians();
+            let cx = origin.x + rad.cos() * r;
+            let cz = origin.z + rad.sin() * r;
+            let Some(gy) = world
+                .collision
+                .try_sample_walkable(cx, cz, origin.y, 2.2, 2.2)
+            else {
+                continue;
+            };
+            let Some(mpath) = monster_meshes
+                .iter()
+                .cycle()
+                .nth(idx)
+                .copied()
+                .filter(|p| vfs.exists(p))
+            else {
+                continue;
+            };
+            let pos = Vec3::new(cx, gy, cz);
+            let mname = if is_wellspring {
+                "Corrupted Sturmbeorn"
+            } else {
+                "Crypt Undead"
+            };
+            let is_champ = spawned == 2;
+            let display_name = if is_champ {
+                format!("Champion {mname}")
+            } else {
+                mname.to_string()
+            };
+            if spawn_named_monster(
+                vfs,
+                pack,
+                st,
+                world,
+                mpath,
+                &display_name,
+                pos,
+                origin,
+                (38.0 + profile.level as f32 * 6.0) * hp_mult,
+                (7.5 + profile.level as f32 * 1.2) * dmg_mult,
+                if is_champ {
+                    MonsterTier::Champion
+                } else {
+                    MonsterTier::Normal
+                },
+            ) {
+                spawned += 1;
+            }
+        }
+    }
+    if !world.entities.iter().any(|e| e.tier == MonsterTier::Boss) {
+        if is_wellspring {
+            spawn_act1_boss(
+                vfs,
+                pack,
+                st,
+                world,
+                origin,
+                profile,
+                "Corrupted Regent",
+                &[
+                    "media/models/bosses/alric/alric.mesh",
+                    "media/models/bosses/boss_netherim/boss_netherim.mesh",
+                    "media/models/bosses/boss_sturm/boss_sturm.mesh",
+                ],
+                120.0,
+                14.0,
+            );
+        } else {
+            spawn_act1_boss(
+                vfs,
+                pack,
+                st,
+                world,
+                origin,
+                profile,
+                "Crypt Warden",
+                &[
+                    "media/models/bosses/bloatfang/bloatfang.mesh",
+                    "media/models/bosses/boss_sturm/boss_sturm.mesh",
+                ],
+                92.0,
+                12.0,
+            );
+        }
+    }
+    // Guarantee a dungeon exit portal back to Estherian Enclave near entrance.
+    let has_exit = world
+        .scene
+        .interactables
+        .iter()
+        .any(|it| it.action.eq_ignore_ascii_case("LeaveArea"));
+    if !has_exit {
+        let ep = origin + Vec3::new(-2.8, 0.0, -2.4);
+        let gy = world.collision.sample_ground_y_near(ep.x, ep.z, origin.y);
+        world
+            .scene
+            .interactables
+            .push(openrunic_world::scene::Interactable {
+                id: 0xD00D_0001,
+                position: Vec3::new(ep.x, gy, ep.z),
+                radius: 2.8,
+                label: "Estherian Enclave".into(),
+                action: "LeaveArea".into(),
+                target: "EstherianCity".into(),
+                used: false,
+            });
+    }
+    // Guarantee an interactive dungeon treasure chest.
+    let has_chest = world
+        .scene
+        .interactables
+        .iter()
+        .any(|it| !it.action.eq_ignore_ascii_case("LeaveArea"));
+    if !has_chest {
+        let cp = origin + Vec3::new(3.2, 0.0, 2.0);
+        let gy = world.collision.sample_ground_y_near(cp.x, cp.z, origin.y);
+        world
+            .scene
+            .interactables
+            .push(openrunic_world::scene::Interactable {
+                id: 0xD00D_0002,
+                position: Vec3::new(cp.x, gy, cp.z),
+                radius: 2.6,
+                label: "Ancient Chest".into(),
+                action: "OpenChest".into(),
+                target: String::new(),
+                used: false,
+            });
+    }
+}
+
+/// Spawn enraged-boss adds beside `boss_pos` during a Phase-2 boss roar.
+pub fn spawn_boss_adds(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    world: &mut GameWorld,
+    boss_pos: Vec3,
+    count: usize,
+    profile: &PlayerProfile,
+) {
+    let mesh_path = [
+        "media/models/monsters/corrupted_sturmbeorn/c_sturm_melee/sturm_melee.mesh",
+        "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_melee.mesh",
+    ]
+    .into_iter()
+    .find(|p| vfs.exists(p));
+    let Some(mesh_path) = mesh_path else {
+        return;
+    };
+    let mut st = LoaderState::new(vfs);
+    let (hp_mult, dmg_mult) = profile.difficulty_multipliers();
+    let ppos = world
+        .player()
+        .map(|p| p.transform.position)
+        .unwrap_or(boss_pos);
+    for i in 0..count.min(4) {
+        let ang = (i as f32 / count.max(1) as f32) * std::f32::consts::TAU + 0.6;
+        let cx = boss_pos.x + ang.cos() * 2.6;
+        let cz = boss_pos.z + ang.sin() * 2.6;
+        let gy = world.collision.sample_ground_y_near(cx, cz, boss_pos.y);
+        let pos = Vec3::new(cx, gy, cz);
+        spawn_named_monster(
+            vfs,
+            pack,
+            &mut st,
+            world,
+            mesh_path,
+            "Sturmbeorn Raider",
+            pos,
+            ppos,
+            26.0 * hp_mult,
+            6.5 * dmg_mult,
+            MonsterTier::Normal,
+        );
+        world.particles.spawn_burst(
+            pos + Vec3::new(0.0, 0.9, 0.0),
+            14,
+            [1.0, 0.28, 0.18, 1.0],
+            4.0,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_named_monster(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    st: &mut LoaderState,
+    world: &mut GameWorld,
+    mesh_path: &str,
+    name: &str,
+    pos: Vec3,
+    face_target: Vec3,
+    hp: f32,
+    damage: f32,
+    tier: MonsterTier,
+) -> bool {
+    let dir = mesh_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    if !world.meshes.contains_key(mesh_path) {
+        if let Ok(m) = load_mesh(vfs, pack, mesh_path) {
+            st.register_mesh_materials(vfs, world, dir, &m);
+            world.meshes.insert(mesh_path.to_string(), m);
+        } else {
+            return false;
+        }
+    }
+    let skel_ref = world
+        .meshes
+        .get(mesh_path)
+        .and_then(|m| m.skeleton_name.clone());
+    let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None, false);
+    let mut mob = Entity::new(name, EntityKind::Monster, Faction::Hostile, pos);
+    mob.mesh_key = mesh_path.to_string();
+    mob.skeleton_key = skel_key.clone();
+    mob.hp = hp;
+    mob.max_hp = hp;
+    mob.damage = damage;
+    mob.move_speed = 4.3;
+    if tier != MonsterTier::Normal {
+        mob.promote_tier(tier);
+    }
+    let to_p = face_target - pos;
+    mob.facing_yaw = to_p.x.atan2(to_p.z);
+    mob.sync_rotation_from_yaw();
+    if let Some(ref sk) = skel_key {
+        if let Some(skel) = world.skeletons.get(sk) {
+            if let Some(idx) = skel.find_animation("Idle") {
+                mob.anim.play(&skel.animations[idx].name, true, 0.0);
+            }
+        }
+    }
+    world.spawn_entity(mob);
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2270,6 +2643,7 @@ fn spawn_town_service_npc_if_missing(
     world.spawn_entity(npc);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_act1_boss(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
@@ -2277,14 +2651,12 @@ fn spawn_act1_boss(
     world: &mut GameWorld,
     origin: Vec3,
     profile: &PlayerProfile,
+    boss_name: &str,
+    candidates: &[&str],
+    base_hp: f32,
+    base_dmg: f32,
 ) {
-    let mesh_path = [
-        "media/models/bosses/boss_sturm/boss_sturm.mesh",
-        "media/models/bosses/troll_king/troll_king.mesh",
-        "media/models/bosses/bloatfang/bloatfang.mesh",
-    ]
-    .into_iter()
-    .find(|p| vfs.exists(p));
+    let mesh_path = candidates.iter().copied().find(|p| vfs.exists(p));
     let Some(mesh_path) = mesh_path else {
         return;
     };
@@ -2311,40 +2683,20 @@ fn spawn_act1_boss(
     if !found {
         pos.y = world.collision.sample_ground_y_near(pos.x, pos.z, origin.y);
     }
-    let dir = mesh_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    if !world.meshes.contains_key(mesh_path) {
-        if let Ok(m) = load_mesh(vfs, pack, mesh_path) {
-            st.register_mesh_materials(vfs, world, dir, &m);
-            world.meshes.insert(mesh_path.to_string(), m);
-        } else {
-            return;
-        }
-    }
-    let skel_ref = world
-        .meshes
-        .get(mesh_path)
-        .and_then(|m| m.skeleton_name.clone());
-    let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None, false);
     let (hp_mult, dmg_mult) = profile.difficulty_multipliers();
-    let mut boss = Entity::new("General Grell", EntityKind::Monster, Faction::Hostile, pos);
-    boss.mesh_key = mesh_path.to_string();
-    boss.skeleton_key = skel_key.clone();
-    boss.hp = 72.0 * hp_mult;
-    boss.max_hp = 72.0 * hp_mult;
-    boss.damage = 11.0 * dmg_mult;
-    boss.move_speed = 4.2;
-    boss.promote_tier(MonsterTier::Boss);
-    let to_p = origin - pos;
-    boss.facing_yaw = to_p.x.atan2(to_p.z);
-    boss.sync_rotation_from_yaw();
-    if let Some(ref sk) = skel_key {
-        if let Some(skel) = world.skeletons.get(sk) {
-            if let Some(idx) = skel.find_animation("Idle") {
-                boss.anim.play(&skel.animations[idx].name, true, 0.0);
-            }
-        }
-    }
-    world.spawn_entity(boss);
+    spawn_named_monster(
+        vfs,
+        pack,
+        st,
+        world,
+        mesh_path,
+        boss_name,
+        pos,
+        origin,
+        base_hp * hp_mult,
+        base_dmg * dmg_mult,
+        MonsterTier::Boss,
+    );
 }
 
 pub fn hydrate_world_quests(vfs: &Vfs, world: &mut GameWorld) {

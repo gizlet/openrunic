@@ -1526,9 +1526,151 @@ fn draw_world_overlays(
             [0.30, 0.86, 0.42, 0.96]
         };
         batch.rect(atlas, sx - bw * 0.5, sy, bw * frac, bh, col);
+        // Active elemental status chips next to hostile HP bars.
+        if e.faction == Faction::Hostile && !e.buffs.is_empty() {
+            let mut ox = sx + bw * 0.5 + 3.0 * s;
+            for b in e.buffs.iter().filter(|b| b.kind.is_debuff()).take(3) {
+                let tag = b.kind.short_label();
+                batch.text(atlas, ox, sy - 2.0 * s, 0.46 * s, b.kind.color(), tag);
+                ox += atlas.measure_text(tag, 0.46 * s) + 3.0 * s;
+            }
+        }
         if (damaged || dist < 12.0) && !e.name.trim().is_empty() {
             let short = atlas.truncate_to_width(&e.name, 0.58 * s, 96.0 * s);
             draw_centered(batch, atlas, sx, sy - 10.0 * s, 0.58 * s, TEXT_MAIN, &short);
+        }
+    }
+    // Floating overhead `!` / `?` quest markers and town service badges above friendly NPCs.
+    let need_guard = world.quests.active.iter().any(|q| {
+        q.objectives
+            .iter()
+            .any(|o| o.id == "talk_guard" && !o.done())
+    });
+    let need_regent = world.quests.active.iter().any(|q| {
+        q.objectives
+            .iter()
+            .any(|o| o.id == "talk_regent" && !o.done())
+    });
+    let player_pos = world
+        .player()
+        .map(|p| p.transform.position)
+        .unwrap_or(world.camera.target);
+    for e in &world.entities {
+        if e.kind != EntityKind::Npc || !e.can_talk || e.hidden || !e.is_alive() {
+            continue;
+        }
+        let pdist = e.transform.position.distance(player_pos);
+        if pdist > 22.0 {
+            continue;
+        }
+        let lc = e.name.to_ascii_lowercase();
+        let is_quest_npc = (need_guard
+            && (lc.contains("guard") || lc.contains("commander") || lc.contains("vanquisher")))
+            || (need_regent
+                && (lc.contains("regent") || lc.contains("syl") || lc.contains("elder")));
+        let service_tag = if lc.contains("gambler") || lc.contains("basko") {
+            Some(if zh { "赌博" } else { "GAMBLE" })
+        } else if lc.contains("transmut") || lc.contains("stoker") {
+            Some(if zh { "合成" } else { "TRANSMUTE" })
+        } else if lc.contains("respec") || lc.contains("mystic") {
+            Some(if zh { "洗点" } else { "RESPEC" })
+        } else if lc.contains("enchanter") || lc.contains("borris") {
+            Some(if zh { "附魔" } else { "ENCHANT" })
+        } else if lc.contains("quartermaster")
+            || lc.contains("merchant")
+            || lc.contains("vendor")
+            || lc.contains("trader")
+            || lc.contains("smith")
+        {
+            Some(if zh { "商店" } else { "SHOP" })
+        } else {
+            None
+        };
+        if !is_quest_npc && (service_tag.is_none() || pdist > 15.0) {
+            continue;
+        }
+        let bob = (world.time * 4.2).sin() * 0.10;
+        let head = e.transform.position + Vec3::new(0.0, 2.35 + bob, 0.0);
+        let Some((sx, sy)) = project_world(head, vp, width, height) else {
+            continue;
+        };
+        if is_quest_npc {
+            let marker = if need_regent { "?" } else { "!" };
+            let r = 8.5 * s;
+            batch.rect(
+                atlas,
+                sx - r,
+                sy - r,
+                r * 2.0,
+                r * 2.0,
+                [0.12, 0.07, 0.02, 0.90],
+            );
+            batch.border_rect(atlas, sx - r, sy - r, r * 2.0, r * 2.0, 1.2, GOLD);
+            draw_centered(batch, atlas, sx, sy - 5.5 * s, 0.85 * s, GOLD, marker);
+        } else if let Some(tag) = service_tag {
+            let sc = 0.52 * s;
+            let tw = atlas.measure_text(tag, sc);
+            let pw = tw + 8.0 * s;
+            let ph = 11.0 * s;
+            batch.rect(
+                atlas,
+                sx - pw * 0.5,
+                sy - ph * 0.5,
+                pw,
+                ph,
+                [0.04, 0.06, 0.10, 0.82],
+            );
+            batch.border_rect(
+                atlas,
+                sx - pw * 0.5,
+                sy - ph * 0.5,
+                pw,
+                ph,
+                0.8,
+                [0.86, 0.72, 0.36, 0.75],
+            );
+            draw_centered(batch, atlas, sx, sy - ph * 0.34, sc, GOLD, tag);
+        }
+    }
+    // Floating label above active bidirectional Town Portal.
+    if let Some(ref tp) = world.town_portal {
+        if tp.pos.distance(cam_eye) <= 28.0 {
+            let bob = (world.time * 3.2).sin() * 0.12;
+            if let Some((sx, sy)) =
+                project_world(tp.pos + Vec3::new(0.0, 3.1 + bob, 0.0), vp, width, height)
+            {
+                let label = if zh { &tp.label_zh } else { &tp.label_en };
+                let sc = 0.58 * s;
+                let tw = atlas.measure_text(label, sc);
+                let pw = tw + 10.0 * s;
+                let ph = 12.5 * s;
+                batch.rect(
+                    atlas,
+                    sx - pw * 0.5,
+                    sy - ph * 0.5,
+                    pw,
+                    ph,
+                    [0.03, 0.08, 0.16, 0.88],
+                );
+                batch.border_rect(
+                    atlas,
+                    sx - pw * 0.5,
+                    sy - ph * 0.5,
+                    pw,
+                    ph,
+                    1.0,
+                    [0.34, 0.86, 1.0, 0.92],
+                );
+                draw_centered(
+                    batch,
+                    atlas,
+                    sx,
+                    sy - ph * 0.34,
+                    sc,
+                    [0.62, 0.94, 1.0, 1.0],
+                    label,
+                );
+            }
         }
     }
     for gl in &world.ground_loot {

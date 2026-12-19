@@ -32,7 +32,10 @@ use openrunic_formats::ogre_skeleton::skin_vertices;
 use openrunic_formats::texture::{self, DecodedTexture};
 use openrunic_formats::vfs::Vfs;
 use openrunic_pack::PackedDataset;
+use openrunic_world::entity::Entity;
+use openrunic_world::items::Rarity;
 use openrunic_world::scene::{SceneMaterial, StaticBatch, StaticVertex};
+use openrunic_world::skills::BuffKind;
 use openrunic_world::{wardrobe_slot, GameWorld};
 
 use crate::hud::{HudArt, HudBatch, NineSlice};
@@ -2121,6 +2124,7 @@ impl Renderer {
                         uniform.emissive[1] += flash * 0.45;
                         uniform.emissive[2] += flash * 0.35;
                     }
+                    apply_entity_status_fx(ent, time, &mut uniform);
                     if cached.has_scroll {
                         uniform.uv_scroll[0] = (cached.scroll_anim[0] * time).fract();
                         uniform.uv_scroll[1] = (cached.scroll_anim[1] * time).fract();
@@ -2266,6 +2270,7 @@ impl Renderer {
                             uniform.emissive[1] += flash * 0.45;
                             uniform.emissive[2] += flash * 0.35;
                         }
+                        apply_entity_status_fx(ent, time, &mut uniform);
                         if ent_casts_shadow
                             && matches!(
                                 cached.key.bucket,
@@ -2492,6 +2497,120 @@ impl Renderer {
                 color: col,
             });
             vi.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+
+        // 3D Boss / Champion Telegraphed Ground AoE Danger Rings (batched into particle streams).
+        for tg in &world.telegraphs {
+            let gy = world
+                .collision
+                .sample_ground_y_near(tg.center.x, tg.center.z, tg.center.y)
+                + 0.09;
+            let prog = (tg.elapsed / tg.duration.max(0.05)).clamp(0.0, 1.0);
+            let pulse = 0.72 + 0.28 * (time * 16.0).sin().abs();
+            let c_ground = Vec3::new(tg.center.x, gy, tg.center.z);
+            push_ground_ring(
+                &mut self.scratch_padd_v,
+                &mut self.scratch_padd_i,
+                c_ground,
+                (tg.radius - 0.24).max(0.1),
+                tg.radius,
+                24,
+                [tg.color[0], tg.color[1], tg.color[2], 0.92 * pulse],
+            );
+            let fill_r = (tg.radius * prog).max(0.15);
+            push_ground_ring(
+                &mut self.scratch_pa_v,
+                &mut self.scratch_pa_i,
+                c_ground + Vec3::new(0.0, 0.02, 0.0),
+                0.02,
+                fill_r,
+                20,
+                [
+                    tg.color[0],
+                    tg.color[1] * 0.65,
+                    tg.color[2] * 0.45,
+                    0.22 + 0.36 * prog,
+                ],
+            );
+        }
+
+        // 3D Ground Loot Beams (vertical colored light pillars matching item rarity).
+        for gl in &world.ground_loot {
+            if gl.pos.distance(cam_eye) > 34.0 {
+                continue;
+            }
+            let gy = world
+                .collision
+                .sample_ground_y_near(gl.pos.x, gl.pos.z, gl.pos.y)
+                + 0.06;
+            let base = Vec3::new(gl.pos.x, gy, gl.pos.z);
+            let (height, width, alpha, ring_r) = match gl.item.as_ref().map(|it| it.rarity) {
+                Some(Rarity::Set) => (4.8, 0.38, 0.96, 0.66),
+                Some(Rarity::Unique) => (4.6, 0.36, 0.95, 0.62),
+                Some(Rarity::Rare) => (3.6, 0.28, 0.85, 0.48),
+                Some(Rarity::Magic) => (2.5, 0.22, 0.72, 0.36),
+                Some(Rarity::Normal) => (1.35, 0.14, 0.44, 0.24),
+                None => (0.95, 0.14, 0.50, 0.22),
+            };
+            let pulse = 0.84 + 0.16 * (time * 4.5 + gl.age * 2.0).sin();
+            push_vertical_beam(
+                &mut self.scratch_padd_v,
+                &mut self.scratch_padd_i,
+                base,
+                cam_r,
+                width,
+                height,
+                [gl.color[0], gl.color[1], gl.color[2], alpha * pulse],
+                [gl.color[0], gl.color[1], gl.color[2], 0.0],
+            );
+            push_ground_ring(
+                &mut self.scratch_padd_v,
+                &mut self.scratch_padd_i,
+                base + Vec3::new(0.0, 0.02, 0.0),
+                ring_r * 0.45,
+                ring_r,
+                14,
+                [gl.color[0], gl.color[1], gl.color[2], alpha * 0.75 * pulse],
+            );
+        }
+
+        // 3D Bidirectional Town Portal Vortex (shimmering azure-cyan arcane pillar + ground runes).
+        if let Some(ref tp) = world.town_portal {
+            let gy = world
+                .collision
+                .sample_ground_y_near(tp.pos.x, tp.pos.z, tp.pos.y)
+                + 0.08;
+            let base = Vec3::new(tp.pos.x, gy, tp.pos.z);
+            let pulse = 0.82 + 0.18 * (time * 5.2).sin();
+            push_vertical_beam(
+                &mut self.scratch_padd_v,
+                &mut self.scratch_padd_i,
+                base,
+                cam_r,
+                0.78,
+                3.4,
+                [0.24, 0.76, 1.0, 0.92 * pulse],
+                [0.42, 0.92, 1.0, 0.06],
+            );
+            push_vertical_beam(
+                &mut self.scratch_padd_v,
+                &mut self.scratch_padd_i,
+                base,
+                cam_r,
+                0.38,
+                3.0,
+                [0.86, 0.98, 1.0, 0.95],
+                [0.30, 0.84, 1.0, 0.0],
+            );
+            push_ground_ring(
+                &mut self.scratch_padd_v,
+                &mut self.scratch_padd_i,
+                base + Vec3::new(0.0, 0.03, 0.0),
+                0.85,
+                1.28,
+                20,
+                [0.28, 0.80, 1.0, 0.85 * pulse],
+            );
         }
         if !self.scratch_pa_v.is_empty() {
             Self::upload_stream(
@@ -2948,6 +3067,133 @@ impl Renderer {
             gpu.destroy_shader(s);
         }
     }
+}
+
+fn apply_entity_status_fx(ent: &Entity, time: f32, uniform: &mut WorldDrawUniforms) {
+    if !ent.is_alive() {
+        return;
+    }
+    let pulse = 0.55 + 0.45 * (time * 9.0).sin().abs();
+    for b in &ent.buffs {
+        match b.kind {
+            BuffKind::Burn => {
+                uniform.tint[0] *= 1.24;
+                uniform.tint[1] *= 0.78;
+                uniform.tint[2] *= 0.56;
+                uniform.emissive[0] += 0.34 * pulse;
+                uniform.emissive[1] += 0.12 * pulse;
+            }
+            BuffKind::Freeze => {
+                uniform.tint[0] *= 0.64;
+                uniform.tint[1] *= 0.90;
+                uniform.tint[2] *= 1.32;
+                uniform.emissive[1] += 0.14;
+                uniform.emissive[2] += 0.28;
+            }
+            BuffKind::Shock => {
+                uniform.emissive[0] += 0.16 * pulse;
+                uniform.emissive[1] += 0.26 * pulse;
+                uniform.emissive[2] += 0.42 * pulse;
+            }
+            BuffKind::Poison => {
+                uniform.tint[0] *= 0.70;
+                uniform.tint[1] *= 1.24;
+                uniform.tint[2] *= 0.66;
+                uniform.emissive[1] += 0.20 * pulse;
+            }
+            _ => {}
+        }
+    }
+    if ent.boss_phase >= 1 {
+        let rage = 0.45 + 0.55 * (time * 7.5).sin().abs();
+        uniform.emissive[0] += 0.36 * rage;
+        uniform.emissive[1] += 0.08 * rage;
+        uniform.emissive[2] += 0.05 * rage;
+    }
+}
+
+fn push_ground_ring(
+    vv: &mut Vec<QuadVertex>,
+    vi: &mut Vec<u32>,
+    center: Vec3,
+    r_inner: f32,
+    r_outer: f32,
+    segs: usize,
+    col: [f32; 4],
+) {
+    let segs = segs.max(6);
+    for i in 0..segs {
+        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let p0 = [center.x + c0 * r_inner, center.y, center.z + s0 * r_inner];
+        let p1 = [center.x + c0 * r_outer, center.y, center.z + s0 * r_outer];
+        let p2 = [center.x + c1 * r_outer, center.y, center.z + s1 * r_outer];
+        let p3 = [center.x + c1 * r_inner, center.y, center.z + s1 * r_inner];
+        let b = vv.len() as u32;
+        vv.push(QuadVertex {
+            pos: p0,
+            uv: [0.5, 0.5],
+            color: col,
+        });
+        vv.push(QuadVertex {
+            pos: p1,
+            uv: [0.5, 0.5],
+            color: col,
+        });
+        vv.push(QuadVertex {
+            pos: p2,
+            uv: [0.5, 0.5],
+            color: col,
+        });
+        vv.push(QuadVertex {
+            pos: p3,
+            uv: [0.5, 0.5],
+            color: col,
+        });
+        vi.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_vertical_beam(
+    vv: &mut Vec<QuadVertex>,
+    vi: &mut Vec<u32>,
+    base: Vec3,
+    cam_r: Vec3,
+    half_w: f32,
+    height: f32,
+    col_bot: [f32; 4],
+    col_top: [f32; 4],
+) {
+    let right = Vec3::new(cam_r.x, 0.0, cam_r.z).normalize_or(Vec3::X) * half_w;
+    let p0 = base - right;
+    let p1 = base + right;
+    let p2 = base + right + Vec3::new(0.0, height, 0.0);
+    let p3 = base - right + Vec3::new(0.0, height, 0.0);
+    let b = vv.len() as u32;
+    vv.push(QuadVertex {
+        pos: p0.to_array(),
+        uv: [0.5, 0.5],
+        color: col_bot,
+    });
+    vv.push(QuadVertex {
+        pos: p1.to_array(),
+        uv: [0.5, 0.5],
+        color: col_bot,
+    });
+    vv.push(QuadVertex {
+        pos: p2.to_array(),
+        uv: [0.5, 0.5],
+        color: col_top,
+    });
+    vv.push(QuadVertex {
+        pos: p3.to_array(),
+        uv: [0.5, 0.5],
+        color: col_top,
+    });
+    vi.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
 }
 
 /// Build a texel-snapped directional sun orthographic view-projection matrix (`z ∈ [0, 1]`).
