@@ -772,9 +772,53 @@ impl Renderer {
             loading_town: self.full_ui_sprite(gpu, vfs, "media/ui/loading/esterian/city.dds"),
             loading_pass: self.full_ui_sprite(gpu, vfs, "media/ui/loading/screens.dds"),
             loading_grell: self.full_ui_sprite(gpu, vfs, "media/ui/loading/grell/grell.dds"),
+            icons: HashMap::new(),
             sheets_loaded: cat.sheets_loaded(),
             sprites_indexed: cat.len(),
         }
+    }
+
+    /// Index icon `.imageset` metadata (tiny text files only, no GPU texture uploads until requested).
+    pub fn load_icon_catalog(vfs: &Vfs) -> ImagesetCatalog {
+        let mut paths = Vec::new();
+        for p in vfs.filter_suffixes(&[".imageset"]) {
+            if p.starts_with("media/ui/icons/weapons/")
+                || p.starts_with("media/ui/icons/armor/")
+                || p.starts_with("media/ui/icons/jewelry/")
+                || p.starts_with("media/ui/icons/gems/")
+                || p.starts_with("media/ui/icons/skills/")
+            {
+                paths.push(p);
+            }
+        }
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        ImagesetCatalog::load_paths(vfs, &refs)
+    }
+
+    /// Lazily resolve & upload a named UI icon into `art.icons` (capped to avoid unbounded VRAM).
+    pub fn ensure_ui_icon(
+        &mut self,
+        gpu: &mut GfxDevice,
+        vfs: &Vfs,
+        cat: &ImagesetCatalog,
+        art: &mut UiArt,
+        name: &str,
+    ) {
+        if name.is_empty() {
+            return;
+        }
+        let key = name.to_ascii_lowercase();
+        if art.icons.contains_key(&key) {
+            return;
+        }
+        // Keep persistent UI texture count bounded on 1 GB handhelds.
+        let max_sheets = if self.handheld { 28 } else { 96 };
+        let sp = if self.ui_textures.len() < max_sheets {
+            self.sprite_from_catalog(gpu, vfs, cat, &key)
+        } else {
+            None
+        };
+        art.icons.insert(key, sp);
     }
 
     /// Release CPU-side vertex/index vectors for static batches already uploaded to the GPU.

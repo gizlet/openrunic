@@ -15,6 +15,7 @@ pub mod ogre_material;
 pub mod ogre_mesh;
 pub mod ogre_skeleton;
 pub mod particle;
+pub mod rpg_data;
 pub mod sound_bank;
 pub mod texture;
 pub mod units;

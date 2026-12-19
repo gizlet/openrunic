@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SAVE_SCHEMA_VERSION: u32 = 2;
+pub const SAVE_SCHEMA_VERSION: u32 = 3;
 pub const MAX_SAVE_SLOTS: usize = 6;
 const LEGACY_SAVE_FILENAME: &str = "openrunic_save.json";
 const SETTINGS_FILENAME: &str = "settings.json";
@@ -53,6 +53,13 @@ pub struct SaveData {
     pub active_quests: Vec<String>,
     pub completed_quests: Vec<String>,
     pub seen_tutorials: Vec<String>,
+    pub equipped_items: Vec<String>,
+    pub bag_items: Vec<String>,
+    pub id_scrolls: u32,
+    pub tp_scrolls: u32,
+    pub skill_points: u32,
+    pub learned_skills: Vec<String>,
+    pub hotbar: Vec<String>,
     pub saved_epoch_secs: u64,
 }
 
@@ -243,6 +250,13 @@ impl SaveData {
         field("active_quests", str_arr(&self.active_quests), true);
         field("completed_quests", str_arr(&self.completed_quests), true);
         field("seen_tutorials", str_arr(&self.seen_tutorials), true);
+        field("equipped_items", str_arr(&self.equipped_items), true);
+        field("bag_items", str_arr(&self.bag_items), true);
+        field("id_scrolls", self.id_scrolls.to_string(), true);
+        field("tp_scrolls", self.tp_scrolls.to_string(), true);
+        field("skill_points", self.skill_points.to_string(), true);
+        field("learned_skills", str_arr(&self.learned_skills), true);
+        field("hotbar", str_arr(&self.hotbar), true);
         field("saved_epoch_secs", self.saved_epoch_secs.to_string(), false);
         s.push_str("}\n");
         s
@@ -254,7 +268,7 @@ impl SaveData {
         let schema: u32 = get("schema")
             .and_then(|v| v.parse().ok())
             .ok_or_else(|| "missing or invalid save schema".to_string())?;
-        if schema != 1 && schema != SAVE_SCHEMA_VERSION {
+        if !(1..=SAVE_SCHEMA_VERSION).contains(&schema) {
             return Err(format!("unsupported save schema version {schema}"));
         }
         let pos_vals = get("pos")
@@ -317,6 +331,19 @@ impl SaveData {
             seen_tutorials: get("seen_tutorials")
                 .map(parse_str_array)
                 .unwrap_or_default(),
+            equipped_items: get("equipped_items")
+                .map(parse_str_array)
+                .unwrap_or_default(),
+            bag_items: get("bag_items").map(parse_str_array).unwrap_or_default(),
+            id_scrolls: get("id_scrolls").and_then(|v| v.parse().ok()).unwrap_or(3),
+            tp_scrolls: get("tp_scrolls").and_then(|v| v.parse().ok()).unwrap_or(3),
+            skill_points: get("skill_points")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1),
+            learned_skills: get("learned_skills")
+                .map(parse_str_array)
+                .unwrap_or_default(),
+            hotbar: get("hotbar").map(parse_str_array).unwrap_or_default(),
             saved_epoch_secs: get("saved_epoch_secs")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),

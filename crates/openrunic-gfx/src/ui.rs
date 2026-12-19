@@ -2,11 +2,13 @@
 //! geometry when running `--demo-scene`), English & Simplified Chinese localization, world-space
 //! overhead HP bars, floating combat text, pet corner widget, quest tracker, and tutorial cards.
 
+use std::collections::HashMap;
+
 use game_kit_gfx::TextureId;
 use game_kit_host::font::FontAtlas;
 use openrunic_formats::math::{Mat4, Vec3};
 use openrunic_world::entity::{EntityKind, Faction};
-use openrunic_world::GameWorld;
+use openrunic_world::{EquipSlot, GameWorld, ItemKind, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS};
 
 use crate::hud::{build_arpg_hud_ex, HudBatch};
 use crate::renderer::FrameStats;
@@ -48,8 +50,21 @@ pub struct UiArt {
     pub loading_town: Option<SpriteRef>,
     pub loading_pass: Option<SpriteRef>,
     pub loading_grell: Option<SpriteRef>,
+    pub icons: HashMap<String, Option<SpriteRef>>,
     pub sheets_loaded: usize,
     pub sprites_indexed: usize,
+}
+
+impl UiArt {
+    pub fn icon(&self, name: &str) -> Option<SpriteRef> {
+        if name.is_empty() {
+            return None;
+        }
+        self.icons
+            .get(&name.to_ascii_lowercase())
+            .copied()
+            .flatten()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -233,7 +248,7 @@ pub fn build_ui_frame(
         batch.clear();
     } else {
         build_arpg_hud_ex(batch, atlas, width, height, world, stats, show_tel);
-        draw_world_overlays(batch, atlas, width, height, s, vp, cam_eye, world);
+        draw_world_overlays(batch, atlas, width, height, s, vp, cam_eye, world, zh);
         draw_playing_widgets(batch, atlas, width, height, s, world, art, zh, show_tel);
     }
 
@@ -1370,6 +1385,7 @@ fn draw_world_overlays(
     vp: &Mat4,
     cam_eye: Vec3,
     world: &GameWorld,
+    zh: bool,
 ) {
     for e in &world.entities {
         if !e.is_alive()
@@ -1413,6 +1429,45 @@ fn draw_world_overlays(
             let short = atlas.truncate_to_width(&e.name, 0.58 * s, 96.0 * s);
             draw_centered(batch, atlas, sx, sy - 10.0 * s, 0.58 * s, TEXT_MAIN, &short);
         }
+    }
+    for gl in &world.ground_loot {
+        if gl.pos.distance(cam_eye) > 22.0 {
+            continue;
+        }
+        let bob = (gl.age * 3.0).sin() * 0.08;
+        let Some((sx, sy)) =
+            project_world(gl.pos + Vec3::new(0.0, 0.55 + bob, 0.0), vp, width, height)
+        else {
+            continue;
+        };
+        let label = match &gl.item {
+            Some(it) => it.display_name(zh),
+            None if zh => format!("{} 金币", gl.gold),
+            None => format!("{} Gold", gl.gold),
+        };
+        let sc = 0.56 * s;
+        let short = atlas.truncate_to_width(&label, sc, 118.0 * s);
+        let tw = atlas.measure_text(&short, sc);
+        let pw = tw + 8.0 * s;
+        let ph = 11.5 * s;
+        batch.rect(
+            atlas,
+            sx - pw * 0.5,
+            sy - ph * 0.5,
+            pw,
+            ph,
+            [0.03, 0.04, 0.07, 0.84],
+        );
+        batch.border_rect(
+            atlas,
+            sx - pw * 0.5,
+            sy - ph * 0.5,
+            pw,
+            ph,
+            0.9,
+            [gl.color[0], gl.color[1], gl.color[2], 0.82],
+        );
+        draw_centered(batch, atlas, sx, sy - ph * 0.34, sc, gl.color, &short);
     }
     for ft in &world.floating_texts {
         let Some((sx, sy)) = project_world(ft.pos, vp, width, height) else {
@@ -1923,8 +1978,8 @@ fn draw_inventory(
     stash_gold: u32,
 ) {
     batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
-    let pw = 372.0 * s;
-    let ph = 216.0 * s;
+    let pw = 446.0 * s;
+    let ph = 278.0 * s;
     let px = (width - pw) * 0.5;
     let py = (height - ph) * 0.5 - 6.0 * s;
     batch.rect(atlas, px, py, pw, ph, PANEL_BG);
@@ -1933,139 +1988,164 @@ fn draw_inventory(
         batch,
         atlas,
         px + pw * 0.5,
-        py + 9.0 * s,
-        1.02 * s,
+        py + 8.0 * s,
+        0.96 * s,
         GOLD_HI,
         tr(zh, "CHARACTER & PACK", "角色与背包"),
     );
 
-    let lx = px + 14.0 * s;
-    let ly = py + 32.0 * s;
-    let (hp, max_hp, mp, max_mp, dmg) = world
+    let lx = px + 12.0 * s;
+    let ly = py + 28.0 * s;
+    let (hp, max_hp, mp, max_mp) = world
         .player()
-        .map(|p| (p.hp, p.max_hp, p.mp, p.max_mp, p.damage))
-        .unwrap_or((100.0, 100.0, 50.0, 50.0, 25.0));
+        .map(|p| (p.hp, p.max_hp, p.mp, p.max_mp))
+        .unwrap_or((100.0, 100.0, 50.0, 50.0));
     let prof = &world.profile;
-    let diff = if zh {
-        prof.difficulty_label_zh()
+    let inv = &world.inventory;
+    let d = &world.derived;
+    let pts_tag = if prof.stat_points > 0 {
+        format!(" (+{})", prof.stat_points)
     } else {
-        prof.difficulty_label_en()
+        String::new()
     };
-    let lines = [
-        format!("{}: {}", tr(zh, "Hero", "角色"), prof.name),
-        format!(
-            "{}: {} (Lv.{})",
-            tr(zh, "Class", "职业"),
-            prof.class_name,
-            prof.level
+    let stats_lines = [
+        (
+            format!("{} · {} Lv.{}", prof.name, prof.class_name, prof.level),
+            GOLD,
         ),
-        format!("XP: {} / {}", prof.xp, prof.xp_to_next()),
-        format!(
-            "HP: {:.0} / {:.0}   MP: {:.0} / {:.0}",
-            hp, max_hp, mp, max_mp
+        (
+            format!(
+                "HP {:.0}/{:.0}  MP {:.0}/{:.0}  XP {}/{}",
+                hp,
+                max_hp,
+                mp,
+                max_mp,
+                prof.xp,
+                prof.xp_to_next()
+            ),
+            TEXT_MAIN,
         ),
-        format!(
-            "STR {}  DEX {}  FOC {}  VIT {}",
-            prof.strength, prof.dexterity, prof.focus, prof.vitality
+        (
+            format!(
+                "{} {:.0}-{:.0}  {} {:.0}  {} {:.0}%",
+                tr(zh, "DMG", "伤害"),
+                d.min_dmg,
+                d.max_dmg,
+                tr(zh, "ARM", "护甲"),
+                d.armor,
+                tr(zh, "CRT", "暴击"),
+                d.crit_chance
+            ),
+            TEXT_MAIN,
         ),
-        format!(
-            "{}: {:.0}  ({}: {})",
-            tr(zh, "DMG", "伤害"),
-            dmg,
-            tr(zh, "Pts", "点数"),
-            prof.stat_points
+        (
+            format!(
+                "STR {} DEX {} FOC {} VIT {}{}",
+                d.strength, d.dexterity, d.focus, d.vitality, pts_tag
+            ),
+            if prof.stat_points > 0 {
+                GOLD_HI
+            } else {
+                TEXT_DIM
+            },
         ),
-        format!(
-            "{}: {} G  ({}: {} G)",
-            tr(zh, "Gold", "金币"),
-            prof.gold,
-            tr(zh, "Stash", "共享箱"),
-            stash_gold
+        (
+            format!(
+                "{}: {}G   {}: {}G",
+                tr(zh, "Gold", "金币"),
+                prof.gold,
+                tr(zh, "Stash", "共享箱"),
+                stash_gold
+            ),
+            GOLD,
         ),
-        format!("{}: {}", tr(zh, "Weapon", "武器"), prof.weapon_name),
-        format!("{}: {}  |  {}", tr(zh, "Pet", "宠物"), prof.pet_name, diff),
-        format!(
-            "{}: {}",
-            tr(zh, "Quests Done", "已完成任务"),
-            world.quests.completed.len()
+        (
+            format!(
+                "HP×{}  MP×{}  ID×{}  TP×{}",
+                prof.potions_hp, prof.potions_mp, inv.id_scrolls, inv.tp_scrolls
+            ),
+            [0.62, 0.88, 1.0, 0.96],
         ),
     ];
-    for (i, ln) in lines.iter().enumerate() {
-        let col = if i < 2 || i == 6 || i == 7 || (i == 5 && prof.stat_points > 0) {
-            GOLD
-        } else {
-            TEXT_MAIN
-        };
-        let clipped = atlas.truncate_to_width(ln, 0.64 * s, 178.0 * s);
-        batch.text(atlas, lx, ly + i as f32 * 14.5 * s, 0.64 * s, col, &clipped);
+    for (i, (ln, col)) in stats_lines.iter().enumerate() {
+        let clipped = atlas.truncate_to_width(ln, 0.56 * s, 206.0 * s);
+        batch.text(
+            atlas,
+            lx,
+            ly + i as f32 * 12.2 * s,
+            0.56 * s,
+            *col,
+            &clipped,
+        );
     }
 
+    let eq_top = ly + 78.0 * s;
     batch.rect(
         atlas,
-        px + 198.0 * s,
+        lx,
+        eq_top - 3.0 * s,
+        204.0 * s,
+        1.0,
+        [BRONZE[0], BRONZE[1], BRONZE[2], 0.45],
+    );
+    batch.text(
+        atlas,
+        lx,
+        eq_top + 1.0 * s,
+        0.58 * s,
+        GOLD,
+        tr(zh, "EQUIPPED", "已装备"),
+    );
+    for (i, &eslot) in ALL_EQUIP_SLOTS.iter().enumerate() {
+        let col_i = i / 6;
+        let row_i = i % 6;
+        let ex = lx + col_i as f32 * 102.0 * s;
+        let ey = eq_top + 15.0 * s + row_i as f32 * 16.5 * s;
+        let (txt, col) = if let Some(it) = inv.get_equipped(eslot) {
+            (
+                format!("{}: {}", eslot.short_tag(), it.display_name(zh)),
+                it.rarity.color(),
+            )
+        } else {
+            (
+                format!("{}: --", eslot.short_tag()),
+                [0.46, 0.50, 0.60, 0.85],
+            )
+        };
+        let clipped = atlas.truncate_to_width(&txt, 0.50 * s, 98.0 * s);
+        batch.text(atlas, ex, ey, 0.50 * s, col, &clipped);
+    }
+
+    // Vertical divider
+    batch.rect(
+        atlas,
+        px + 221.0 * s,
         ly,
         1.0,
-        ph - 62.0 * s,
+        ph - 76.0 * s,
         [BRONZE[0], BRONZE[1], BRONZE[2], 0.5],
     );
 
-    let rx = px + 214.0 * s;
-    let slot = 31.0 * s;
-    let gap = 5.0 * s;
-    type BagSlot<'a> = Option<(Option<SpriteRef>, &'a str, String, [f32; 4], Option<u32>)>;
-    let items: [BagSlot<'_>; 5] = [
-        Some((
-            art.icon_hp_potion,
-            "HP",
-            tr(
-                zh,
-                "Health Potion — press A to drink",
-                "生命药水 — 按 A 饮用",
-            )
-            .into(),
-            [0.88, 0.20, 0.22, 0.95],
-            Some(prof.potions_hp),
-        )),
-        Some((
-            art.icon_mp_potion,
-            "MP",
-            tr(zh, "Mana Potion — press A to drink", "法力药水 — 按 A 饮用").into(),
-            [0.22, 0.46, 0.94, 0.95],
-            Some(prof.potions_mp),
-        )),
-        Some((
-            art.icon_tp_scroll,
-            "TP",
-            tr(
-                zh,
-                "Town Portal Scroll — return to Enclave",
-                "回城卷轴 — 返回埃斯特里亚飞地",
-            )
-            .into(),
-            [0.36, 0.88, 1.0, 0.95],
-            None,
-        )),
-        Some((
-            art.icon_id_scroll,
-            "ID",
-            tr(zh, "Identify Scroll", "鉴定卷轴").into(),
-            [0.96, 0.78, 0.28, 0.95],
-            None,
-        )),
-        Some((
-            art.icon_ember,
-            "EM",
-            tr(zh, "Rough Ember Shard", "粗糙的灰烬碎片").into(),
-            [0.76, 0.36, 0.98, 0.95],
-            None,
-        )),
-    ];
-    for i in 0..16 {
-        let c = i % 4;
-        let r = i / 4;
+    // Right column: 24-slot (6x4) pack grid
+    let rx = px + 230.0 * s;
+    let pack_hdr = format!(
+        "{} ({}/{})",
+        tr(zh, "PACK", "行囊"),
+        inv.bag.len(),
+        MAX_BAG_SLOTS
+    );
+    batch.text(atlas, rx, ly - 1.0 * s, 0.60 * s, GOLD, &pack_hdr);
+    let gy = ly + 15.0 * s;
+    let slot = 30.0 * s;
+    let gap = 4.5 * s;
+    let sel_idx = cursor % MAX_BAG_SLOTS;
+    for i in 0..MAX_BAG_SLOTS {
+        let c = i % 6;
+        let r = i / 6;
         let sx = rx + c as f32 * (slot + gap);
-        let sy = ly + r as f32 * (slot + gap);
-        let sel = i == cursor % 16;
+        let sy = gy + r as f32 * (slot + gap);
+        let sel = i == sel_idx;
+        let item = inv.bag.get(i);
         batch.rect(
             atlas,
             sx,
@@ -2074,83 +2154,193 @@ fn draw_inventory(
             slot,
             if sel {
                 ROW_HI
+            } else if let Some(it) = item {
+                let rc = it.rarity.color();
+                [
+                    0.08 + rc[0] * 0.08,
+                    0.09 + rc[1] * 0.08,
+                    0.14 + rc[2] * 0.08,
+                    0.96,
+                ]
             } else {
-                [0.09, 0.10, 0.16, 0.96]
+                [0.08, 0.09, 0.15, 0.92]
             },
         );
-        if let Some(Some((icon, tag, _, accent, cnt))) = items.get(i) {
-            if let Some(sp) = icon {
+        if let Some(it) = item {
+            let sp = art.icon(&it.icon).or(match it.kind {
+                ItemKind::Gem { .. } => art.icon_ember,
+                _ => None,
+            });
+            if let Some(sp) = sp {
                 batch.sprite(
                     sp.tex,
-                    sx + 2.5,
-                    sy + 2.5,
-                    slot - 5.0,
-                    slot - 5.0,
+                    sx + 2.0,
+                    sy + 2.0,
+                    slot - 4.0,
+                    slot - 4.0,
                     sp.uv,
                     WHITE,
                 );
             } else {
+                let rc = it.rarity.color();
                 batch.rect(
                     atlas,
-                    sx + 4.0 * s,
-                    sy + 4.0 * s,
-                    slot - 8.0 * s,
-                    5.0 * s,
-                    *accent,
+                    sx + 3.0 * s,
+                    sy + 3.0 * s,
+                    slot - 6.0 * s,
+                    3.5 * s,
+                    rc,
                 );
                 draw_centered(
                     batch,
                     atlas,
                     sx + slot * 0.5,
-                    sy + 13.0 * s,
-                    0.68 * s,
-                    TEXT_MAIN,
-                    tag,
+                    sy + 11.5 * s,
+                    0.58 * s,
+                    rc,
+                    it.short_tag(),
                 );
             }
-            if let Some(n) = cnt {
+            if !it.identified && it.rarity != openrunic_world::Rarity::Normal {
+                batch.text(atlas, sx + 2.5 * s, sy + 1.5 * s, 0.56 * s, GOLD_HI, "?");
+            }
+            for si in 0..it.sockets.min(3) {
+                let filled = (si as usize) < it.socketed_gems.len();
+                let dx = sx + 3.0 * s + si as f32 * 5.0 * s;
+                let dy = sy + slot - 6.0 * s;
+                let col = if filled {
+                    [0.36, 0.94, 1.0, 1.0]
+                } else {
+                    [0.24, 0.30, 0.40, 0.9]
+                };
+                batch.rect(atlas, dx, dy, 3.5 * s, 3.5 * s, col);
+            }
+            if it.enchants > 0 {
                 batch.text(
                     atlas,
-                    sx + slot - 9.0 * s,
-                    sy + slot - 10.0 * s,
-                    0.54 * s,
-                    GOLD_HI,
-                    &n.to_string(),
+                    sx + slot - 7.5 * s,
+                    sy + slot - 9.5 * s,
+                    0.46 * s,
+                    [0.86, 0.56, 1.0, 1.0],
+                    "+",
                 );
             }
         }
-        batch.border_rect(
+        let bcol = if sel {
+            GOLD_HI
+        } else if let Some(it) = item {
+            let rc = it.rarity.color();
+            [rc[0], rc[1], rc[2], 0.85]
+        } else {
+            [BRONZE[0], BRONZE[1], BRONZE[2], 0.55]
+        };
+        batch.border_rect(atlas, sx, sy, slot, slot, if sel { 1.9 } else { 1.0 }, bcol);
+    }
+
+    let note_y = gy + 4.0 * (slot + gap) + 5.0 * s;
+    let note = tr(
+        zh,
+        "L2/R2 Potions · [A] Equip/ID/Socket · [X] Drop/TP",
+        "L2/R2 喝药 · [A] 装备/鉴定/镶嵌 · [X] 丢弃/回城",
+    );
+    batch.text(
+        atlas,
+        rx,
+        note_y,
+        0.48 * s,
+        TEXT_DIM,
+        &atlas.truncate_to_width(note, 0.48 * s, 206.0 * s),
+    );
+    if inv.bag.is_empty() {
+        batch.text(
             atlas,
-            sx,
-            sy,
-            slot,
-            slot,
-            if sel { 2.0 } else { 1.0 },
-            if sel { GOLD_HI } else { BRONZE },
+            rx,
+            note_y + 12.0 * s,
+            0.48 * s,
+            TEXT_DIM,
+            tr(
+                zh,
+                "Defeat foes or open chests for loot",
+                "击败敌人或开启宝箱获取战利品",
+            ),
         );
     }
 
-    let tip = match items.get(cursor % 16).and_then(|x| x.as_ref()) {
-        Some((_, _, desc, _, _)) => desc.as_str(),
-        None => tr(zh, "Empty pack slot", "空背包槽"),
-    };
-    batch.rect(
+    // Bottom 2-line tooltip card with stat delta vs equipped
+    let tx = px + 12.0 * s;
+    let ty = py + ph - 40.0 * s;
+    let tw = pw - 24.0 * s;
+    let th = 31.0 * s;
+    batch.rect(atlas, tx, ty, tw, th, [0.03, 0.04, 0.08, 0.94]);
+    batch.border_rect(
         atlas,
-        px + 12.0 * s,
-        py + ph - 24.0 * s,
-        pw - 24.0 * s,
-        16.0 * s,
-        [0.03, 0.04, 0.08, 0.92],
+        tx,
+        ty,
+        tw,
+        th,
+        0.9,
+        [BRONZE[0], BRONZE[1], BRONZE[2], 0.65],
     );
-    draw_centered(
-        batch,
-        atlas,
-        px + pw * 0.5,
-        py + ph - 20.5 * s,
-        0.62 * s,
-        GOLD_HI,
-        tip,
-    );
+    if let Some(it) = inv.bag.get(sel_idx) {
+        let head = format!(
+            "{}  [Lv.{} {}]  {}G",
+            it.display_name(zh),
+            it.level,
+            it.rarity.label(zh),
+            (it.value / 2).max(1)
+        );
+        batch.text(
+            atlas,
+            tx + 6.0 * s,
+            ty + 3.5 * s,
+            0.58 * s,
+            it.rarity.color(),
+            &atlas.truncate_to_width(&head, 0.58 * s, tw - 12.0 * s),
+        );
+        let mut sub = it.summary_line(zh);
+        if (it.identified || it.rarity == openrunic_world::Rarity::Normal)
+            && matches!(it.kind, ItemKind::Equipment(_))
+        {
+            if let ItemKind::Equipment(es) = it.kind {
+                let cmp = inv.get_equipped(es);
+                if es == EquipSlot::MainHand {
+                    let cur = cmp.map(|c| c.avg_dmg()).unwrap_or(0.0);
+                    let diff = it.avg_dmg() - cur;
+                    if diff.abs() >= 0.5 {
+                        sub.push_str(&format!("   ({diff:+.0} DMG)"));
+                    }
+                } else if it.armor > 0.1 {
+                    let cur = cmp.map(|c| c.armor).unwrap_or(0.0);
+                    let diff = it.armor - cur;
+                    if diff.abs() >= 0.5 {
+                        sub.push_str(&format!("   ({diff:+.0} ARM)"));
+                    }
+                }
+            }
+        }
+        batch.text(
+            atlas,
+            tx + 6.0 * s,
+            ty + 17.0 * s,
+            0.52 * s,
+            TEXT_MAIN,
+            &atlas.truncate_to_width(&sub, 0.52 * s, tw - 12.0 * s),
+        );
+    } else {
+        draw_centered(
+            batch,
+            atlas,
+            tx + tw * 0.5,
+            ty + 10.5 * s,
+            0.58 * s,
+            TEXT_DIM,
+            tr(
+                zh,
+                "Empty slot — press [X] to use Town Portal Scroll",
+                "空槽位 — 按 [X] 使用回城卷轴返回城镇",
+            ),
+        );
+    }
 
     draw_hint_bar(
         batch,
@@ -2160,8 +2350,8 @@ fn draw_inventory(
         s,
         tr(
             zh,
-            "[D-Pad] Slot   [A] Use   [Y] Spend Stat Pt   [B / Select] Close",
-            "[十字键] 选槽   [A] 使用   [Y] 加属性点   [B / Select] 关闭",
+            "[D-Pad] Slot   [A] Equip/ID   [X] Drop/TP   [Y] +Stat   [B] Close",
+            "[十字键] 选槽   [A] 装备/鉴定   [X] 丢弃/回城   [Y] 加点   [B] 关闭",
         ),
     );
 }

@@ -28,6 +28,7 @@ use openrunic_formats::math::Vec3;
 use openrunic_formats::ogre_material::MaterialLibrary;
 use openrunic_formats::ogre_mesh;
 use openrunic_formats::ogre_skeleton;
+use openrunic_formats::rpg_data::ItemDatabase;
 use openrunic_formats::sound_bank::SoundBank;
 use openrunic_formats::texture;
 use openrunic_formats::vfs::{resolve_game_root, Vfs};
@@ -39,7 +40,10 @@ use openrunic_world::demo_scene::{build_demo_textures, build_demo_world, TEX_RUN
 use openrunic_world::entity::{EntityKind, EntityState, Faction};
 use openrunic_world::gameplay::{SimEvent, SimInput};
 use openrunic_world::quest::{TUT_COMBAT, TUT_INTERACT, TUT_MENU, TUT_MOVE};
-use openrunic_world::{GameWorld, PlayerProfile};
+use openrunic_world::{
+    pick_loot_slot_tag, roll_loot_item, GameWorld, ItemKind, PlayerInventory, PlayerProfile,
+    MAX_BAG_SLOTS,
+};
 
 use crate::cli::{parse_args, Command, InspectArgs, PackArgs, RunArgs, USAGE};
 use crate::replay::{ReplayKey, ReplayRunner, ReplaySnapshot};
@@ -585,6 +589,7 @@ fn warp_to_layout(
         return Err("cannot warp without --data".into());
     };
     let prev_profile = world.profile.clone();
+    let prev_inventory = world.inventory.clone();
     let prev_quests = world.quests.clone();
     let prev_vitals = world
         .player()
@@ -625,16 +630,19 @@ fn warp_to_layout(
         let mut kept = prev_profile;
         kept.mark_visited(&next_world.scene.name);
         next_world.profile = kept;
+        next_world.inventory = prev_inventory;
         next_world.quests = prev_quests;
         next_world.quests.pending_tutorial = None;
+        loader::recompute_world_stats(&mut next_world);
+        loader::sync_player_equipment_visuals(v, pack, &mut next_world);
         if let (Some(p), Some((hp, max_hp, mp, max_mp, damage))) =
             (next_world.player_mut(), prev_vitals)
         {
-            p.max_hp = max_hp.max(p.max_hp);
+            p.max_hp = p.max_hp.max(max_hp);
             p.hp = hp.clamp(1.0, p.max_hp);
-            p.max_mp = max_mp.max(p.max_mp);
+            p.max_mp = p.max_mp.max(max_mp);
             p.mp = mp.clamp(0.0, p.max_mp);
-            p.damage = damage.max(p.damage);
+            p.damage = p.damage.max(damage);
         }
     }
     localize_world_profile(&mut next_world, strings);
@@ -702,6 +710,13 @@ fn build_save_data(world: &GameWorld) -> SaveData {
         active_quests: world.quests.serialize_active(),
         completed_quests: world.quests.completed.clone(),
         seen_tutorials: world.quests.seen_tutorials.clone(),
+        equipped_items: world.inventory.encode_equipped(),
+        bag_items: world.inventory.encode_bag(),
+        id_scrolls: world.inventory.id_scrolls,
+        tp_scrolls: world.inventory.tp_scrolls,
+        skill_points: 1,
+        learned_skills: Vec::new(),
+        hotbar: Vec::new(),
         saved_epoch_secs: SaveData::now_epoch_secs(),
     }
 }
@@ -745,8 +760,25 @@ fn resolve_save_dir(args: &RunArgs) -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
-fn apply_save_to_world(world: &mut GameWorld, save: &SaveData, strings: &StringTable) {
+fn apply_save_to_world(
+    world: &mut GameWorld,
+    save: &SaveData,
+    strings: &StringTable,
+    vfs: Option<&Vfs>,
+    pack: Option<&PackedDataset>,
+) {
     world.profile = profile_from_save(save);
+    world.inventory.restore(
+        &save.equipped_items,
+        &save.bag_items,
+        save.id_scrolls,
+        save.tp_scrolls,
+    );
+    world.inventory.ensure_starter_gear(save.class_id);
+    loader::recompute_world_stats(world);
+    if let Some(v) = vfs {
+        loader::sync_player_equipment_visuals(v, pack, world);
+    }
     localize_world_profile(world, strings);
     world.quests.restore_active(&save.active_quests);
     world.quests.completed = save.completed_quests.clone();
@@ -904,12 +936,10 @@ fn pet_name_for(idx: usize, zh: bool) -> &'static str {
 
 fn apply_xp_and_level_up(world: &mut GameWorld, xp: u32, zh: bool) {
     if world.profile.add_xp(xp) {
+        loader::recompute_world_stats(world);
         if let Some(p) = world.player_mut() {
-            p.max_hp += 15.0;
             p.hp = p.max_hp;
-            p.max_mp += 8.0;
             p.mp = p.max_mp;
-            p.damage += 4.0;
             let pos = p.transform.position + Vec3::new(0.0, 2.2, 0.0);
             let txt = if zh { "升级！" } else { "LEVEL UP!" };
             world.push_floating_text(pos, txt, [0.45, 1.0, 0.55, 1.0]);
@@ -1154,9 +1184,12 @@ struct NavInput {
     right: bool,
     confirm: bool,
     cancel: bool,
+    action: bool,
     pause: bool,
     bag: bool,
     delete: bool,
+    tab_l: bool,
+    tab_r: bool,
 }
 
 fn npc_greeting(speaker: &str, zh: bool) -> String {
@@ -1207,6 +1240,8 @@ fn localize_interact_prompt(raw: &str, strings: &StringTable, zh: bool) -> Strin
         format!("进入：{disp}")
     } else if let Some(rest) = raw.strip_prefix("Open: ") {
         format!("开启：{}", strings.tr_or_self(rest))
+    } else if let Some(rest) = raw.strip_prefix("Take: ") {
+        format!("拾取：{}", strings.tr_or_self(rest))
     } else {
         strings.tr_or_self(raw)
     }
@@ -1268,6 +1303,16 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         .clamp(0.5, 1.0);
     let scene_cache_dir = save_dir.as_deref().map(|d| d.join("cache"));
     let room_catalog = vfs.as_ref().map(RoomPieceCatalog::load);
+    let mut item_db = vfs.as_ref().map(|v| {
+        let db = ItemDatabase::index(v);
+        eprintln!(
+            "[rpg] indexed {} items, {} spawnclasses",
+            db.total_indexed,
+            db.spawnclasses.len()
+        );
+        db
+    });
+    let mut loot_seq = 1u64;
     let mut sound_bank = SoundBank::default();
     if let Some(ref v) = vfs {
         for sf in [
@@ -1437,7 +1482,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     let t_gfx = Instant::now();
     let headless_vk = wants_headless_vulkan(&args);
     let offscreen_mode = args.screenshot.is_some() || args.replay.is_some();
-    let (window, mut gpu, mut renderer, ui_art): (
+    let (window, mut gpu, mut renderer, mut ui_art): (
         Option<SdlWindow>,
         Option<GfxDevice>,
         Option<Renderer>,
@@ -1502,6 +1547,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             }
         }
         (win, Some(dev), Some(rend), art)
+    };
+
+    let icon_catalog = if renderer.is_some() {
+        vfs.as_ref().map(Renderer::load_icon_catalog)
+    } else {
+        None
     };
 
     let mut audio = match (&window, args.no_audio || offscreen_mode) {
@@ -1606,6 +1657,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             nav.cancel = true;
                         } else if scancode == SCANCODE_RETURN {
                             nav.confirm = true;
+                        } else if scancode == SCANCODE_F && !is_playing {
+                            nav.action = true;
                         } else if scancode == SCANCODE_Y {
                             nav.delete = true;
                         } else if scancode == SCANCODE_I || scancode == SCANCODE_TAB {
@@ -1712,6 +1765,15 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 }
                 if gframe.presses[Button::B as usize] {
                     nav.cancel = true;
+                }
+                if gframe.presses[Button::X as usize] {
+                    nav.action = true;
+                }
+                if gframe.presses[Button::L1 as usize] {
+                    nav.tab_l = true;
+                }
+                if gframe.presses[Button::R1 as usize] {
+                    nav.tab_r = true;
                 }
                 if gframe.presses[Button::Y as usize] {
                     nav.delete = true;
@@ -1865,7 +1927,13 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     ReplayKey::Cancel => nav.cancel = true,
                     ReplayKey::Pause => nav.pause = true,
                     ReplayKey::Bag => nav.bag = true,
-                    ReplayKey::Attack => sim_in.attack_pressed = true,
+                    ReplayKey::Attack => {
+                        if is_playing {
+                            sim_in.attack_pressed = true;
+                        } else {
+                            nav.action = true;
+                        }
+                    }
                     ReplayKey::Interact => sim_in.interact_pressed = true,
                     ReplayKey::HpPotion => sim_in.use_hp_potion = true,
                     ReplayKey::MpPotion => sim_in.use_mp_potion = true,
@@ -2555,17 +2623,18 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             }
             AppScreen::Inventory { cursor } => {
                 if nav.left {
-                    *cursor = (*cursor + 15) % 16;
+                    *cursor = (*cursor + MAX_BAG_SLOTS - 1) % MAX_BAG_SLOTS;
                 }
                 if nav.right {
-                    *cursor = (*cursor + 1) % 16;
+                    *cursor = (*cursor + 1) % MAX_BAG_SLOTS;
                 }
                 if nav.up {
-                    *cursor = (*cursor + 12) % 16;
+                    *cursor = (*cursor + MAX_BAG_SLOTS - 6) % MAX_BAG_SLOTS;
                 }
                 if nav.down {
-                    *cursor = (*cursor + 4) % 16;
+                    *cursor = (*cursor + 6) % MAX_BAG_SLOTS;
                 }
+                let sel_idx = *cursor % MAX_BAG_SLOTS;
                 if nav.delete && world.profile.stat_points > 0 {
                     world.profile.stat_points -= 1;
                     match world.profile.class_id {
@@ -2574,13 +2643,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         2 => world.profile.focus += 1,
                         _ => world.profile.strength += 1,
                     }
-                    if let Some(p) = world.player_mut() {
-                        p.max_hp += 10.0;
-                        p.hp = (p.hp + 10.0).min(p.max_hp);
-                        p.max_mp += 5.0;
-                        p.mp = (p.mp + 5.0).min(p.max_mp);
-                        p.damage += 3.0;
-                    }
+                    loader::recompute_world_stats(&mut world);
                     play_click(&mut audio, vfs.as_ref());
                     toast = Some((
                         if zh {
@@ -2592,59 +2655,117 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     ));
                 }
                 if nav.confirm {
-                    match *cursor % 16 {
-                        0 => {
-                            if world.profile.potions_hp > 0 {
-                                let healed = world.player_mut().is_some_and(|p| {
-                                    if p.hp < p.max_hp - 0.5 {
-                                        p.hp = (p.hp + p.max_hp * 0.45).min(p.max_hp);
-                                        true
+                    if let Some(it) = world.inventory.bag.get(sel_idx).cloned() {
+                        if !it.identified && it.rarity != openrunic_world::Rarity::Normal {
+                            if world.inventory.identify_bag(sel_idx) {
+                                let name = world.inventory.bag[sel_idx].name.clone();
+                                play_click(&mut audio, vfs.as_ref());
+                                toast = Some((
+                                    if zh {
+                                        format!("已鉴定：{name}")
                                     } else {
-                                        false
-                                    }
-                                });
-                                if healed {
-                                    world.profile.potions_hp -= 1;
-                                    play_click(&mut audio, vfs.as_ref());
-                                }
-                            }
-                        }
-                        1 => {
-                            if world.profile.potions_mp > 0 {
-                                let restored = world.player_mut().is_some_and(|p| {
-                                    if p.mp < p.max_mp - 0.5 {
-                                        p.mp = (p.mp + p.max_mp * 0.5).min(p.max_mp);
-                                        true
+                                        format!("Identified: {name}")
+                                    },
+                                    2.0,
+                                ));
+                            } else {
+                                toast = Some((
+                                    if zh {
+                                        "鉴定卷轴不足".into()
                                     } else {
-                                        false
-                                    }
-                                });
-                                if restored {
-                                    world.profile.potions_mp -= 1;
-                                    play_click(&mut audio, vfs.as_ref());
-                                }
+                                        "No Identify Scrolls left".into()
+                                    },
+                                    1.8,
+                                ));
                             }
-                        }
-                        2 if vfs
-                            .as_ref()
-                            .is_some_and(|v| v.exists(loader::TOWN_ACT1_LAYOUT)) =>
-                        {
+                        } else if matches!(it.kind, ItemKind::Gem { .. }) {
+                            if let Some(target_name) =
+                                world.inventory.socket_gem_into_equipped(sel_idx)
+                            {
+                                loader::recompute_world_stats(&mut world);
+                                play_click(&mut audio, vfs.as_ref());
+                                toast = Some((
+                                    if zh {
+                                        format!("已镶嵌至 {target_name}")
+                                    } else {
+                                        format!("Socketed into {target_name}")
+                                    },
+                                    2.0,
+                                ));
+                            } else {
+                                toast = Some((
+                                    if zh {
+                                        "已装备物品无空宝石孔".into()
+                                    } else {
+                                        "No empty socket on equipped gear".into()
+                                    },
+                                    1.8,
+                                ));
+                            }
+                        } else if world.inventory.equip_from_bag(sel_idx).is_some() {
+                            loader::recompute_world_stats(&mut world);
+                            if let Some(ref v) = vfs {
+                                loader::sync_player_equipment_visuals(v, pack.as_ref(), &mut world);
+                            }
                             play_click(&mut audio, vfs.as_ref());
-                            let lp = loader::TOWN_ACT1_LAYOUT.to_string();
-                            tip_counter += 1;
-                            next_screen = Some(AppScreen::Loading {
-                                zone_title: loader::zone_display_name(&lp, zh),
-                                art_idx: 1,
-                                bgm: Some(default_bgm_for_layout(&lp).into()),
-                                layout: lp,
-                                preserve_player: true,
-                                pending_profile: None,
-                                pending_save: None,
-                                is_new_game: false,
-                                frames_shown: 0,
-                            });
+                            toast = Some((
+                                if zh {
+                                    format!("已装备：{}", it.name)
+                                } else {
+                                    format!("Equipped: {}", it.name)
+                                },
+                                1.8,
+                            ));
                         }
-                        _ => {}
+                    }
+                }
+                if nav.action {
+                    if sel_idx < world.inventory.bag.len() {
+                        let dropped = world.inventory.bag.remove(sel_idx);
+                        let dname = dropped.display_name(zh);
+                        let dpos = world
+                            .player()
+                            .map(|p| p.transform.position + Vec3::new(0.4, 0.0, 0.4))
+                            .unwrap_or(Vec3::ZERO);
+                        world.spawn_ground_loot(dpos, Some(dropped), 0);
+                        play_click(&mut audio, vfs.as_ref());
+                        toast = Some((
+                            if zh {
+                                format!("已丢弃：{dname}")
+                            } else {
+                                format!("Dropped: {dname}")
+                            },
+                            1.6,
+                        ));
+                    } else if world.inventory.tp_scrolls > 0
+                        && vfs
+                            .as_ref()
+                            .is_some_and(|v| v.exists(loader::TOWN_ACT1_LAYOUT))
+                    {
+                        world.inventory.tp_scrolls -= 1;
+                        play_click(&mut audio, vfs.as_ref());
+                        let lp = loader::TOWN_ACT1_LAYOUT.to_string();
+                        tip_counter += 1;
+                        next_screen = Some(AppScreen::Loading {
+                            zone_title: loader::zone_display_name(&lp, zh),
+                            art_idx: 1,
+                            bgm: Some(default_bgm_for_layout(&lp).into()),
+                            layout: lp,
+                            preserve_player: true,
+                            pending_profile: None,
+                            pending_save: None,
+                            is_new_game: false,
+                            frames_shown: 0,
+                        });
+                    } else if world.inventory.tp_scrolls == 0 {
+                        toast = Some((
+                            if zh {
+                                "回城卷轴不足".into()
+                            } else {
+                                "No Town Portal Scrolls left".into()
+                            },
+                            1.8,
+                        ));
                     }
                 }
                 if nav.cancel || nav.bag || nav.pause {
@@ -2756,6 +2877,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         }
 
         if let (Some(prof), Some(ref v)) = (live_swap_profile, &vfs) {
+            if world.showcase_mode {
+                world.inventory = PlayerInventory::default();
+            }
             let (old_p, old_pet) = loader::spawn_or_replace_player_and_pet(
                 v,
                 pack.as_ref(),
@@ -2877,7 +3001,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                 }
                 if let Some(sd) = pending_save {
-                    apply_save_to_world(&mut world, &sd, &strings);
+                    apply_save_to_world(&mut world, &sd, &strings, vfs.as_ref(), pack.as_ref());
                     toast = Some((
                         if zh {
                             format!("已读取 {}", sd.name)
@@ -3020,12 +3144,90 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         .find(|e| e.id == entity)
                         .map(|e| e.transform.position);
                     play_bank_sfx(&mut audio, "GoblinDeath", SFX_DEATH, 1.0, wp);
-                    world.profile.gold += 12;
                     apply_xp_and_level_up(&mut world, 35, zh);
+                    if let Some(pos) = wp {
+                        let seed = world.profile.world_seed
+                            ^ loot_seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            ^ (entity as u64);
+                        loot_seq = loot_seq.wrapping_add(1);
+                        let gold_amt = (10 + world.profile.level * 5 + (seed % 11) as u32) as f32
+                            * (1.0 + world.derived.gold_find * 0.01);
+                        world.spawn_ground_loot(
+                            pos + Vec3::new(-0.35, 0.0, 0.15),
+                            None,
+                            gold_amt.round() as u32,
+                        );
+                        if (seed & 0xFF) < 150 {
+                            let tag = pick_loot_slot_tag(seed ^ 0x55aa);
+                            let tpl = match (&mut item_db, &vfs) {
+                                (Some(db), Some(v)) => db.pick_slot(v, tag, seed),
+                                _ => None,
+                            };
+                            let mut item = roll_loot_item(
+                                world.profile.level,
+                                seed ^ 0xa5a5,
+                                world.profile.difficulty as u32 * 18,
+                                tag,
+                                tpl.as_ref(),
+                            );
+                            let col = item.rarity.color();
+                            item.uid = world.inventory.alloc_uid();
+                            world.spawn_ground_loot(
+                                pos + Vec3::new(0.4, 0.0, -0.25),
+                                Some(item),
+                                0,
+                            );
+                            world.particles.spawn_burst(
+                                pos + Vec3::new(0.4, 0.5, -0.25),
+                                10,
+                                col,
+                                3.2,
+                            );
+                        }
+                    }
                     if advance_quest(&mut world, "slay_foes", 1, zh, &mut toast) {
                         quest_autosave = true;
                     }
                     world.quests.trigger_tutorial(TUT_MENU);
+                }
+                SimEvent::PickupLoot { id } => {
+                    if let Some(idx) = world.ground_loot.iter().position(|g| g.id == id) {
+                        let full = world.ground_loot[idx].item.is_some()
+                            && world.inventory.bag.len() >= MAX_BAG_SLOTS;
+                        if full {
+                            let pos = world.ground_loot[idx].pos;
+                            world.push_floating_text(
+                                pos + Vec3::new(0.0, 1.3, 0.0),
+                                if zh { "背包已满" } else { "Bag full!" },
+                                [1.0, 0.42, 0.36, 1.0],
+                            );
+                        } else {
+                            let gl = world.ground_loot.remove(idx);
+                            if let Some(item) = gl.item {
+                                let name = item.display_name(zh);
+                                let col = item.rarity.color();
+                                world.inventory.add_to_bag(item);
+                                world.push_floating_text(
+                                    gl.pos + Vec3::new(0.0, 1.3, 0.0),
+                                    format!("+{name}"),
+                                    col,
+                                );
+                                play_click(&mut audio, vfs.as_ref());
+                            } else if gl.gold > 0 {
+                                world.profile.gold += gl.gold;
+                                world.push_floating_text(
+                                    gl.pos + Vec3::new(0.0, 1.3, 0.0),
+                                    if zh {
+                                        format!("+{} 金币", gl.gold)
+                                    } else {
+                                        format!("+{} Gold", gl.gold)
+                                    },
+                                    [1.0, 0.86, 0.28, 1.0],
+                                );
+                                play_click(&mut audio, vfs.as_ref());
+                            }
+                        }
+                    }
                 }
                 SimEvent::PlayerDied => {
                     player_died_now = true;
@@ -3079,13 +3281,48 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     {
                         if !it.used {
                             it.used = true;
-                            let pos = it.position + Vec3::new(0.0, 1.6, 0.0);
-                            world.profile.gold += 15;
+                            let base_pos = it.position;
+                            let pos = base_pos + Vec3::new(0.0, 1.6, 0.0);
+                            let gold_amt = 18 + world.profile.level * 6;
+                            world.profile.gold += gold_amt;
                             if !world.profile.opened_props.contains(&id) {
                                 world.profile.opened_props.push(id);
                             }
-                            let txt = if zh { "+15 金币" } else { "+15 Gold" };
+                            let txt = if zh {
+                                format!("+{gold_amt} 金币")
+                            } else {
+                                format!("+{gold_amt} Gold")
+                            };
                             world.push_floating_text(pos, txt, [1.0, 0.86, 0.28, 1.0]);
+                            let seed = world.profile.world_seed
+                                ^ id
+                                ^ loot_seq.wrapping_mul(0x517c_c1b7_2722_0a95);
+                            loot_seq = loot_seq.wrapping_add(1);
+                            let tag = pick_loot_slot_tag(seed);
+                            let tpl = match (&mut item_db, &vfs) {
+                                (Some(db), Some(v)) => db.pick_slot(v, tag, seed),
+                                _ => None,
+                            };
+                            let mut item = roll_loot_item(
+                                world.profile.level,
+                                seed ^ 0x1337,
+                                55 + world.profile.difficulty as u32 * 20,
+                                tag,
+                                tpl.as_ref(),
+                            );
+                            let col = item.rarity.color();
+                            item.uid = world.inventory.alloc_uid();
+                            world.spawn_ground_loot(
+                                base_pos + Vec3::new(0.0, 0.0, 0.9),
+                                Some(item),
+                                0,
+                            );
+                            world.particles.spawn_burst(
+                                base_pos + Vec3::new(0.0, 0.7, 0.9),
+                                14,
+                                col,
+                                3.6,
+                            );
                             if let Some(ref v) = vfs {
                                 audio.play_sfx_vfs(v, SFX_CHEST, 0.75 * sfx_vol);
                             }
@@ -3207,6 +3444,19 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         let is_last = max_frames.is_some_and(|m| frame_count >= m);
 
         if let (Some(ref mut rend), Some(ref mut dev)) = (&mut renderer, &mut gpu) {
+            if matches!(screen, AppScreen::Inventory { .. }) {
+                if let (Some(ref v), Some(ref icat)) = (&vfs, &icon_catalog) {
+                    for it in world
+                        .inventory
+                        .equipped
+                        .iter()
+                        .flatten()
+                        .chain(world.inventory.bag.iter())
+                    {
+                        rend.ensure_ui_icon(dev, v, icat, &mut ui_art, &it.icon);
+                    }
+                }
+            }
             let menu_refs: Vec<&str> = menu_actions.iter().map(|(_, s)| s.as_str()).collect();
             let pause_refs: Vec<&str> = pause_actions.iter().map(|(_, s)| s.as_str()).collect();
             let zone_refs: Vec<&str> = available_zones
@@ -3247,7 +3497,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 AppScreen::MainMenu { cursor } => UiScreen::MainMenu {
                     cursor: *cursor,
                     items: &menu_refs,
-                    subtitle: "CLEAN-ROOM ARPG ENGINE  |  M3",
+                    subtitle: "CLEAN-ROOM ARPG ENGINE  |  M5",
                 },
                 AppScreen::CharCreate {
                     row,

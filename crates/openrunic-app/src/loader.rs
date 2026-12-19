@@ -22,7 +22,7 @@ use openrunic_world::entity::{BoneAttachment, Entity, EntityKind, Faction, Weapo
 use openrunic_world::logic::{LogicGroup, LogicOp, LogicWire, TriggerBox};
 use openrunic_world::particles::{ParticleEmitter, ParticleSystem};
 use openrunic_world::scene::{EnvironmentState, Interactable, PointLight, SceneMaterial};
-use openrunic_world::{FogOfWar, GameWorld, PlayerProfile};
+use openrunic_world::{EquipSlot, FogOfWar, GameWorld, PlayerProfile};
 
 use crate::cli::RunArgs;
 use crate::scene_cache;
@@ -2333,8 +2333,92 @@ fn spawn_or_replace_player_and_pet_inner(
         break;
     }
     world.spawn_entity(pet);
+    world.inventory.ensure_starter_gear(cls.id);
+    recompute_world_stats(world);
+    sync_player_equipment_visuals(vfs, pack, world);
 
     (old_player, old_pet)
+}
+
+pub fn recompute_world_stats(world: &mut GameWorld) {
+    let cls = hero_class(world.profile.class_id);
+    world.recompute_player_stats(cls.max_hp, cls.max_mp, cls.damage, cls.move_speed);
+}
+
+pub fn sync_player_equipment_visuals(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    world: &mut GameWorld,
+) {
+    let Some(pid) = world.player_id else {
+        return;
+    };
+    let Some(idx) = world.entities.iter().position(|e| e.id == pid) else {
+        return;
+    };
+    let cls = hero_class(world.profile.class_id);
+    let mh_mesh = world
+        .inventory
+        .get_equipped(EquipSlot::MainHand)
+        .map(|it| it.mesh.clone())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| cls.weapon_mesh.to_string());
+    let chest_wardrobe = world
+        .inventory
+        .get_equipped(EquipSlot::Chest)
+        .map(|it| it.wardrobe_mesh.clone())
+        .filter(|m| !m.is_empty());
+
+    let mut player = world.entities.swap_remove(idx);
+    let cur_wp = player.attachments.first().map(|a| a.mesh_key.as_str());
+    let norm_mh = normalize_path(&mh_mesh);
+    let need_wp = cur_wp != Some(norm_mh.as_str());
+    let need_chest = chest_wardrobe.as_deref().is_some_and(|w| {
+        player.mesh_key.contains("models/pcs/hum_")
+            && !player.modular_parts.contains(&normalize_path(w))
+    });
+    if need_wp || need_chest {
+        let mut st = LoaderState::new(vfs);
+        if need_wp {
+            player.attachments.clear();
+            attach_weapon_mesh(
+                vfs,
+                pack,
+                &mut st,
+                world,
+                &mut player,
+                &mh_mesh,
+                &["tag_righthand", "Bip01 R Hand", "R_Hand", "RightHand"],
+            );
+            if player.attachments.is_empty() && mh_mesh != cls.weapon_mesh {
+                attach_weapon_mesh(
+                    vfs,
+                    pack,
+                    &mut st,
+                    world,
+                    &mut player,
+                    cls.weapon_mesh,
+                    &["tag_righthand", "Bip01 R Hand", "R_Hand", "RightHand"],
+                );
+            }
+            player.weapon_style = WeaponAnimStyle::from_weapon_path(&mh_mesh);
+            let dir = player
+                .mesh_key
+                .rsplit_once('/')
+                .map(|(d, _)| d)
+                .unwrap_or("");
+            if let Some(ht) = probe_anim_hit_time(vfs, dir, player.weapon_style.attack_clip()) {
+                player.attack_hit_time = ht.clamp(0.08, 0.34);
+            }
+        }
+        if let Some(wpath) = chest_wardrobe {
+            if player.mesh_key.contains("models/pcs/hum_") {
+                player.modular_parts.clear();
+                attach_modular_part(vfs, pack, &mut st, world, &mut player, &wpath);
+            }
+        }
+    }
+    world.entities.push(player);
 }
 
 pub fn attach_weapon_mesh(
