@@ -11,7 +11,10 @@ use openrunic_world::{
     skill_tree_names, GameWorld, ItemKind, MonsterTier, SkillKind, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
 };
 
-use crate::hud::{build_arpg_hud_with_art, HudArt, HudBatch};
+use crate::hud::{
+    build_arpg_hud_with_art, HudArt, HudBatch, UiType, HUD_BAR_H_UNIT, HUD_BAR_W_UNIT,
+    HUD_SLOT_GAP_UNIT, HUD_SLOT_SZ_UNIT, HUD_TEL_H_UNIT,
+};
 pub use crate::hud::{NineSlice, SpriteRef};
 use crate::renderer::FrameStats;
 
@@ -251,6 +254,7 @@ pub fn build_ui_frame(
     overlay: Option<&UiOverlay<'_>>,
 ) {
     let s = (height / 360.0).clamp(0.75, 2.5);
+    let ty = UiType::for_viewport(width, height);
     let empty_art = UiArt::default();
     let art = overlay.map(|o| o.art).unwrap_or(&empty_art);
     let zh = overlay.is_some_and(|o| o.zh);
@@ -273,22 +277,24 @@ pub fn build_ui_frame(
         build_arpg_hud_with_art(
             batch, atlas, width, height, world, stats, show_tel, &art.hud,
         );
-        draw_world_overlays(batch, atlas, width, height, s, vp, cam_eye, world, zh);
-        draw_playing_widgets(batch, atlas, width, height, s, world, art, zh, show_tel);
+        draw_world_overlays(batch, atlas, width, height, s, ty, vp, cam_eye, world, zh);
+        draw_playing_widgets(batch, atlas, width, height, s, ty, world, art, zh, show_tel);
     }
 
     match screen {
         UiScreen::BootSplash { alpha } => {
-            draw_boot_splash(batch, atlas, width, height, s, art, zh, alpha)
+            draw_boot_splash(batch, atlas, width, height, s, ty, art, zh, alpha)
         }
         UiScreen::MainMenu {
             cursor,
             items,
             subtitle,
         } => draw_main_menu(
-            batch, atlas, width, height, s, art, zh, cursor, items, subtitle,
+            batch, atlas, width, height, s, ty, art, zh, cursor, items, subtitle,
         ),
-        UiScreen::CharCreate(v) => draw_char_create(batch, atlas, width, height, s, art, zh, &v),
+        UiScreen::CharCreate(v) => {
+            draw_char_create(batch, atlas, width, height, s, ty, art, zh, &v)
+        }
         UiScreen::LoadGame {
             cursor,
             slots,
@@ -299,6 +305,7 @@ pub fn build_ui_frame(
             width,
             height,
             s,
+            ty,
             art,
             zh,
             cursor,
@@ -316,6 +323,7 @@ pub fn build_ui_frame(
             width,
             height,
             s,
+            ty,
             art,
             zh,
             page,
@@ -328,7 +336,7 @@ pub fn build_ui_frame(
             tip,
             art_idx,
         } => draw_loading(
-            batch, atlas, width, height, s, art, zh, zone_title, tip, art_idx,
+            batch, atlas, width, height, s, ty, art, zh, zone_title, tip, art_idx,
         ),
         UiScreen::Options {
             cursor,
@@ -343,6 +351,7 @@ pub fn build_ui_frame(
             width,
             height,
             s,
+            ty,
             art,
             zh,
             cursor,
@@ -353,7 +362,7 @@ pub fn build_ui_frame(
             show_telemetry,
         ),
         UiScreen::ZoneSelect { cursor, zones } => {
-            draw_zone_select(batch, atlas, width, height, s, art, zh, cursor, zones)
+            draw_zone_select(batch, atlas, width, height, s, ty, art, zh, cursor, zones)
         }
         UiScreen::Playing => {
             if let Some(ref tip) = world.quests.pending_tutorial {
@@ -363,13 +372,14 @@ pub fn build_ui_frame(
                     width,
                     height,
                     s,
+                    ty,
                     art,
                     zh,
                     tr(zh, tip.title_en, tip.title_zh),
                     tr(zh, tip.body_en, tip.body_zh),
                 );
             } else if let Some(prompt) = overlay.and_then(|o| o.interact_prompt) {
-                draw_interact_prompt(batch, atlas, width, height, s, art, prompt);
+                draw_interact_prompt(batch, atlas, width, height, s, ty, art, prompt);
             }
         }
         UiScreen::Paused {
@@ -382,6 +392,7 @@ pub fn build_ui_frame(
             width,
             height,
             s,
+            ty,
             art,
             zh,
             cursor,
@@ -389,10 +400,10 @@ pub fn build_ui_frame(
             show_controls,
         ),
         UiScreen::Inventory { cursor, stash_gold } => draw_inventory(
-            batch, atlas, width, height, s, art, zh, world, cursor, stash_gold,
+            batch, atlas, width, height, s, ty, art, zh, world, cursor, stash_gold,
         ),
         UiScreen::SkillTree { tree_idx, cursor } => draw_skill_tree(
-            batch, atlas, width, height, s, art, zh, world, tree_idx, cursor,
+            batch, atlas, width, height, s, ty, art, zh, world, tree_idx, cursor,
         ),
         UiScreen::NpcDialog {
             speaker,
@@ -400,7 +411,7 @@ pub fn build_ui_frame(
             options,
             cursor,
         } => draw_npc_dialog(
-            batch, atlas, width, height, s, art, zh, speaker, body, options, cursor,
+            batch, atlas, width, height, s, ty, art, zh, speaker, body, options, cursor,
         ),
         UiScreen::ServiceList {
             title,
@@ -413,8 +424,8 @@ pub fn build_ui_frame(
             empty_msg,
             hint,
         } => draw_service_list(
-            batch, atlas, width, height, s, art, zh, title, tabs, tab, cursor, gold, stash_gold,
-            entries, empty_msg, hint,
+            batch, atlas, width, height, s, ty, art, zh, title, tabs, tab, cursor, gold,
+            stash_gold, entries, empty_msg, hint,
         ),
         UiScreen::Death {
             cursor,
@@ -427,6 +438,7 @@ pub fn build_ui_frame(
             width,
             height,
             s,
+            ty,
             art,
             zh,
             cursor,
@@ -438,13 +450,23 @@ pub fn build_ui_frame(
 
     if let Some((msg, alpha)) = overlay.and_then(|o| o.toast) {
         if alpha > 0.02 {
-            let ty = if matches!(screen, UiScreen::Playing | UiScreen::NpcDialog { .. }) && show_tel
-            {
-                64.0 * s
-            } else {
-                8.0 * s
-            };
-            draw_toast(batch, atlas, width, s, art, ty, msg, alpha.clamp(0.0, 1.0));
+            let toast_y =
+                if matches!(screen, UiScreen::Playing | UiScreen::NpcDialog { .. }) && show_tel {
+                    (HUD_TEL_H_UNIT + 14.0) * s
+                } else {
+                    8.0 * s
+                };
+            draw_toast(
+                batch,
+                atlas,
+                width,
+                s,
+                ty,
+                art,
+                toast_y,
+                msg,
+                alpha.clamp(0.0, 1.0),
+            );
         }
     }
 }
@@ -516,6 +538,31 @@ fn draw_centered(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_centered_in_box(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    cx: f32,
+    box_y: f32,
+    box_h: f32,
+    scale: f32,
+    color: [f32; 4],
+    text: &str,
+) {
+    let th = atlas.text_height(scale);
+    let y = box_y + (box_h - th) * 0.5;
+    draw_centered(batch, atlas, cx, y, scale, color, text);
+}
+
+#[inline]
+fn fit_scale(atlas: &FontAtlas, text: &str, preferred: f32, fallback: f32, max_w: f32) -> f32 {
+    if atlas.measure_text(text, preferred) <= max_w {
+        preferred
+    } else {
+        fallback
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_wrapped(
     batch: &mut HudBatch,
     atlas: &mut FontAtlas,
@@ -553,28 +600,24 @@ fn draw_hint_bar(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     text: &str,
 ) {
-    let bh = 18.0 * s;
+    let bh = 22.0 * s;
     let by = height - bh;
-    batch.rect(atlas, 0.0, by, width, bh, [0.02, 0.03, 0.06, 0.84]);
+    batch.rect(atlas, 0.0, by, width, bh, [0.02, 0.03, 0.06, 0.90]);
     batch.rect(
         atlas,
         0.0,
         by,
         width,
         (1.0 * s).max(1.0),
-        [BRONZE[0], BRONZE[1], BRONZE[2], 0.55],
+        [BRONZE[0], BRONZE[1], BRONZE[2], 0.65],
     );
-    draw_centered(
-        batch,
-        atlas,
-        width * 0.5,
-        by + 4.0 * s,
-        0.64 * s,
-        TEXT_DIM,
-        text,
-    );
+    let max_w = width - 16.0 * s;
+    let sc = fit_scale(atlas, text, ty.small, ty.micro, max_w);
+    let clipped = atlas.truncate_to_width(text, sc, max_w);
+    draw_centered_in_box(batch, atlas, width * 0.5, by, bh, sc, TEXT_MAIN, &clipped);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -584,6 +627,7 @@ fn draw_boot_splash(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     alpha: f32,
@@ -609,8 +653,8 @@ fn draw_boot_splash(
             batch,
             atlas,
             cx,
-            cy - 28.0 * s,
-            1.8 * s,
+            cy - 32.0 * s,
+            ty.title,
             [GOLD_HI[0], GOLD_HI[1], GOLD_HI[2], a],
             "RUNIC",
         );
@@ -619,8 +663,8 @@ fn draw_boot_splash(
         batch,
         atlas,
         cx,
-        cy + 46.0 * s,
-        0.92 * s,
+        cy + 44.0 * s,
+        ty.label,
         [GOLD[0], GOLD[1], GOLD[2], a],
         "OPENRUNIC  |  CLEAN-ROOM ENGINE",
     );
@@ -628,9 +672,9 @@ fn draw_boot_splash(
         batch,
         atlas,
         cx,
-        cy + 66.0 * s,
-        0.66 * s,
-        [TEXT_DIM[0], TEXT_DIM[1], TEXT_DIM[2], a * 0.85],
+        cy + 68.0 * s,
+        ty.small,
+        [TEXT_DIM[0], TEXT_DIM[1], TEXT_DIM[2], a * 0.92],
         tr(
             zh,
             "Powered by game-kit RHI  |  Zero-unsafe Rust",
@@ -641,9 +685,9 @@ fn draw_boot_splash(
         batch,
         atlas,
         cx,
-        height - 24.0 * s,
-        0.60 * s,
-        [TEXT_DIM[0], TEXT_DIM[1], TEXT_DIM[2], 0.65],
+        height - 26.0 * s,
+        ty.small,
+        [TEXT_DIM[0], TEXT_DIM[1], TEXT_DIM[2], 0.80],
         tr(zh, "Press A / Enter to skip", "按 A / 回车 跳过"),
     );
 }
@@ -655,6 +699,7 @@ fn draw_main_menu(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     cursor: usize,
@@ -688,13 +733,13 @@ fn draw_main_menu(
         );
     }
     // Soft graduated left-side scrim so the menu reads crisply without a hard vertical edge.
-    let left_w = 224.0 * s;
+    let left_w = 248.0 * s;
     let strips = 8usize;
     let total_scrim = left_w + 56.0 * s;
     let sw = total_scrim / strips as f32;
     for i in 0..strips {
         let t = 1.0 - (i as f32 / strips as f32);
-        let a = 0.50 * t * t;
+        let a = 0.52 * t * t;
         batch.rect(
             atlas,
             i as f32 * sw,
@@ -706,28 +751,28 @@ fn draw_main_menu(
     }
 
     // Official Torchlight II logo (or clean OpenRunic plaque in demo mode).
-    let logo_cx = left_w * 0.52;
-    let logo_y = 22.0 * s;
+    let logo_cx = left_w * 0.50;
+    let logo_y = 18.0 * s;
     let menu_y = if let Some(logo) = art.mainmenu_logo {
-        let lw = 210.0 * s;
+        let lw = 216.0 * s;
         let lh = lw * (logo.h / logo.w.max(1.0));
         batch.sprite(logo.tex, logo_cx - lw * 0.5, logo_y, lw, lh, logo.uv, WHITE);
         logo_y + lh + 10.0 * s
     } else {
-        let ew = 196.0 * s;
-        let eh = 48.0 * s;
+        let ew = 208.0 * s;
+        let eh = 52.0 * s;
         batch.rect(
             atlas,
             logo_cx - ew * 0.5,
-            logo_y + 10.0 * s,
+            logo_y + 8.0 * s,
             ew,
             eh,
-            [0.05, 0.05, 0.10, 0.86],
+            [0.05, 0.05, 0.10, 0.88],
         );
         batch.border_rect(
             atlas,
             logo_cx - ew * 0.5,
-            logo_y + 10.0 * s,
+            logo_y + 8.0 * s,
             ew,
             eh,
             1.5,
@@ -737,8 +782,8 @@ fn draw_main_menu(
             batch,
             atlas,
             logo_cx,
-            logo_y + 19.0 * s,
-            1.7 * s,
+            logo_y + 15.0 * s,
+            ty.title,
             GOLD_HI,
             "OPENRUNIC",
         );
@@ -747,38 +792,38 @@ fn draw_main_menu(
             atlas,
             logo_cx,
             logo_y + 42.0 * s,
-            0.60 * s,
+            ty.small,
             TEXT_DIM,
             subtitle,
         );
-        logo_y + eh + 24.0 * s
+        logo_y + eh + 20.0 * s
     };
 
     // Vertical menu panel anchored on the left.
-    let row_h = 25.0 * s;
-    let mw = 176.0 * s;
-    let mh = items.len() as f32 * row_h + 16.0 * s;
+    let row_h = 28.0 * s;
+    let mw = 208.0 * s;
+    let mh = items.len() as f32 * row_h + 18.0 * s;
     let mx = logo_cx - mw * 0.5;
     draw_panel_box(batch, atlas, art, mx, menu_y, mw, mh, s, false);
     for (i, label) in items.iter().enumerate() {
-        let ry = menu_y + 8.0 * s + i as f32 * row_h;
+        let ry = menu_y + 9.0 * s + i as f32 * row_h;
         let sel = i == cursor;
         if sel {
             batch.rect(
                 atlas,
-                mx + 6.0 * s,
+                mx + 7.0 * s,
                 ry,
-                mw - 12.0 * s,
+                mw - 14.0 * s,
                 row_h - 3.0 * s,
                 ROW_HI,
             );
             batch.border_rect(
                 atlas,
-                mx + 6.0 * s,
+                mx + 7.0 * s,
                 ry,
-                mw - 12.0 * s,
+                mw - 14.0 * s,
                 row_h - 3.0 * s,
-                1.0,
+                1.2,
                 GOLD,
             );
         }
@@ -788,18 +833,28 @@ fn draw_main_menu(
         } else {
             (*label).to_string()
         };
-        let clipped = atlas.truncate_to_width(&txt, 0.84 * s, mw - 18.0 * s);
-        draw_centered(batch, atlas, logo_cx, ry + 5.5 * s, 0.84 * s, col, &clipped);
+        let sc = fit_scale(atlas, &txt, ty.label, ty.body, mw - 20.0 * s);
+        let clipped = atlas.truncate_to_width(&txt, sc, mw - 20.0 * s);
+        draw_centered_in_box(
+            batch,
+            atlas,
+            logo_cx,
+            ry,
+            row_h - 3.0 * s,
+            sc,
+            col,
+            &clipped,
+        );
     }
 
-    // Subtle version & Runic emblem at bottom-right.
-    let ver = "OpenRunic v0.6";
-    let vw = atlas.measure_text(ver, 0.58 * s);
+    // Subtle version badge at bottom-right above hint bar.
+    let ver = "OpenRunic v0.7.1";
+    let vw = atlas.measure_text(ver, ty.small);
     batch.text(
         atlas,
         width - vw - 10.0 * s,
-        height - 30.0 * s,
-        0.58 * s,
+        height - 38.0 * s,
+        ty.small,
         TEXT_DIM,
         ver,
     );
@@ -810,10 +865,11 @@ fn draw_main_menu(
         width,
         height,
         s,
+        ty,
         tr(
             zh,
-            "[D-Pad / Stick] Navigate   [A / Enter] Select   [Start+Sel] Quit",
-            "[十字键/摇杆] 选择   [A / 回车] 确认   [Start+Sel] 退出",
+            "[D-Pad/Stick] Navigate  [A/Enter] Select  [Start+Sel] Quit",
+            "[十字键/摇杆] 选择  [A/回车] 确认  [Start+Sel] 退出",
         ),
     );
 }
@@ -825,29 +881,30 @@ fn draw_char_create(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     v: &CharCreateView<'_>,
 ) {
-    // Left-anchored panel so the live 3D hero & pet remain fully visible on the right.
-    let px = 10.0 * s;
-    let py = 12.0 * s;
-    let pw = (224.0 * s).min(width * 0.44);
-    let ph = height - 42.0 * s;
+    // Left-anchored panel so the live 3D hero & pet remain visible on the right.
+    let px = 8.0 * s;
+    let py = 6.0 * s;
+    let pw = (256.0 * s).min(width * 0.54);
+    let ph = height - 32.0 * s;
     draw_panel_box(batch, atlas, art, px, py, pw, ph, s, true);
 
     draw_centered(
         batch,
         atlas,
         px + pw * 0.5,
-        py + 8.0 * s,
-        1.02 * s,
+        py + 6.0 * s,
+        ty.title,
         GOLD_HI,
         tr(zh, "CREATE CHARACTER", "创建新角色"),
     );
 
     // Row 0: 4 official class portrait icons
-    let icon_sz = 39.0 * s;
+    let icon_sz = 38.0 * s;
     let gap = 6.0 * s;
     let ix0 = px + (pw - (icon_sz * 4.0 + gap * 3.0)) * 0.5;
     let iy = py + 28.0 * s;
@@ -885,12 +942,13 @@ fn draw_char_create(
         } else {
             batch.rect(atlas, ix + 3.0, iy + 3.0, icon_sz - 6.0, 5.0 * s, c.accent);
             let abbr: String = c.name.chars().take(3).collect();
-            draw_centered(
+            draw_centered_in_box(
                 batch,
                 atlas,
                 ix + icon_sz * 0.5,
-                iy + 18.0 * s,
-                0.60 * s,
+                iy,
+                icon_sz,
+                ty.micro,
                 TEXT_MAIN,
                 &abbr,
             );
@@ -918,27 +976,27 @@ fn draw_char_create(
         batch,
         atlas,
         px + pw * 0.5,
-        iy + icon_sz + 4.0 * s,
-        0.92 * s,
+        iy + icon_sz + 3.0 * s,
+        ty.label,
         cls.accent,
         cls.name,
     );
     draw_wrapped(
         batch,
         atlas,
-        px + 12.0 * s,
-        iy + icon_sz + 18.0 * s,
-        pw - 24.0 * s,
-        11.0 * s,
+        px + 10.0 * s,
+        iy + icon_sz + 20.0 * s,
+        pw - 20.0 * s,
+        13.5 * s,
         2,
-        0.60 * s,
+        ty.small,
         TEXT_DIM,
         cls.role,
     );
 
-    // Compact selectable option rows (1..=6)
-    let start_y = iy + icon_sz + 42.0 * s;
-    let rh = 20.0 * s;
+    // Selectable option rows (1..=6)
+    let start_y = iy + icon_sz + 49.0 * s;
+    let rh = 23.0 * s;
     let gender_str = if v.gender == 0 {
         tr(zh, "Male", "男性")
     } else {
@@ -959,30 +1017,25 @@ fn draw_char_create(
         (tr(zh, "Difficulty", "难度"), v.diff_label),
         (tr(zh, "Hardcore", "硬核"), hc_str),
     ];
+    let row_th = atlas.text_height(ty.small);
     for (idx, (k, val)) in rows.iter().enumerate() {
         let r_id = idx + 1;
         let ry = start_y + idx as f32 * rh;
         let sel = v.row == r_id;
+        let box_h = rh - 2.0 * s;
         if sel {
-            batch.rect(atlas, px + 8.0 * s, ry, pw - 16.0 * s, rh - 2.0 * s, ROW_HI);
-            batch.border_rect(
-                atlas,
-                px + 8.0 * s,
-                ry,
-                pw - 16.0 * s,
-                rh - 2.0 * s,
-                1.0,
-                GOLD,
-            );
+            batch.rect(atlas, px + 8.0 * s, ry, pw - 16.0 * s, box_h, ROW_HI);
+            batch.border_rect(atlas, px + 8.0 * s, ry, pw - 16.0 * s, box_h, 1.0, GOLD);
         }
-        batch.text(atlas, px + 14.0 * s, ry + 4.0 * s, 0.68 * s, GOLD, k);
+        let text_y = ry + (box_h - row_th) * 0.5;
+        batch.text(atlas, px + 13.0 * s, text_y, ty.small, GOLD, k);
         let disp = if sel {
             format!("< {val} >")
         } else {
             (*val).to_string()
         };
-        let clipped = atlas.truncate_to_width(&disp, 0.64 * s, pw * 0.52);
-        let vw = atlas.measure_text(&clipped, 0.64 * s);
+        let clipped = atlas.truncate_to_width(&disp, ty.small, pw * 0.56);
+        let vw = atlas.measure_text(&clipped, ty.small);
         let vcol = if r_id == 6 && v.hardcore {
             [1.0, 0.36, 0.32, 1.0]
         } else if sel {
@@ -992,9 +1045,9 @@ fn draw_char_create(
         };
         batch.text(
             atlas,
-            px + pw - vw - 14.0 * s,
-            ry + 4.0 * s,
-            0.64 * s,
+            px + pw - vw - 13.0 * s,
+            text_y,
+            ty.small,
             vcol,
             &clipped,
         );
@@ -1002,9 +1055,9 @@ fn draw_char_create(
 
     // Pet portrait mini preview badge on top-right
     if let Some(Some(psp)) = art.pet_icons.get(v.pet_id) {
-        let psz = 40.0 * s;
-        let pbx = width - psz - 14.0 * s;
-        let pby = 14.0 * s;
+        let psz = 42.0 * s;
+        let pbx = width - psz - 12.0 * s;
+        let pby = 12.0 * s;
         batch.rect(atlas, pbx, pby, psz, psz, PANEL_BG);
         batch.sprite(
             psp.tex,
@@ -1018,18 +1071,19 @@ fn draw_char_create(
         batch.border_rect(atlas, pbx, pby, psz, psz, 1.4, GOLD);
     }
 
-    // Stat bars summary
-    let sy = start_y + 6.0 * rh + 6.0 * s;
+    // Stat summary
+    let sy = start_y + 6.0 * rh + 4.0 * s;
     let stats_line = format!(
         "HP {:.0}  MP {:.0}  DMG {:.0}  SPD {:.1}",
         cls.hp, cls.mp, cls.dmg, cls.spd
     );
+    let stats_sc = fit_scale(atlas, &stats_line, ty.small, ty.micro, pw - 18.0 * s);
     draw_centered(
         batch,
         atlas,
         px + pw * 0.5,
         sy,
-        0.62 * s,
+        stats_sc,
         TEXT_MAIN,
         &stats_line,
     );
@@ -1038,21 +1092,22 @@ fn draw_char_create(
         batch,
         atlas,
         px + pw * 0.5,
-        sy + 13.0 * s,
-        0.60 * s,
+        sy + 14.0 * s,
+        ty.small,
         GOLD,
-        &wep_line,
+        &atlas.truncate_to_width(&wep_line, ty.small, pw - 18.0 * s),
     );
 
     // Row 7: Start Adventure button
-    let by = py + ph - 28.0 * s;
+    let btn_h = 25.0 * s;
+    let by = py + ph - btn_h - 6.0 * s;
     let sel_go = v.row == 7;
     batch.rect(
         atlas,
-        px + 22.0 * s,
+        px + 18.0 * s,
         by,
-        pw - 44.0 * s,
-        21.0 * s,
+        pw - 36.0 * s,
+        btn_h,
         if sel_go {
             [0.46, 0.30, 0.10, 0.96]
         } else {
@@ -1061,19 +1116,20 @@ fn draw_char_create(
     );
     batch.border_rect(
         atlas,
-        px + 22.0 * s,
+        px + 18.0 * s,
         by,
-        pw - 44.0 * s,
-        21.0 * s,
+        pw - 36.0 * s,
+        btn_h,
         if sel_go { 2.0 } else { 1.2 },
         if sel_go { GOLD_HI } else { BRONZE },
     );
-    draw_centered(
+    draw_centered_in_box(
         batch,
         atlas,
         px + pw * 0.5,
-        by + 4.5 * s,
-        0.82 * s,
+        by,
+        btn_h,
+        ty.label,
         if sel_go { GOLD_HI } else { TEXT_MAIN },
         tr(zh, "BEGIN ADVENTURE", "开始冒险"),
     );
@@ -1084,10 +1140,11 @@ fn draw_char_create(
         width,
         height,
         s,
+        ty,
         tr(
             zh,
-            "[Up/Down] Row   [Left/Right] Change   [A] Start   [B] Back",
-            "[上/下] 切换项   [左/右] 修改   [A] 开始冒险   [B] 返回",
+            "[Up/Dn] Row  [Left/Right] Change  [A] Start  [B] Back",
+            "[上/下] 切换项  [左/右] 修改  [A] 开始冒险  [B] 返回",
         ),
     );
 }
@@ -1099,25 +1156,26 @@ fn draw_load_game(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     cursor: usize,
     slots: &[SaveSlotCard],
     confirm_delete: bool,
 ) {
-    batch.rect(atlas, 0.0, 0.0, width, height, [0.02, 0.03, 0.06, 0.62]);
+    batch.rect(atlas, 0.0, 0.0, width, height, [0.02, 0.03, 0.06, 0.68]);
     let cx = width * 0.5;
-    let pw = 340.0 * s;
-    let ph = 248.0 * s;
+    let pw = 452.0 * s;
+    let ph = 304.0 * s;
     let px = cx - pw * 0.5;
-    let py = (height - ph) * 0.5 - 6.0 * s;
+    let py = (height - ph - 20.0 * s) * 0.5;
     draw_panel_box(batch, atlas, art, px, py, pw, ph, s, true);
     draw_centered(
         batch,
         atlas,
         cx,
-        py + 10.0 * s,
-        1.05 * s,
+        py + 8.0 * s,
+        ty.title,
         GOLD_HI,
         tr(zh, "LOAD CHARACTER", "读取存档"),
     );
@@ -1128,35 +1186,38 @@ fn draw_load_game(
             atlas,
             cx,
             py + ph * 0.48,
-            0.80 * s,
+            ty.label,
             TEXT_DIM,
             tr(zh, "No saved characters yet.", "暂无已保存的角色。"),
         );
     } else {
-        let rh = 32.0 * s;
-        let visible = 6usize;
-        for (i, sl) in slots.iter().take(visible).enumerate() {
-            let ry = py + 34.0 * s + i as f32 * (rh + 3.0 * s);
-            let sel = i == cursor;
+        let rh = 46.0 * s;
+        let gap = 4.5 * s;
+        let visible = 5usize;
+        let scroll = cursor.saturating_sub(visible - 1);
+        for (vi, idx) in (scroll..slots.len().min(scroll + visible)).enumerate() {
+            let sl = &slots[idx];
+            let ry = py + 36.0 * s + vi as f32 * (rh + gap);
+            let sel = idx == cursor;
             batch.rect(
                 atlas,
-                px + 10.0 * s,
+                px + 12.0 * s,
                 ry,
-                pw - 20.0 * s,
+                pw - 24.0 * s,
                 rh,
                 if sel {
                     ROW_HI
                 } else {
-                    [0.08, 0.09, 0.14, 0.90]
+                    [0.08, 0.09, 0.14, 0.92]
                 },
             );
-            let isz = rh - 4.0 * s;
+            let isz = rh - 6.0 * s;
             let ci = (sl.class_id as usize).min(3);
             let gi = (sl.gender as usize).min(1);
             if let Some(sp) = art.class_icons_sel[ci][gi].or(art.class_icons[ci][gi]) {
-                batch.sprite(sp.tex, px + 13.0 * s, ry + 2.0 * s, isz, isz, sp.uv, WHITE);
+                batch.sprite(sp.tex, px + 15.0 * s, ry + 3.0 * s, isz, isz, sp.uv, WHITE);
             }
-            let tx = px + 18.0 * s + isz;
+            let tx = px + 22.0 * s + isz;
             let badge = match (sl.hardcore, sl.dead) {
                 (true, true) => tr(zh, " [HC DEAD]", " [专家·已阵亡]"),
                 (true, false) => tr(zh, " [HC]", " [专家]"),
@@ -1166,7 +1227,7 @@ fn draw_load_game(
                 "{}  -  Lv.{} {}{}",
                 sl.name, sl.level, sl.class_label, badge
             );
-            let hclip = atlas.truncate_to_width(&header, 0.72 * s, pw - 42.0 * s - isz);
+            let hclip = atlas.truncate_to_width(&header, ty.body, pw - 42.0 * s - isz);
             let hcol = if sl.hardcore && sl.dead {
                 [0.92, 0.34, 0.30, 0.95]
             } else if sel {
@@ -1174,18 +1235,18 @@ fn draw_load_game(
             } else {
                 TEXT_MAIN
             };
-            batch.text(atlas, tx, ry + 4.0 * s, 0.72 * s, hcol, &hclip);
+            batch.text(atlas, tx, ry + 5.0 * s, ty.body, hcol, &hclip);
             let sub = format!(
                 "{}  |  {}  |  {} G  |  {}",
                 sl.zone, sl.diff_badge, sl.gold, sl.playtime_label
             );
-            let sclip = atlas.truncate_to_width(&sub, 0.58 * s, pw - 42.0 * s - isz);
-            batch.text(atlas, tx, ry + 18.0 * s, 0.58 * s, TEXT_DIM, &sclip);
+            let sclip = atlas.truncate_to_width(&sub, ty.small, pw - 42.0 * s - isz);
+            batch.text(atlas, tx, ry + 25.0 * s, ty.small, TEXT_DIM, &sclip);
             batch.border_rect(
                 atlas,
-                px + 10.0 * s,
+                px + 12.0 * s,
                 ry,
-                pw - 20.0 * s,
+                pw - 24.0 * s,
                 rh,
                 if sel { 1.6 } else { 1.0 },
                 if sel { GOLD_HI } else { BRONZE },
@@ -1194,31 +1255,17 @@ fn draw_load_game(
     }
 
     if confirm_delete {
-        let bw = 240.0 * s;
-        let bh = 54.0 * s;
-        batch.rect(
-            atlas,
-            cx - bw * 0.5,
-            py + ph * 0.5 - bh * 0.5,
-            bw,
-            bh,
-            [0.12, 0.04, 0.05, 0.96],
-        );
-        batch.border_rect(
-            atlas,
-            cx - bw * 0.5,
-            py + ph * 0.5 - bh * 0.5,
-            bw,
-            bh,
-            2.0,
-            [1.0, 0.35, 0.3, 1.0],
-        );
+        let bw = 310.0 * s;
+        let bh = 74.0 * s;
+        let by = py + ph * 0.5 - bh * 0.5;
+        batch.rect(atlas, cx - bw * 0.5, by, bw, bh, [0.12, 0.04, 0.05, 0.96]);
+        batch.border_rect(atlas, cx - bw * 0.5, by, bw, bh, 2.0, [1.0, 0.35, 0.3, 1.0]);
         draw_centered(
             batch,
             atlas,
             cx,
-            py + ph * 0.5 - 16.0 * s,
-            0.78 * s,
+            by + 14.0 * s,
+            ty.label,
             GOLD_HI,
             tr(zh, "Delete this character?", "确认删除该角色？"),
         );
@@ -1226,10 +1273,10 @@ fn draw_load_game(
             batch,
             atlas,
             cx,
-            py + ph * 0.5 + 4.0 * s,
-            0.66 * s,
+            by + 42.0 * s,
+            ty.body,
             TEXT_MAIN,
-            tr(zh, "[A] Delete    [B] Cancel", "[A] 确认删除    [B] 取消"),
+            tr(zh, "[A] Delete   [B] Cancel", "[A] 确认删除   [B] 取消"),
         );
     }
 
@@ -1239,10 +1286,11 @@ fn draw_load_game(
         width,
         height,
         s,
+        ty,
         tr(
             zh,
-            "[D-Pad] Select   [A] Load   [Y] Delete   [B] Back",
-            "[十字键] 选择   [A] 读取   [Y] 删除   [B] 返回",
+            "[D-Pad] Select  [A] Load  [Y] Delete  [B] Back",
+            "[十字键] 选择  [A] 读取  [Y] 删除  [B] 返回",
         ),
     );
 }
@@ -1254,6 +1302,7 @@ fn draw_intro_cutscene(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     page: usize,
@@ -1270,47 +1319,43 @@ fn draw_intro_cutscene(
     if let Some(sp) = bg {
         draw_cover_sprite(batch, sp, width, height, [0.82, 0.80, 0.78, 1.0]);
     }
-    let bh = 104.0 * s;
+    let bh = 132.0 * s;
     let by = height - bh;
-    batch.rect(atlas, 0.0, by, width, bh, [0.02, 0.02, 0.05, 0.88]);
+    batch.rect(atlas, 0.0, by, width, bh, [0.02, 0.02, 0.05, 0.90]);
     batch.rect(atlas, 0.0, by, width, 1.5, GOLD);
     let cx = width * 0.5;
-    draw_centered(batch, atlas, cx, by + 12.0 * s, 1.05 * s, GOLD_HI, title);
+    draw_centered(batch, atlas, cx, by + 10.0 * s, ty.title, GOLD_HI, title);
     draw_wrapped(
         batch,
         atlas,
-        36.0 * s,
-        by + 34.0 * s,
-        width - 72.0 * s,
-        14.0 * s,
-        3,
-        0.74 * s,
+        24.0 * s,
+        by + 36.0 * s,
+        width - 48.0 * s,
+        18.0 * s,
+        4,
+        ty.body,
         TEXT_MAIN,
         body,
     );
     let dot_gap = 12.0 * s;
     let dx0 = cx - (total_pages.saturating_sub(1) as f32 * dot_gap) * 0.5;
-    let dy = height - 13.0 * s;
+    let dy = height - 12.0 * s;
     for i in 0..total_pages {
         let dcol = if i == page {
             GOLD_HI
         } else {
             [BRONZE[0], BRONZE[1], BRONZE[2], 0.55]
         };
-        let dr = if i == page { 3.2 * s } else { 2.2 * s };
+        let dr = if i == page { 3.5 * s } else { 2.4 * s };
         batch.circle(atlas, dx0 + i as f32 * dot_gap, dy, dr, 10, dcol);
     }
-    let skip = tr(
-        zh,
-        "[A] Next   [B/Start] Skip",
-        "[A] 下一页   [B/Start] 跳过",
-    );
-    let sw = atlas.measure_text(skip, 0.60 * s);
+    let skip = tr(zh, "[A] Next  [B/Start] Skip", "[A] 下一页  [B/Start] 跳过");
+    let sw = atlas.measure_text(skip, ty.small);
     batch.text(
         atlas,
         width - sw - 12.0 * s,
-        height - 17.0 * s,
-        0.60 * s,
+        height - 20.0 * s,
+        ty.small,
         TEXT_DIM,
         skip,
     );
@@ -1323,6 +1368,7 @@ fn draw_loading(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     zone_title: &str,
@@ -1338,31 +1384,41 @@ fn draw_loading(
     if let Some(sp) = bg {
         draw_cover_sprite(batch, sp, width, height, [0.75, 0.75, 0.78, 1.0]);
     }
-    let bh = 78.0 * s;
+    let bh = 96.0 * s;
     let by = height - bh;
-    batch.rect(atlas, 0.0, by, width, bh, [0.02, 0.02, 0.05, 0.88]);
+    batch.rect(atlas, 0.0, by, width, bh, [0.02, 0.02, 0.05, 0.90]);
     batch.rect(atlas, 0.0, by, width, 1.5, GOLD);
     let cx = width * 0.5;
     let heading = format!("{}  {}", tr(zh, "LOADING", "正在加载"), zone_title);
-    draw_centered(batch, atlas, cx, by + 12.0 * s, 1.02 * s, GOLD_HI, &heading);
-    let bw = 240.0 * s;
+    let hsc = fit_scale(atlas, &heading, ty.title, ty.label, width - 24.0 * s);
+    draw_centered(batch, atlas, cx, by + 10.0 * s, hsc, GOLD_HI, &heading);
+    let bw = 280.0 * s;
     batch.rect(
         atlas,
         cx - bw * 0.5,
-        by + 34.0 * s,
+        by + 38.0 * s,
         bw,
-        6.0 * s,
+        7.0 * s,
         [0.10, 0.11, 0.16, 0.95],
     );
     batch.rect(
         atlas,
         cx - bw * 0.5,
-        by + 34.0 * s,
+        by + 38.0 * s,
         bw * 0.65,
-        6.0 * s,
+        7.0 * s,
         GOLD,
     );
-    draw_centered(batch, atlas, cx, by + 48.0 * s, 0.66 * s, TEXT_DIM, tip);
+    let tsc = fit_scale(atlas, tip, ty.body, ty.small, width - 32.0 * s);
+    draw_centered(
+        batch,
+        atlas,
+        cx,
+        by + 54.0 * s,
+        tsc,
+        TEXT_MAIN,
+        &atlas.truncate_to_width(tip, tsc, width - 32.0 * s),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1372,6 +1428,7 @@ fn draw_options(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     cursor: usize,
@@ -1383,19 +1440,19 @@ fn draw_options(
 ) {
     batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
     let cx = width * 0.5;
-    let pw = 296.0 * s;
-    let rh = 25.0 * s;
+    let pw = 408.0 * s;
+    let rh = 32.0 * s;
     let rows_count = 6usize;
-    let ph = rows_count as f32 * rh + 48.0 * s;
+    let ph = rows_count as f32 * rh + 54.0 * s;
     let px = cx - pw * 0.5;
-    let py = (height - ph) * 0.5 - 6.0 * s;
+    let py = (height - ph - 20.0 * s) * 0.5;
     draw_panel_box(batch, atlas, art, px, py, pw, ph, s, true);
     draw_centered(
         batch,
         atlas,
         cx,
-        py + 10.0 * s,
-        1.05 * s,
+        py + 9.0 * s,
+        ty.title,
         GOLD_HI,
         tr(zh, "OPTIONS", "游戏设置"),
     );
@@ -1415,33 +1472,21 @@ fn draw_options(
         (tr(zh, "FPS / VRAM Badge", "性能角标"), tel),
         (tr(zh, "Back", "返回"), ""),
     ];
+    let text_h = atlas.text_height(ty.body);
     for (i, (k, v)) in rows.iter().enumerate() {
-        let ry = py + 36.0 * s + i as f32 * rh;
+        let ry = py + 38.0 * s + i as f32 * rh;
+        let box_h = rh - 3.5 * s;
         let sel = i == cursor;
         if sel {
-            batch.rect(
-                atlas,
-                px + 10.0 * s,
-                ry,
-                pw - 20.0 * s,
-                rh - 3.0 * s,
-                ROW_HI,
-            );
-            batch.border_rect(
-                atlas,
-                px + 10.0 * s,
-                ry,
-                pw - 20.0 * s,
-                rh - 3.0 * s,
-                1.0,
-                GOLD,
-            );
+            batch.rect(atlas, px + 12.0 * s, ry, pw - 24.0 * s, box_h, ROW_HI);
+            batch.border_rect(atlas, px + 12.0 * s, ry, pw - 24.0 * s, box_h, 1.2, GOLD);
         }
+        let text_y = ry + (box_h - text_h) * 0.5;
         batch.text(
             atlas,
-            px + 18.0 * s,
-            ry + 6.0 * s,
-            0.76 * s,
+            px + 20.0 * s,
+            text_y,
+            ty.body,
             if sel { GOLD_HI } else { GOLD },
             k,
         );
@@ -1451,12 +1496,12 @@ fn draw_options(
             } else {
                 (*v).to_string()
             };
-            let vw = atlas.measure_text(&disp, 0.74 * s);
+            let vw = atlas.measure_text(&disp, ty.body);
             batch.text(
                 atlas,
-                px + pw - vw - 18.0 * s,
-                ry + 6.0 * s,
-                0.74 * s,
+                px + pw - vw - 20.0 * s,
+                text_y,
+                ty.body,
                 if sel { GOLD_HI } else { TEXT_MAIN },
                 &disp,
             );
@@ -1468,10 +1513,11 @@ fn draw_options(
         width,
         height,
         s,
+        ty,
         tr(
             zh,
-            "[Left/Right] Adjust   [A] Toggle   [B] Save & Back",
-            "[左/右] 调整   [A] 切换   [B] 保存并返回",
+            "[Left/Right] Adjust  [A] Toggle  [B] Save & Back",
+            "[左/右] 调整  [A] 切换  [B] 保存并返回",
         ),
     );
 }
@@ -1483,6 +1529,7 @@ fn draw_world_overlays(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     vp: &Mat4,
     cam_eye: Vec3,
     world: &GameWorld,
@@ -1509,8 +1556,8 @@ fn draw_world_overlays(
         let Some((sx, sy)) = project_world(head, vp, width, height) else {
             continue;
         };
-        let bw = 38.0 * s;
-        let bh = 4.5 * s;
+        let bw = 42.0 * s;
+        let bh = 5.0 * s;
         let frac = (e.hp / e.max_hp.max(1.0)).clamp(0.0, 1.0);
         batch.rect(
             atlas,
@@ -1518,7 +1565,7 @@ fn draw_world_overlays(
             sy - 1.0,
             bw + 2.0,
             bh + 2.0,
-            [0.02, 0.02, 0.04, 0.85],
+            [0.02, 0.02, 0.04, 0.88],
         );
         let col = if e.faction == Faction::Hostile {
             [0.92, 0.20, 0.18, 0.96]
@@ -1531,13 +1578,22 @@ fn draw_world_overlays(
             let mut ox = sx + bw * 0.5 + 3.0 * s;
             for b in e.buffs.iter().filter(|b| b.kind.is_debuff()).take(3) {
                 let tag = b.kind.short_label();
-                batch.text(atlas, ox, sy - 2.0 * s, 0.46 * s, b.kind.color(), tag);
-                ox += atlas.measure_text(tag, 0.46 * s) + 3.0 * s;
+                batch.text(atlas, ox, sy - 4.0 * s, ty.micro, b.kind.color(), tag);
+                ox += atlas.measure_text(tag, ty.micro) + 3.0 * s;
             }
         }
         if (damaged || dist < 12.0) && !e.name.trim().is_empty() {
-            let short = atlas.truncate_to_width(&e.name, 0.58 * s, 96.0 * s);
-            draw_centered(batch, atlas, sx, sy - 10.0 * s, 0.58 * s, TEXT_MAIN, &short);
+            let short = atlas.truncate_to_width(&e.name, ty.micro, 118.0 * s);
+            let nth = atlas.text_height(ty.micro);
+            draw_centered(
+                batch,
+                atlas,
+                sx,
+                sy - nth - 2.0 * s,
+                ty.micro,
+                TEXT_MAIN,
+                &short,
+            );
         }
     }
     // Floating overhead `!` / `?` quest markers and town service badges above friendly NPCs.
@@ -1596,29 +1652,30 @@ fn draw_world_overlays(
         };
         if is_quest_npc {
             let marker = if need_regent { "?" } else { "!" };
-            let r = 8.5 * s;
+            let r = 10.5 * s;
             batch.rect(
                 atlas,
                 sx - r,
                 sy - r,
                 r * 2.0,
                 r * 2.0,
-                [0.12, 0.07, 0.02, 0.90],
+                [0.12, 0.07, 0.02, 0.92],
             );
-            batch.border_rect(atlas, sx - r, sy - r, r * 2.0, r * 2.0, 1.2, GOLD);
-            draw_centered(batch, atlas, sx, sy - 5.5 * s, 0.85 * s, GOLD, marker);
+            batch.border_rect(atlas, sx - r, sy - r, r * 2.0, r * 2.0, 1.4, GOLD);
+            draw_centered_in_box(batch, atlas, sx, sy - r, r * 2.0, ty.label, GOLD_HI, marker);
         } else if let Some(tag) = service_tag {
-            let sc = 0.52 * s;
+            let sc = ty.small;
             let tw = atlas.measure_text(tag, sc);
-            let pw = tw + 8.0 * s;
-            let ph = 11.0 * s;
+            let th = atlas.text_height(sc);
+            let pw = tw + 10.0 * s;
+            let ph = (th + 5.0 * s).max(16.0 * s);
             batch.rect(
                 atlas,
                 sx - pw * 0.5,
                 sy - ph * 0.5,
                 pw,
                 ph,
-                [0.04, 0.06, 0.10, 0.82],
+                [0.03, 0.05, 0.10, 0.88],
             );
             batch.border_rect(
                 atlas,
@@ -1626,10 +1683,10 @@ fn draw_world_overlays(
                 sy - ph * 0.5,
                 pw,
                 ph,
-                0.8,
-                [0.86, 0.72, 0.36, 0.75],
+                1.0,
+                [0.92, 0.78, 0.40, 0.88],
             );
-            draw_centered(batch, atlas, sx, sy - ph * 0.34, sc, GOLD, tag);
+            draw_centered_in_box(batch, atlas, sx, sy - ph * 0.5, ph, sc, GOLD_HI, tag);
         }
     }
     // Floating label above active bidirectional Town Portal.
@@ -1640,17 +1697,18 @@ fn draw_world_overlays(
                 project_world(tp.pos + Vec3::new(0.0, 3.1 + bob, 0.0), vp, width, height)
             {
                 let label = if zh { &tp.label_zh } else { &tp.label_en };
-                let sc = 0.58 * s;
+                let sc = ty.small;
                 let tw = atlas.measure_text(label, sc);
-                let pw = tw + 10.0 * s;
-                let ph = 12.5 * s;
+                let th = atlas.text_height(sc);
+                let pw = tw + 12.0 * s;
+                let ph = (th + 6.0 * s).max(17.0 * s);
                 batch.rect(
                     atlas,
                     sx - pw * 0.5,
                     sy - ph * 0.5,
                     pw,
                     ph,
-                    [0.03, 0.08, 0.16, 0.88],
+                    [0.02, 0.08, 0.16, 0.92],
                 );
                 batch.border_rect(
                     atlas,
@@ -1658,16 +1716,17 @@ fn draw_world_overlays(
                     sy - ph * 0.5,
                     pw,
                     ph,
-                    1.0,
-                    [0.34, 0.86, 1.0, 0.92],
+                    1.2,
+                    [0.34, 0.86, 1.0, 0.95],
                 );
-                draw_centered(
+                draw_centered_in_box(
                     batch,
                     atlas,
                     sx,
-                    sy - ph * 0.34,
+                    sy - ph * 0.5,
+                    ph,
                     sc,
-                    [0.62, 0.94, 1.0, 1.0],
+                    [0.72, 0.96, 1.0, 1.0],
                     label,
                 );
             }
@@ -1688,18 +1747,19 @@ fn draw_world_overlays(
             None if zh => format!("{} 金币", gl.gold),
             None => format!("{} Gold", gl.gold),
         };
-        let sc = 0.56 * s;
-        let short = atlas.truncate_to_width(&label, sc, 118.0 * s);
+        let sc = ty.small;
+        let short = atlas.truncate_to_width(&label, sc, 156.0 * s);
         let tw = atlas.measure_text(&short, sc);
-        let pw = tw + 8.0 * s;
-        let ph = 11.5 * s;
+        let th = atlas.text_height(sc);
+        let pw = tw + 10.0 * s;
+        let ph = (th + 5.0 * s).max(16.0 * s);
         batch.rect(
             atlas,
             sx - pw * 0.5,
             sy - ph * 0.5,
             pw,
             ph,
-            [0.03, 0.04, 0.07, 0.84],
+            [0.02, 0.03, 0.07, 0.90],
         );
         batch.border_rect(
             atlas,
@@ -1707,10 +1767,10 @@ fn draw_world_overlays(
             sy - ph * 0.5,
             pw,
             ph,
-            0.9,
-            [gl.color[0], gl.color[1], gl.color[2], 0.82],
+            1.0,
+            [gl.color[0], gl.color[1], gl.color[2], 0.88],
         );
-        draw_centered(batch, atlas, sx, sy - ph * 0.34, sc, gl.color, &short);
+        draw_centered_in_box(batch, atlas, sx, sy - ph * 0.5, ph, sc, gl.color, &short);
     }
     for ft in &world.floating_texts {
         let Some((sx, sy)) = project_world(ft.pos, vp, width, height) else {
@@ -1719,7 +1779,7 @@ fn draw_world_overlays(
         let t = (ft.age / ft.lifetime.max(0.1)).clamp(0.0, 1.0);
         let alpha = (1.0 - t * t).clamp(0.0, 1.0);
         let col = [ft.color[0], ft.color[1], ft.color[2], ft.color[3] * alpha];
-        draw_centered(batch, atlas, sx, sy, 0.78 * s, col, &ft.text);
+        draw_centered(batch, atlas, sx, sy, ty.label, col, &ft.text);
     }
 }
 
@@ -1730,66 +1790,71 @@ fn draw_playing_widgets(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     world: &GameWorld,
     art: &UiArt,
     zh: bool,
     show_telemetry: bool,
 ) {
-    let pad = 10.0 * s;
+    let pad = 8.0 * s;
 
     // Pet companion mini-portrait & HP bar at top-left (below telemetry badge when visible).
     if let Some(pet) = world.pet() {
-        let py = if show_telemetry { pad + 56.0 * s } else { pad };
+        let py = if show_telemetry {
+            pad + (HUD_TEL_H_UNIT + 5.0) * s
+        } else {
+            pad
+        };
         let frac = (pet.hp / pet.max_hp.max(1.0)).clamp(0.0, 1.0);
         if let Some(pbase) = art.hud.pet_health_base {
-            let pw = 104.0 * s;
-            let ph = 54.0 * s;
+            let pw = 118.0 * s;
+            let ph = 60.0 * s;
             // Official `ig_pet_health_base` is a solid backplate: draw frame FIRST, then icon + bar!
             batch.sprite_ref(pbase, pad, py, pw, ph, WHITE);
-            let isz = 21.0 * s;
+            let isz = 23.0 * s;
             if let Some(Some(psp)) = art.pet_icons.get(world.profile.pet_id as usize) {
-                batch.sprite_ref(*psp, pad + 4.5 * s, py + 4.5 * s, isz, isz, WHITE);
+                batch.sprite_ref(*psp, pad + 5.0 * s, py + 5.0 * s, isz, isz, WHITE);
             }
             if let Some(pbar) = art.hud.pet_health_bar {
                 batch.sprite_crop_right(
                     pbar,
-                    pad + 33.5 * s,
-                    py + 19.0 * s,
-                    64.0 * s,
-                    7.0 * s,
+                    pad + 38.0 * s,
+                    py + 21.5 * s,
+                    72.0 * s,
+                    7.5 * s,
                     frac,
                     WHITE,
                 );
             } else {
                 batch.rect(
                     atlas,
-                    pad + 33.5 * s,
-                    py + 19.0 * s,
-                    64.0 * s * frac,
-                    7.0 * s,
+                    pad + 38.0 * s,
+                    py + 21.5 * s,
+                    72.0 * s * frac,
+                    7.5 * s,
                     [0.28, 0.84, 0.44, 0.95],
                 );
             }
-            let pname = atlas.truncate_to_width(&world.profile.pet_name, 0.56 * s, 62.0 * s);
+            let pname = atlas.truncate_to_width(&world.profile.pet_name, ty.small, 74.0 * s);
             batch.text(
                 atlas,
-                pad + 35.0 * s,
-                py + 5.0 * s,
-                0.56 * s,
+                pad + 39.0 * s,
+                py + 3.0 * s,
+                ty.small,
                 GOLD_HI,
                 &pname,
             );
         } else {
-            let pw = 96.0 * s;
-            let ph = 28.0 * s;
-            batch.rect(atlas, pad, py, pw, ph, [0.05, 0.06, 0.11, 0.76]);
+            let pw = 116.0 * s;
+            let ph = 34.0 * s;
+            batch.rect(atlas, pad, py, pw, ph, [0.05, 0.06, 0.11, 0.82]);
             batch.border_rect(atlas, pad, py, pw, ph, 1.0, BRONZE);
-            let isz = 22.0 * s;
+            let isz = 26.0 * s;
             if let Some(Some(psp)) = art.pet_icons.get(world.profile.pet_id as usize) {
                 batch.sprite(
                     psp.tex,
-                    pad + 3.0 * s,
-                    py + 3.0 * s,
+                    pad + 4.0 * s,
+                    py + 4.0 * s,
                     isz,
                     isz,
                     psp.uv,
@@ -1798,85 +1863,89 @@ fn draw_playing_widgets(
             } else {
                 batch.circle(
                     atlas,
-                    pad + 14.0 * s,
-                    py + 14.0 * s,
-                    9.0 * s,
+                    pad + 17.0 * s,
+                    py + 17.0 * s,
+                    10.0 * s,
                     12,
                     [0.32, 0.68, 0.94, 0.9],
                 );
             }
-            let pname = atlas.truncate_to_width(&world.profile.pet_name, 0.58 * s, pw - 32.0 * s);
-            batch.text(atlas, pad + 29.0 * s, py + 4.0 * s, 0.58 * s, GOLD, &pname);
-            let bw = pw - 34.0 * s;
+            let pname = atlas.truncate_to_width(&world.profile.pet_name, ty.small, pw - 38.0 * s);
+            batch.text(atlas, pad + 34.0 * s, py + 4.0 * s, ty.small, GOLD, &pname);
+            let bw = pw - 40.0 * s;
             batch.rect(
                 atlas,
-                pad + 29.0 * s,
-                py + 17.0 * s,
+                pad + 34.0 * s,
+                py + 22.0 * s,
                 bw,
-                5.0 * s,
+                6.0 * s,
                 [0.10, 0.08, 0.12, 0.92],
             );
             batch.rect(
                 atlas,
-                pad + 29.0 * s,
-                py + 17.0 * s,
+                pad + 34.0 * s,
+                py + 22.0 * s,
                 bw * frac,
-                5.0 * s,
+                6.0 * s,
                 [0.28, 0.84, 0.44, 0.95],
             );
         }
     }
 
-    // Compact Quest Tracker below top-right minimap.
+    // Quest Tracker below top-right minimap.
     if let Some(q) = world.quests.active.first() {
-        let qw = 178.0 * s;
+        let qw = 204.0 * s;
         let qx = width - pad - qw;
-        let qy = pad + 92.0 * s;
-        let qh = 20.0 * s + q.objectives.len() as f32 * 12.0 * s;
-        draw_tooltip_box(batch, atlas, art, qx, qy, qw, qh, s, 0.92);
-        let mut tx = qx + 6.0 * s;
+        let qy = pad + 90.0 * s;
+        let obj_step = 16.0 * s;
+        let qh = 26.0 * s + q.objectives.len() as f32 * obj_step + 4.0 * s;
+        draw_tooltip_box(batch, atlas, art, qx, qy, qw, qh, s, 0.94);
+        let mut tx = qx + 7.0 * s;
         if let Some(sig) = art.icon_quest_sigil {
-            let ssz = 11.0 * s;
-            batch.sprite(sig.tex, tx, qy + 4.0 * s, ssz, ssz, sig.uv, WHITE);
-            tx += ssz + 3.0 * s;
+            let ssz = 13.0 * s;
+            batch.sprite(sig.tex, tx, qy + 5.0 * s, ssz, ssz, sig.uv, WHITE);
+            tx += ssz + 4.0 * s;
         }
         let qtitle = tr(zh, &q.title_en, &q.title_zh);
-        let clipped = atlas.truncate_to_width(qtitle, 0.62 * s, qx + qw - tx - 5.0 * s);
-        batch.text(atlas, tx, qy + 4.5 * s, 0.62 * s, GOLD_HI, &clipped);
+        let qsc = fit_scale(atlas, qtitle, ty.body, ty.small, qx + qw - tx - 6.0 * s);
+        let clipped = atlas.truncate_to_width(qtitle, qsc, qx + qw - tx - 6.0 * s);
+        batch.text(atlas, tx, qy + 4.5 * s, qsc, GOLD_HI, &clipped);
         for (i, obj) in q.objectives.iter().enumerate() {
-            let oy = qy + 18.0 * s + i as f32 * 12.0 * s;
+            let oy = qy + 23.0 * s + i as f32 * obj_step;
             let done = obj.done();
             let bcol = if done { [0.46, 0.90, 0.52, 0.96] } else { GOLD };
-            batch.rect(atlas, qx + 7.0 * s, oy + 2.5 * s, 3.8 * s, 3.8 * s, bcol);
+            batch.rect(atlas, qx + 8.0 * s, oy + 4.0 * s, 4.2 * s, 4.2 * s, bcol);
             let lbl = tr(zh, &obj.label_en, &obj.label_zh);
             let line = if obj.target > 1 {
                 format!("{lbl} ({}/{})", obj.current, obj.target)
             } else {
                 lbl.to_string()
             };
-            let oclip = atlas.truncate_to_width(&line, 0.56 * s, qw - 20.0 * s);
+            let osc = fit_scale(atlas, &line, ty.small, ty.micro, qw - 22.0 * s);
+            let oclip = atlas.truncate_to_width(&line, osc, qw - 22.0 * s);
             let col = if done {
-                [0.46, 0.90, 0.52, 0.9]
+                [0.46, 0.94, 0.54, 0.98]
             } else {
                 TEXT_MAIN
             };
-            batch.text(atlas, qx + 14.0 * s, oy, 0.56 * s, col, &oclip);
+            batch.text(atlas, qx + 16.0 * s, oy, osc, col, &oclip);
         }
     }
 
     // Bottom XP bar, potion counts/icons, and profile strip.
     if world.player().is_some() {
-        let bar_w = 188.0 * s;
-        let bar_h = 30.0 * s;
+        let bar_w = HUD_BAR_W_UNIT * s;
+        let bar_h = HUD_BAR_H_UNIT * s;
         let cx = width * 0.5;
         let bar_y = height - pad - bar_h - 4.0 * s;
 
         // Draw official potion icons inside slots 1 (L2) and 2 (R2) with counts.
-        let slot_sz = 22.0 * s;
-        let gap = 7.0 * s;
+        let slot_sz = HUD_SLOT_SZ_UNIT * s;
+        let gap = HUD_SLOT_GAP_UNIT * s;
         let total_w = 5.0 * slot_sz + 4.0 * gap;
         let sx0 = cx - total_w * 0.5;
         let sy = bar_y + (bar_h - slot_sz) * 0.5;
+        let cnt_th = atlas.text_height(ty.micro);
         for (idx, icon, count) in [
             (1usize, art.icon_hp_potion, world.profile.potions_hp),
             (2usize, art.icon_mp_potion, world.profile.potions_mp),
@@ -1894,14 +1963,18 @@ fn draw_playing_widgets(
                 );
             }
             let cnt = format!("{count}");
-            batch.text(
+            let cw = atlas.measure_text(&cnt, ty.micro);
+            let bx = sx + slot_sz - cw - 2.0 * s;
+            let by = sy + slot_sz - cnt_th - 0.5 * s;
+            batch.rect(
                 atlas,
-                sx + slot_sz - 8.0 * s,
-                sy + slot_sz - 9.0 * s,
-                0.52 * s,
-                GOLD_HI,
-                &cnt,
+                bx - 1.5 * s,
+                by,
+                cw + 3.0 * s,
+                cnt_th,
+                [0.02, 0.02, 0.04, 0.72],
             );
+            batch.text(atlas, bx, by, ty.micro, GOLD_HI, &cnt);
         }
         // Draw bound hotbar skill icons & cooldown countdowns inside slots 3 (Y) and 4 (B).
         for (hb_idx, bar_idx) in [(0usize, 3usize), (1usize, 4usize)] {
@@ -1932,12 +2005,13 @@ fn draw_playing_widgets(
                         [ec[0] * 0.45, ec[1] * 0.45, ec[2] * 0.45, 0.95],
                     );
                     let abbr: String = def.name_en.chars().take(2).collect();
-                    draw_centered(
+                    draw_centered_in_box(
                         batch,
                         atlas,
                         sx + slot_sz * 0.5,
-                        sy + 6.5 * s,
-                        0.52 * s,
+                        sy,
+                        slot_sz,
+                        ty.micro,
                         ec,
                         &abbr,
                     );
@@ -1950,41 +2024,37 @@ fn draw_playing_widgets(
                         sy + 1.0,
                         slot_sz - 2.0,
                         slot_sz - 2.0,
-                        [0.02, 0.02, 0.05, 0.72],
+                        [0.02, 0.02, 0.05, 0.76],
                     );
-                    draw_centered(
+                    draw_centered_in_box(
                         batch,
                         atlas,
                         sx + slot_sz * 0.5,
-                        sy + 7.0 * s,
-                        0.56 * s,
+                        sy,
+                        slot_sz,
+                        ty.body,
                         GOLD_HI,
                         &format!("{cd:.0}"),
                     );
                 }
                 let key_lbl = if hb_idx == 0 { "Y" } else { "B" };
-                batch.text(atlas, sx + 2.0, sy + 1.0, 0.42 * s, TEXT_MAIN, key_lbl);
+                batch.text(atlas, sx + 2.0, sy + 1.0, ty.micro, TEXT_MAIN, key_lbl);
             }
         }
 
         // Active player buff pills above HP globe.
         if let Some(p) = world.player() {
-            let mut bx = cx - bar_w * 0.5 - 52.0 * s;
-            let by = bar_y - 18.0 * s;
+            let mut bx = cx - bar_w * 0.5 - 56.0 * s;
+            let by = bar_y - 22.0 * s;
             for b in p.buffs.iter().take(4) {
                 let bc = b.kind.color();
-                batch.rect(atlas, bx, by, 26.0 * s, 11.0 * s, [0.04, 0.05, 0.10, 0.85]);
-                batch.border_rect(atlas, bx, by, 26.0 * s, 11.0 * s, 0.8, bc);
-                draw_centered(
-                    batch,
-                    atlas,
-                    bx + 13.0 * s,
-                    by + 2.0 * s,
-                    0.44 * s,
-                    bc,
-                    &format!("{}{:.0}", b.kind.short_label(), b.remaining.ceil()),
-                );
-                bx += 28.0 * s;
+                let btxt = format!("{}{:.0}", b.kind.short_label(), b.remaining.ceil());
+                let bbw = (atlas.measure_text(&btxt, ty.micro) + 8.0 * s).max(28.0 * s);
+                let bbh = 15.0 * s;
+                batch.rect(atlas, bx, by, bbw, bbh, [0.04, 0.05, 0.10, 0.88]);
+                batch.border_rect(atlas, bx, by, bbw, bbh, 0.9, bc);
+                draw_centered_in_box(batch, atlas, bx + bbw * 0.5, by, bbh, ty.micro, bc, &btxt);
+                bx += bbw + 3.0 * s;
             }
         }
 
@@ -1992,7 +2062,7 @@ fn draw_playing_widgets(
         let ch_frac = (world.skills.charge / 100.0).clamp(0.0, 1.0);
         let ci = (world.profile.class_id as usize).min(3);
         let info_anchor_y = if let Some(cf) = art.hud.charge_frame[ci] {
-            let cw = 110.0 * s;
+            let cw = 114.0 * s;
             let ch = cw * (cf.h / cf.w.max(1.0));
             let cx0 = cx - cw * 0.5;
             let cy0 = bar_y - ch + 2.0 * s;
@@ -2014,13 +2084,13 @@ fn draw_playing_widgets(
             }
             cy0 - 1.0 * s
         } else {
-            let ch_y = bar_y - 5.5 * s;
+            let ch_y = bar_y - 6.0 * s;
             batch.rect(
                 atlas,
                 cx - bar_w * 0.5,
                 ch_y,
                 bar_w,
-                3.8 * s,
+                4.0 * s,
                 [0.05, 0.05, 0.09, 0.9],
             );
             let ch_col = if world.skills.is_frenzied() {
@@ -2034,11 +2104,11 @@ fn draw_playing_widgets(
                     cx - bar_w * 0.5,
                     ch_y,
                     bar_w * ch_frac,
-                    3.8 * s,
+                    4.0 * s,
                     ch_col,
                 );
             }
-            bar_y - 8.0 * s
+            bar_y - 8.5 * s
         };
 
         let xp_frac =
@@ -2083,12 +2153,13 @@ fn draw_playing_widgets(
             "Lv.{} {}  |  {} G",
             world.profile.level, world.profile.class_name, world.profile.gold
         );
-        let tw = atlas.measure_text(&info, 0.58 * s);
-        let pw = tw + 12.0 * s;
-        let ph = 12.0 * s;
+        let tw = atlas.measure_text(&info, ty.small);
+        let th = atlas.text_height(ty.small);
+        let pw = tw + 14.0 * s;
+        let ph = (th + 5.0 * s).max(16.0 * s);
         let py = info_anchor_y - ph;
-        batch.rect(atlas, cx - pw * 0.5, py, pw, ph, [0.04, 0.05, 0.09, 0.76]);
-        draw_centered(batch, atlas, cx, py + 2.0 * s, 0.58 * s, GOLD, &info);
+        batch.rect(atlas, cx - pw * 0.5, py, pw, ph, [0.03, 0.04, 0.09, 0.84]);
+        draw_centered_in_box(batch, atlas, cx, py, ph, ty.small, GOLD_HI, &info);
     }
 
     // Top-center Boss HP bar when a living Boss is within 28m.
@@ -2109,9 +2180,13 @@ fn draw_playing_widgets(
             })
         {
             let frac = (boss.hp / boss.max_hp.max(1.0)).clamp(0.0, 1.0);
-            let by = if show_telemetry { 62.0 * s } else { 14.0 * s };
+            let by = if show_telemetry {
+                (HUD_TEL_H_UNIT + 12.0) * s
+            } else {
+                12.0 * s
+            };
             if let Some(bbase) = art.hud.boss_hp_base {
-                let bw = 210.0 * s;
+                let bw = 236.0 * s;
                 let bh = bw * (bbase.h / bbase.w.max(1.0));
                 let bx = (width - bw) * 0.5;
                 // Official `ig_boss_health_base` is a backplate: draw base FIRST, then fill bar ON TOP!
@@ -2138,36 +2213,38 @@ fn draw_playing_widgets(
                         [0.84, 0.14, 0.16, 0.98],
                     );
                 }
+                let bsc = fit_scale(atlas, &boss.name, ty.body, ty.small, bw * 0.85);
                 draw_centered(
                     batch,
                     atlas,
                     width * 0.5,
-                    by + bh * 0.14,
-                    0.66 * s,
-                    [1.0, 0.80, 0.38, 1.0],
+                    by + bh * 0.08,
+                    bsc,
+                    [1.0, 0.84, 0.42, 1.0],
                     &boss.name,
                 );
-                draw_centered(
+                draw_centered_in_box(
                     batch,
                     atlas,
                     width * 0.5,
-                    by + bh * 0.54,
-                    0.46 * s,
+                    by + bh * 0.46,
+                    bh * 0.34,
+                    ty.micro,
                     WHITE,
                     &format!("{:.0} / {:.0}", boss.hp, boss.max_hp),
                 );
             } else {
-                let bw = 196.0 * s;
-                let bh = 10.0 * s;
+                let bw = 224.0 * s;
+                let bh = 15.0 * s;
                 let bx = (width - bw) * 0.5;
-                let by_fb = by + 6.0 * s;
+                let by_fb = by + 16.0 * s;
                 draw_centered(
                     batch,
                     atlas,
                     width * 0.5,
-                    by_fb - 12.0 * s,
-                    0.68 * s,
-                    [1.0, 0.76, 0.34, 1.0],
+                    by,
+                    ty.body,
+                    [1.0, 0.80, 0.38, 1.0],
                     &boss.name,
                 );
                 batch.rect(
@@ -2180,12 +2257,13 @@ fn draw_playing_widgets(
                 );
                 batch.rect(atlas, bx, by_fb, bw * frac, bh, [0.84, 0.14, 0.16, 0.98]);
                 batch.border_rect(atlas, bx - 1.5, by_fb - 1.5, bw + 3.0, bh + 3.0, 1.2, GOLD);
-                draw_centered(
+                draw_centered_in_box(
                     batch,
                     atlas,
                     width * 0.5,
-                    by_fb + 1.5 * s,
-                    0.48 * s,
+                    by_fb,
+                    bh,
+                    ty.micro,
                     WHITE,
                     &format!("{:.0} / {:.0}", boss.hp, boss.max_hp),
                 );
@@ -2201,37 +2279,38 @@ fn draw_tutorial_card(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     title: &str,
     body: &str,
 ) {
-    let bw = 286.0 * s;
-    let bh = 68.0 * s;
+    let bw = (380.0 * s).min(width - 20.0 * s);
+    let bh = 84.0 * s;
     let bx = (width - bw) * 0.5;
     let by = height - bh - 92.0 * s;
     draw_panel_box(batch, atlas, art, bx, by, bw, bh, s, false);
-    batch.text(atlas, bx + 12.0 * s, by + 8.0 * s, 0.78 * s, GOLD_HI, title);
+    batch.text(atlas, bx + 14.0 * s, by + 7.0 * s, ty.label, GOLD_HI, title);
     draw_wrapped(
         batch,
         atlas,
-        bx + 12.0 * s,
-        by + 24.0 * s,
-        bw - 24.0 * s,
-        12.5 * s,
+        bx + 14.0 * s,
+        by + 27.0 * s,
+        bw - 28.0 * s,
+        15.0 * s,
         3,
-        0.64 * s,
+        ty.small,
         TEXT_MAIN,
         body,
     );
     let ok = tr(zh, "[A / B] Got it", "[A / B] 知道了");
-    let ow = atlas.measure_text(ok, 0.58 * s);
+    let ow = atlas.measure_text(ok, ty.small);
     batch.text(
         atlas,
-        bx + bw - ow - 10.0 * s,
-        by + bh - 13.0 * s,
-        0.58 * s,
-        GOLD,
+        bx + bw - ow - 12.0 * s,
+        by + bh - 17.0 * s,
+        ty.small,
+        GOLD_HI,
         ok,
     );
 }
@@ -2243,18 +2322,20 @@ fn draw_interact_prompt(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     prompt: &str,
 ) {
     let label = format!("[A / F] {prompt}");
-    let tw = atlas.measure_text(&label, 0.74 * s);
-    let pw = (tw + 20.0 * s).min(width - 24.0 * s);
-    let ph = 20.0 * s;
+    let sc = fit_scale(atlas, &label, ty.body, ty.small, width - 48.0 * s);
+    let tw = atlas.measure_text(&label, sc);
+    let pw = (tw + 24.0 * s).min(width - 20.0 * s);
+    let ph = 24.0 * s;
     let cx = width * 0.5;
-    let py = height - 96.0 * s;
+    let py = height - 102.0 * s;
     draw_tooltip_box(batch, atlas, art, cx - pw * 0.5, py, pw, ph, s, 0.96);
-    let clipped = atlas.truncate_to_width(&label, 0.74 * s, pw - 12.0 * s);
-    draw_centered(batch, atlas, cx, py + 4.5 * s, 0.74 * s, GOLD_HI, &clipped);
+    let clipped = atlas.truncate_to_width(&label, sc, pw - 14.0 * s);
+    draw_centered_in_box(batch, atlas, cx, py, ph, sc, GOLD_HI, &clipped);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2263,23 +2344,26 @@ fn draw_toast(
     atlas: &mut FontAtlas,
     width: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     py: f32,
     msg: &str,
     alpha: f32,
 ) {
-    let tw = atlas.measure_text(msg, 0.78 * s);
-    let pw = (tw + 24.0 * s).min(width - 32.0 * s);
-    let ph = 22.0 * s;
+    let sc = fit_scale(atlas, msg, ty.body, ty.small, width - 48.0 * s);
+    let tw = atlas.measure_text(msg, sc);
+    let pw = (tw + 26.0 * s).min(width - 24.0 * s);
+    let ph = 25.0 * s;
     let cx = width * 0.5;
     draw_tooltip_box(batch, atlas, art, cx - pw * 0.5, py, pw, ph, s, alpha);
-    let clipped = atlas.truncate_to_width(msg, 0.78 * s, pw - 12.0 * s);
-    draw_centered(
+    let clipped = atlas.truncate_to_width(msg, sc, pw - 14.0 * s);
+    draw_centered_in_box(
         batch,
         atlas,
         cx,
-        py + 5.0 * s,
-        0.78 * s,
+        py,
+        ph,
+        sc,
         [GOLD_HI[0], GOLD_HI[1], GOLD_HI[2], alpha],
         &clipped,
     );
@@ -2292,6 +2376,7 @@ fn draw_zone_select(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     cursor: usize,
@@ -2299,49 +2384,58 @@ fn draw_zone_select(
 ) {
     batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
     let cx = width * 0.5;
-    let mw = 300.0 * s;
-    let row_h = 24.0 * s;
-    let mh = zones.len() as f32 * row_h + 44.0 * s;
-    let my = (height - mh) * 0.5 - 8.0 * s;
+    let mw = 416.0 * s;
+    let row_h = 30.0 * s;
+    let visible = zones.len().min(7);
+    let mh = visible as f32 * row_h + 54.0 * s;
+    let my = (height - mh - 20.0 * s) * 0.5;
     draw_panel_box(batch, atlas, art, cx - mw * 0.5, my, mw, mh, s, true);
     draw_centered(
         batch,
         atlas,
         cx,
-        my + 10.0 * s,
-        1.02 * s,
+        my + 9.0 * s,
+        ty.title,
         GOLD_HI,
         tr(zh, "WAYPOINT TRAVEL", "传送点旅行"),
     );
-    for (i, z) in zones.iter().enumerate() {
-        let ry = my + 34.0 * s + i as f32 * row_h;
-        let sel = i == cursor;
+    let scroll = if visible > 0 {
+        cursor.saturating_sub(visible - 1)
+    } else {
+        0
+    };
+    for (vi, idx) in (scroll..zones.len().min(scroll + visible)).enumerate() {
+        let z = zones[idx];
+        let ry = my + 38.0 * s + vi as f32 * row_h;
+        let box_h = row_h - 3.5 * s;
+        let sel = idx == cursor;
         if sel {
             batch.rect(
                 atlas,
-                cx - mw * 0.5 + 8.0 * s,
+                cx - mw * 0.5 + 10.0 * s,
                 ry,
-                mw - 16.0 * s,
-                row_h - 3.0 * s,
+                mw - 20.0 * s,
+                box_h,
                 ROW_HI,
             );
             batch.border_rect(
                 atlas,
-                cx - mw * 0.5 + 8.0 * s,
+                cx - mw * 0.5 + 10.0 * s,
                 ry,
-                mw - 16.0 * s,
-                row_h - 3.0 * s,
-                1.0,
+                mw - 20.0 * s,
+                box_h,
+                1.2,
                 GOLD,
             );
         }
-        let label = atlas.truncate_to_width(z, 0.76 * s, mw - 36.0 * s);
-        draw_centered(
+        let label = atlas.truncate_to_width(z, ty.body, mw - 36.0 * s);
+        draw_centered_in_box(
             batch,
             atlas,
             cx,
-            ry + 5.5 * s,
-            0.76 * s,
+            ry,
+            box_h,
+            ty.body,
             if sel { GOLD_HI } else { TEXT_MAIN },
             &label,
         );
@@ -2352,10 +2446,11 @@ fn draw_zone_select(
         width,
         height,
         s,
+        ty,
         tr(
             zh,
-            "[D-Pad] Select   [A] Travel   [B] Back",
-            "[十字键] 选择   [A] 传送   [B] 返回",
+            "[D-Pad] Select  [A] Travel  [B] Back",
+            "[十字键] 选择  [A] 传送  [B] 返回",
         ),
     );
 }
@@ -2367,6 +2462,7 @@ fn draw_pause_menu(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     cursor: usize,
@@ -2376,16 +2472,16 @@ fn draw_pause_menu(
     batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
     let cx = width * 0.5;
     if show_controls {
-        let cw = 330.0 * s;
-        let ch = 186.0 * s;
-        let cy = (height - ch) * 0.5;
+        let cw = 452.0 * s;
+        let ch = 250.0 * s;
+        let cy = (height - ch - 20.0 * s) * 0.5;
         draw_panel_box(batch, atlas, art, cx - cw * 0.5, cy, cw, ch, s, true);
         draw_centered(
             batch,
             atlas,
             cx,
-            cy + 12.0 * s,
-            1.02 * s,
+            cy + 10.0 * s,
+            ty.title,
             GOLD_HI,
             tr(zh, "CONTROLS", "操作说明"),
         );
@@ -2406,9 +2502,17 @@ fn draw_pause_menu(
             (tr(zh, "Quick Quit", "快速退出"), "Hold Start + Select"),
         ];
         for (i, (k, v)) in rows.iter().enumerate() {
-            let ry = cy + 36.0 * s + i as f32 * 16.5 * s;
-            batch.text(atlas, cx - cw * 0.5 + 14.0 * s, ry, 0.64 * s, GOLD, k);
-            batch.text(atlas, cx - cw * 0.5 + 132.0 * s, ry, 0.62 * s, TEXT_MAIN, v);
+            let ry = cy + 40.0 * s + i as f32 * 24.0 * s;
+            batch.text(atlas, cx - cw * 0.5 + 16.0 * s, ry, ty.small, GOLD, k);
+            let vc = atlas.truncate_to_width(v, ty.small, cw - 196.0 * s);
+            batch.text(
+                atlas,
+                cx - cw * 0.5 + 178.0 * s,
+                ry,
+                ty.small,
+                TEXT_MAIN,
+                &vc,
+            );
         }
         draw_hint_bar(
             batch,
@@ -2416,53 +2520,57 @@ fn draw_pause_menu(
             width,
             height,
             s,
+            ty,
             tr(zh, "[A / B / Esc] Return", "[A / B / Esc] 返回"),
         );
         return;
     }
 
-    let row_h = 21.5 * s;
-    let mw = 214.0 * s;
-    let mh = items.len() as f32 * row_h + 44.0 * s;
-    let my = (height - mh) * 0.5 - 6.0 * s;
+    let row_h = 28.5 * s;
+    let mw = 292.0 * s;
+    let mh = items.len() as f32 * row_h + 52.0 * s;
+    let my = (height - mh - 20.0 * s) * 0.5;
     draw_panel_box(batch, atlas, art, cx - mw * 0.5, my, mw, mh, s, true);
     draw_centered(
         batch,
         atlas,
         cx,
-        my + 10.0 * s,
-        1.05 * s,
+        my + 9.0 * s,
+        ty.title,
         GOLD_HI,
         tr(zh, "PAUSED", "游戏暂停"),
     );
     for (i, label) in items.iter().enumerate() {
-        let ry = my + 34.0 * s + i as f32 * row_h;
+        let ry = my + 38.0 * s + i as f32 * row_h;
+        let box_h = row_h - 3.5 * s;
         let sel = i == cursor;
         if sel {
             batch.rect(
                 atlas,
-                cx - mw * 0.5 + 8.0 * s,
+                cx - mw * 0.5 + 10.0 * s,
                 ry,
-                mw - 16.0 * s,
-                row_h - 3.0 * s,
+                mw - 20.0 * s,
+                box_h,
                 ROW_HI,
             );
             batch.border_rect(
                 atlas,
-                cx - mw * 0.5 + 8.0 * s,
+                cx - mw * 0.5 + 10.0 * s,
                 ry,
-                mw - 16.0 * s,
-                row_h - 3.0 * s,
-                1.0,
+                mw - 20.0 * s,
+                box_h,
+                1.2,
                 GOLD,
             );
         }
-        draw_centered(
+        let sc = fit_scale(atlas, label, ty.label, ty.body, mw - 28.0 * s);
+        draw_centered_in_box(
             batch,
             atlas,
             cx,
-            ry + 5.0 * s,
-            0.78 * s,
+            ry,
+            box_h,
+            sc,
             if sel { GOLD_HI } else { TEXT_MAIN },
             label,
         );
@@ -2473,10 +2581,11 @@ fn draw_pause_menu(
         width,
         height,
         s,
+        ty,
         tr(
             zh,
-            "[D-Pad] Select   [A] Confirm   [B / Start] Resume",
-            "[十字键] 选择   [A] 确认   [B / Start] 继续",
+            "[D-Pad] Select  [A] Confirm  [B/Start] Resume",
+            "[十字键] 选择  [A] 确认  [B/Start] 继续",
         ),
     );
 }
@@ -2488,6 +2597,7 @@ fn draw_inventory(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     world: &GameWorld,
@@ -2495,23 +2605,24 @@ fn draw_inventory(
     stash_gold: u32,
 ) {
     batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
-    let pw = 446.0 * s;
-    let ph = 278.0 * s;
+    let pw = 462.0 * s;
+    let ph = 314.0 * s;
     let px = (width - pw) * 0.5;
-    let py = (height - ph) * 0.5 - 6.0 * s;
+    let py = (height - ph - 20.0 * s) * 0.5;
     draw_panel_box(batch, atlas, art, px, py, pw, ph, s, true);
     draw_centered(
         batch,
         atlas,
         px + pw * 0.5,
-        py + 8.0 * s,
-        0.96 * s,
+        py + 6.0 * s,
+        ty.title,
         GOLD_HI,
         tr(zh, "CHARACTER & PACK", "角色与背包"),
     );
 
-    let lx = px + 12.0 * s;
-    let ly = py + 28.0 * s;
+    let lx = px + 10.0 * s;
+    let ly = py + 29.0 * s;
+    let left_w = 222.0 * s;
     let (hp, max_hp, mp, max_mp) = world
         .player()
         .map(|p| (p.hp, p.max_hp, p.mp, p.max_mp))
@@ -2524,21 +2635,30 @@ fn draw_inventory(
     } else {
         String::new()
     };
+    let gold_line = if stash_gold > 0 {
+        format!(
+            "{}: {}G · {}: {}G",
+            tr(zh, "Gold", "金币"),
+            prof.gold,
+            tr(zh, "Stash", "共享箱"),
+            stash_gold
+        )
+    } else {
+        format!(
+            "{}: {}G · XP {}/{}",
+            tr(zh, "Gold", "金币"),
+            prof.gold,
+            prof.xp,
+            prof.xp_to_next()
+        )
+    };
     let stats_lines = [
         (
             format!("{} · {} Lv.{}", prof.name, prof.class_name, prof.level),
-            GOLD,
+            GOLD_HI,
         ),
         (
-            format!(
-                "HP {:.0}/{:.0}  MP {:.0}/{:.0}  XP {}/{}",
-                hp,
-                max_hp,
-                mp,
-                max_mp,
-                prof.xp,
-                prof.xp_to_next()
-            ),
+            format!("HP {:.0}/{:.0}   MP {:.0}/{:.0}", hp, max_hp, mp, max_mp),
             TEXT_MAIN,
         ),
         (
@@ -2565,58 +2685,36 @@ fn draw_inventory(
                 TEXT_DIM
             },
         ),
-        (
-            format!(
-                "{}: {}G   {}: {}G",
-                tr(zh, "Gold", "金币"),
-                prof.gold,
-                tr(zh, "Stash", "共享箱"),
-                stash_gold
-            ),
-            GOLD,
-        ),
-        (
-            format!(
-                "HP×{}  MP×{}  ID×{}  TP×{}",
-                prof.potions_hp, prof.potions_mp, inv.id_scrolls, inv.tp_scrolls
-            ),
-            [0.62, 0.88, 1.0, 0.96],
-        ),
+        (gold_line, GOLD),
     ];
     for (i, (ln, col)) in stats_lines.iter().enumerate() {
-        let clipped = atlas.truncate_to_width(ln, 0.56 * s, 206.0 * s);
-        batch.text(
-            atlas,
-            lx,
-            ly + i as f32 * 12.2 * s,
-            0.56 * s,
-            *col,
-            &clipped,
-        );
+        let sc = fit_scale(atlas, ln, ty.small, ty.micro, left_w);
+        let clipped = atlas.truncate_to_width(ln, sc, left_w);
+        batch.text(atlas, lx, ly + i as f32 * 15.0 * s, sc, *col, &clipped);
     }
 
-    let eq_top = ly + 78.0 * s;
+    let eq_top = ly + 79.0 * s;
     batch.rect(
         atlas,
         lx,
         eq_top - 3.0 * s,
-        204.0 * s,
+        left_w,
         1.0,
-        [BRONZE[0], BRONZE[1], BRONZE[2], 0.45],
+        [BRONZE[0], BRONZE[1], BRONZE[2], 0.50],
     );
     batch.text(
         atlas,
         lx,
         eq_top + 1.0 * s,
-        0.58 * s,
-        GOLD,
+        ty.small,
+        GOLD_HI,
         tr(zh, "EQUIPPED", "已装备"),
     );
     for (i, &eslot) in ALL_EQUIP_SLOTS.iter().enumerate() {
         let col_i = i / 6;
         let row_i = i % 6;
-        let ex = lx + col_i as f32 * 102.0 * s;
-        let ey = eq_top + 15.0 * s + row_i as f32 * 16.5 * s;
+        let ex = lx + col_i as f32 * 112.0 * s;
+        let ey = eq_top + 18.0 * s + row_i as f32 * 17.5 * s;
         let (txt, col) = if let Some(it) = inv.get_equipped(eslot) {
             (
                 format!("{}: {}", eslot.short_tag(), it.display_name(zh)),
@@ -2625,35 +2723,37 @@ fn draw_inventory(
         } else {
             (
                 format!("{}: --", eslot.short_tag()),
-                [0.46, 0.50, 0.60, 0.85],
+                [0.48, 0.52, 0.62, 0.88],
             )
         };
-        let clipped = atlas.truncate_to_width(&txt, 0.50 * s, 98.0 * s);
-        batch.text(atlas, ex, ey, 0.50 * s, col, &clipped);
+        let clipped = atlas.truncate_to_width(&txt, ty.micro, 108.0 * s);
+        batch.text(atlas, ex, ey, ty.micro, col, &clipped);
     }
 
     // Vertical divider
+    let div_x = px + 237.0 * s;
     batch.rect(
         atlas,
-        px + 221.0 * s,
+        div_x,
         ly,
         1.0,
-        ph - 76.0 * s,
-        [BRONZE[0], BRONZE[1], BRONZE[2], 0.5],
+        ph - 92.0 * s,
+        [BRONZE[0], BRONZE[1], BRONZE[2], 0.55],
     );
 
     // Right column: 24-slot (6x4) pack grid
-    let rx = px + 230.0 * s;
+    let rx = div_x + 9.0 * s;
+    let right_w = px + pw - rx - 10.0 * s;
     let pack_hdr = format!(
         "{} ({}/{})",
         tr(zh, "PACK", "行囊"),
         inv.bag.len(),
         MAX_BAG_SLOTS
     );
-    batch.text(atlas, rx, ly - 1.0 * s, 0.60 * s, GOLD, &pack_hdr);
-    let gy = ly + 15.0 * s;
-    let slot = 30.0 * s;
-    let gap = 4.5 * s;
+    batch.text(atlas, rx, ly - 1.0 * s, ty.body, GOLD_HI, &pack_hdr);
+    let gy = ly + 19.0 * s;
+    let slot = 30.5 * s;
+    let gap = 4.2 * s;
     let sel_idx = cursor % MAX_BAG_SLOTS;
     for i in 0..MAX_BAG_SLOTS {
         let c = i % 6;
@@ -2707,23 +2807,19 @@ fn draw_inventory(
                     3.5 * s,
                     rc,
                 );
-                draw_centered(
+                draw_centered_in_box(
                     batch,
                     atlas,
                     sx + slot * 0.5,
-                    sy + 11.5 * s,
-                    0.58 * s,
+                    sy,
+                    slot,
+                    ty.micro,
                     rc,
                     it.short_tag(),
                 );
             }
             if !it.identified && it.rarity != openrunic_world::Rarity::Normal {
-                let qy = if sp.is_some() {
-                    sy + 1.5 * s
-                } else {
-                    sy + 6.5 * s
-                };
-                batch.text(atlas, sx + 2.5 * s, qy, 0.54 * s, GOLD_HI, "?");
+                batch.text(atlas, sx + 2.5 * s, sy + 1.5 * s, ty.micro, GOLD_HI, "?");
             }
             for si in 0..it.sockets.min(3) {
                 let filled = (si as usize) < it.socketed_gems.len();
@@ -2739,9 +2835,9 @@ fn draw_inventory(
             if it.enchants > 0 {
                 batch.text(
                     atlas,
-                    sx + slot - 7.5 * s,
-                    sy + slot - 9.5 * s,
-                    0.46 * s,
+                    sx + slot - 9.0 * s,
+                    sy + slot - 11.5 * s,
+                    ty.micro,
                     [0.86, 0.56, 1.0, 1.0],
                     "+",
                 );
@@ -2755,44 +2851,51 @@ fn draw_inventory(
         } else {
             [BRONZE[0], BRONZE[1], BRONZE[2], 0.55]
         };
-        batch.border_rect(atlas, sx, sy, slot, slot, if sel { 1.9 } else { 1.0 }, bcol);
+        batch.border_rect(atlas, sx, sy, slot, slot, if sel { 2.0 } else { 1.0 }, bcol);
     }
 
-    let note_y = gy + 4.0 * (slot + gap) + 5.0 * s;
-    let note = tr(
-        zh,
-        "L2/R2 Potions · [A] Equip/ID/Socket · [X] Drop/TP",
-        "L2/R2 喝药 · [A] 装备/鉴定/镶嵌 · [X] 丢弃/回城",
+    let cons_y = gy + 4.0 * (slot + gap) + 5.0 * s;
+    let cons_line = format!(
+        "HP×{}  MP×{}  ID×{}  TP×{}",
+        prof.potions_hp, prof.potions_mp, inv.id_scrolls, inv.tp_scrolls
     );
+    let csc = fit_scale(atlas, &cons_line, ty.small, ty.micro, right_w);
     batch.text(
         atlas,
         rx,
-        note_y,
-        0.48 * s,
-        TEXT_DIM,
-        &atlas.truncate_to_width(note, 0.48 * s, 206.0 * s),
+        cons_y,
+        csc,
+        [0.68, 0.90, 1.0, 0.98],
+        &atlas.truncate_to_width(&cons_line, csc, right_w),
     );
-    if inv.bag.is_empty() {
-        batch.text(
-            atlas,
-            rx,
-            note_y + 12.0 * s,
-            0.48 * s,
-            TEXT_DIM,
-            tr(
-                zh,
-                "Defeat foes or open chests for loot",
-                "击败敌人或开启宝箱获取战利品",
-            ),
-        );
-    }
+    let note = if inv.bag.is_empty() {
+        tr(
+            zh,
+            "Defeat foes or open chests for loot",
+            "击败敌人或开启宝箱获取战利品",
+        )
+    } else {
+        tr(
+            zh,
+            "L2/R2 Potions · [A] Equip/ID/Socket",
+            "L2/R2 喝药 · [A] 装备/鉴定/镶嵌",
+        )
+    };
+    batch.text(
+        atlas,
+        rx,
+        cons_y + 17.0 * s,
+        ty.micro,
+        TEXT_DIM,
+        &atlas.truncate_to_width(note, ty.micro, right_w),
+    );
 
-    // Bottom 2-line tooltip card with stat delta vs equipped
-    let tx = px + 12.0 * s;
-    let ty = py + ph - 40.0 * s;
-    let tw = pw - 24.0 * s;
-    let th = 31.0 * s;
-    draw_tooltip_box(batch, atlas, art, tx, ty, tw, th, s, 0.96);
+    // Bottom full-width 2-line tooltip card with stat delta vs equipped
+    let tx = px + 10.0 * s;
+    let th = 46.0 * s;
+    let ty_box = py + ph - th - 8.0 * s;
+    let tw = pw - 20.0 * s;
+    draw_tooltip_box(batch, atlas, art, tx, ty_box, tw, th, s, 0.97);
     if let Some(it) = inv.bag.get(sel_idx) {
         let head = format!(
             "{}  [Lv.{} {}]  {}G",
@@ -2801,55 +2904,57 @@ fn draw_inventory(
             it.rarity.label(zh),
             (it.value / 2).max(1)
         );
+        let hsc = fit_scale(atlas, &head, ty.body, ty.small, tw - 16.0 * s);
         batch.text(
             atlas,
-            tx + 6.0 * s,
-            ty + 3.5 * s,
-            0.58 * s,
+            tx + 8.0 * s,
+            ty_box + 5.0 * s,
+            hsc,
             it.rarity.color(),
-            &atlas.truncate_to_width(&head, 0.58 * s, tw - 12.0 * s),
+            &atlas.truncate_to_width(&head, hsc, tw - 16.0 * s),
         );
         let sub = it.summary_line(zh);
         let delta = it.compare_against_equipped(inv, zh);
         let delta_w = delta
             .as_ref()
-            .map(|(txt, _)| atlas.measure_text(txt, 0.54 * s) + 10.0 * s)
+            .map(|(txt, _)| atlas.measure_text(txt, ty.small) + 12.0 * s)
             .unwrap_or(0.0);
         batch.text(
             atlas,
-            tx + 6.0 * s,
-            ty + 17.0 * s,
-            0.52 * s,
+            tx + 8.0 * s,
+            ty_box + 25.0 * s,
+            ty.small,
             TEXT_MAIN,
-            &atlas.truncate_to_width(&sub, 0.52 * s, (tw - 14.0 * s - delta_w).max(60.0 * s)),
+            &atlas.truncate_to_width(&sub, ty.small, (tw - 18.0 * s - delta_w).max(80.0 * s)),
         );
         if let Some((dtxt, is_up)) = delta {
             let dcol = if is_up {
-                [0.38, 0.96, 0.48, 1.0]
+                [0.38, 0.98, 0.48, 1.0]
             } else {
-                [1.0, 0.44, 0.40, 1.0]
+                [1.0, 0.46, 0.42, 1.0]
             };
-            let dw = atlas.measure_text(&dtxt, 0.54 * s);
+            let dw = atlas.measure_text(&dtxt, ty.small);
             batch.text(
                 atlas,
-                tx + tw - dw - 6.0 * s,
-                ty + 16.8 * s,
-                0.54 * s,
+                tx + tw - dw - 8.0 * s,
+                ty_box + 25.0 * s,
+                ty.small,
                 dcol,
                 &dtxt,
             );
         }
     } else {
-        draw_centered(
+        draw_centered_in_box(
             batch,
             atlas,
             tx + tw * 0.5,
-            ty + 10.5 * s,
-            0.58 * s,
+            ty_box,
+            th,
+            ty.body,
             TEXT_DIM,
             tr(
                 zh,
-                "Empty slot — press [X] to use Town Portal Scroll",
+                "Empty slot — press [X] to cast Town Portal",
                 "空槽位 — 按 [X] 使用回城卷轴返回城镇",
             ),
         );
@@ -2861,10 +2966,11 @@ fn draw_inventory(
         width,
         height,
         s,
+        ty,
         tr(
             zh,
-            "[D-Pad] Slot   [A] Equip/ID   [X] Drop/TP   [Y] +Stat   [B] Close",
-            "[十字键] 选槽   [A] 装备/鉴定   [X] 丢弃/回城   [Y] 加点   [B] 关闭",
+            "[D-Pad] Slot  [A] Equip/ID  [X] Drop/TP  [Y] +Stat  [B] Close",
+            "[十字键] 选槽  [A] 装备/鉴定  [X] 丢弃/回城  [Y] 加点  [B] 关闭",
         ),
     );
 }
@@ -2876,6 +2982,7 @@ fn draw_skill_tree(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     world: &GameWorld,
@@ -2883,10 +2990,10 @@ fn draw_skill_tree(
     cursor: usize,
 ) {
     batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
-    let pw = 420.0 * s;
-    let ph = 266.0 * s;
+    let pw = 462.0 * s;
+    let ph = 314.0 * s;
     let px = (width - pw) * 0.5;
-    let py = (height - ph) * 0.5 - 6.0 * s;
+    let py = (height - ph - 20.0 * s) * 0.5;
     draw_panel_box(batch, atlas, art, px, py, pw, ph, s, true);
     let title = format!(
         "{}  ·  {} ({}: {})",
@@ -2895,12 +3002,13 @@ fn draw_skill_tree(
         tr(zh, "Pts", "点数"),
         world.skills.skill_points
     );
+    let tsc = fit_scale(atlas, &title, ty.title, ty.label, pw - 24.0 * s);
     draw_centered(
         batch,
         atlas,
         px + pw * 0.5,
-        py + 8.0 * s,
-        0.90 * s,
+        py + 7.0 * s,
+        tsc,
         GOLD_HI,
         &title,
     );
@@ -2908,17 +3016,18 @@ fn draw_skill_tree(
     // 3 tree tabs
     let active_tree = tree_idx % 3;
     let tabs = skill_tree_names(world.profile.class_id);
-    let tab_w = (pw - 32.0 * s) / 3.0;
-    let tab_y = py + 28.0 * s;
+    let tab_w = (pw - 24.0 * s) / 3.0;
+    let tab_y = py + 31.0 * s;
+    let tab_h = 22.0 * s;
     for (i, (en, cn)) in tabs.iter().enumerate() {
-        let tx = px + 16.0 * s + i as f32 * tab_w;
+        let tx = px + 12.0 * s + i as f32 * tab_w;
         let sel = i == active_tree;
         batch.rect(
             atlas,
             tx + 2.0 * s,
             tab_y,
             tab_w - 4.0 * s,
-            18.0 * s,
+            tab_h,
             if sel {
                 ROW_HI
             } else {
@@ -2930,18 +3039,21 @@ fn draw_skill_tree(
             tx + 2.0 * s,
             tab_y,
             tab_w - 4.0 * s,
-            18.0 * s,
-            if sel { 1.5 } else { 0.9 },
+            tab_h,
+            if sel { 1.6 } else { 0.9 },
             if sel { GOLD_HI } else { BRONZE },
         );
-        draw_centered(
+        let tlbl = tr(zh, en, cn);
+        let t_sc = fit_scale(atlas, tlbl, ty.body, ty.small, tab_w - 10.0 * s);
+        draw_centered_in_box(
             batch,
             atlas,
             tx + tab_w * 0.5,
-            tab_y + 4.5 * s,
-            0.66 * s,
+            tab_y,
+            tab_h,
+            t_sc,
             if sel { GOLD_HI } else { TEXT_DIM },
-            tr(zh, en, cn),
+            tlbl,
         );
     }
 
@@ -2956,14 +3068,18 @@ fn draw_skill_tree(
     } else {
         cursor % list.len()
     };
-    let ry0 = tab_y + 26.0 * s;
-    let row_h = 43.0 * s;
-    for (i, def) in list.iter().enumerate() {
-        let ry = ry0 + i as f32 * (row_h + 4.0 * s);
-        let sel = i == sel_row;
+    let visible = 4usize;
+    let scroll = sel_row.saturating_sub(visible - 1);
+    let ry0 = tab_y + tab_h + 7.0 * s;
+    let row_h = 56.0 * s;
+    let row_gap = 5.0 * s;
+    for (vi, idx) in (scroll..list.len().min(scroll + visible)).enumerate() {
+        let def = list[idx];
+        let ry = ry0 + vi as f32 * (row_h + row_gap);
+        let sel = idx == sel_row;
         let rank = world.skills.rank(&def.id);
-        let rx = px + 16.0 * s;
-        let rw = pw - 32.0 * s;
+        let rx = px + 12.0 * s;
+        let rw = pw - 24.0 * s;
         batch.rect(
             atlas,
             rx,
@@ -2982,7 +3098,7 @@ fn draw_skill_tree(
             ry,
             rw,
             row_h,
-            if sel { 1.7 } else { 0.9 },
+            if sel { 1.8 } else { 0.9 },
             if sel {
                 GOLD_HI
             } else if rank > 0 {
@@ -2991,8 +3107,8 @@ fn draw_skill_tree(
                 BRONZE
             },
         );
-        let isz = 32.0 * s;
-        let ix = rx + 6.0 * s;
+        let isz = 38.0 * s;
+        let ix = rx + 7.0 * s;
         let iy = ry + (row_h - isz) * 0.5;
         if let Some(sp) = art.icon(&def.icon) {
             batch.sprite(sp.tex, ix, iy, isz, isz, sp.uv, WHITE);
@@ -3007,55 +3123,61 @@ fn draw_skill_tree(
                 [ec[0] * 0.35, ec[1] * 0.35, ec[2] * 0.35, 0.95],
             );
             let abbr: String = def.name_en.chars().take(2).collect();
-            draw_centered(
-                batch,
-                atlas,
-                ix + isz * 0.5,
-                iy + 11.0 * s,
-                0.64 * s,
-                ec,
-                &abbr,
-            );
+            draw_centered_in_box(batch, atlas, ix + isz * 0.5, iy, isz, ty.body, ec, &abbr);
         }
         batch.border_rect(atlas, ix, iy, isz, isz, 1.0, def.element.color());
 
         let tx = ix + isz + 10.0 * s;
-        let bind_tag = match world.skills.hotbar_slot_of(&def.id) {
-            Some(0) => "  [Y]",
-            Some(1) => "  [B]",
-            Some(2) => "  [5]",
-            _ => "",
-        };
-        let hdr = format!(
-            "{}  ({}/{}){bind_tag}",
-            def.display_name(zh),
-            rank,
-            def.max_level
-        );
-        batch.text(
-            atlas,
-            tx,
-            ry + 5.0 * s,
-            0.68 * s,
-            if rank > 0 { GOLD_HI } else { TEXT_MAIN },
-            &atlas.truncate_to_width(&hdr, 0.68 * s, rw - 135.0 * s),
-        );
         let meta = if def.kind == SkillKind::Passive {
             tr(zh, "Passive", "被动").to_string()
         } else {
             let r_eff = rank.max(1);
             format!("MP {:.0}  CD {:.1}s", def.scaled_mana(r_eff), def.cooldown)
         };
+        let meta_w = atlas.measure_text(&meta, ty.small);
         batch.text(
             atlas,
-            rx + rw - 86.0 * s,
-            ry + 6.0 * s,
-            0.54 * s,
-            [0.54, 0.86, 1.0, 0.96],
+            rx + rw - meta_w - 8.0 * s,
+            ry + 4.5 * s,
+            ty.small,
+            [0.58, 0.88, 1.0, 0.98],
             &meta,
         );
-        let desc = atlas.truncate_to_width(def.description(zh), 0.52 * s, rw - isz - 24.0 * s);
-        batch.text(atlas, tx, ry + 23.0 * s, 0.52 * s, TEXT_DIM, &desc);
+
+        let bind_tag = match world.skills.hotbar_slot_of(&def.id) {
+            Some(0) => " [Y]",
+            Some(1) => " [B]",
+            Some(2) => " [5]",
+            _ => "",
+        };
+        let hdr = format!(
+            "{} ({}/{}){bind_tag}",
+            def.display_name(zh),
+            rank,
+            def.max_level
+        );
+        let hdr_budget = (rx + rw - meta_w - 16.0 * s - tx).max(80.0 * s);
+        let hsc = fit_scale(atlas, &hdr, ty.body, ty.small, hdr_budget);
+        batch.text(
+            atlas,
+            tx,
+            ry + 3.5 * s,
+            hsc,
+            if rank > 0 { GOLD_HI } else { TEXT_MAIN },
+            &atlas.truncate_to_width(&hdr, hsc, hdr_budget),
+        );
+        draw_wrapped(
+            batch,
+            atlas,
+            tx,
+            ry + 22.0 * s,
+            rw - isz - 26.0 * s,
+            14.5 * s,
+            2,
+            ty.small,
+            TEXT_DIM,
+            def.description(zh),
+        );
     }
 
     draw_hint_bar(
@@ -3064,10 +3186,11 @@ fn draw_skill_tree(
         width,
         height,
         s,
+        ty,
         tr(
             zh,
-            "[Up/Dn] Skill   [L1/R1] Tree   [A] Learn   [X] Bind Y/B   [B] Close",
-            "[上下] 选技能   [L1/R1] 切换系   [A] 学习/升级   [X] 绑定 Y/B   [B] 关闭",
+            "[Up/Dn] Skill  [L1/R1] Tree  [A] Learn  [X] Bind  [B] Close",
+            "[上下] 选技能  [L1/R1] 切换系  [A] 升级  [X] 绑定  [B] 关闭",
         ),
     );
 }
@@ -3079,6 +3202,7 @@ fn draw_death(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     cursor: usize,
@@ -3086,9 +3210,9 @@ fn draw_death(
     revive_cost: u32,
     gold: u32,
 ) {
-    batch.rect(atlas, 0.0, 0.0, width, height, [0.08, 0.01, 0.01, 0.72]);
+    batch.rect(atlas, 0.0, 0.0, width, height, [0.08, 0.01, 0.01, 0.74]);
     let cx = width * 0.5;
-    let pw = 300.0 * s;
+    let pw = 384.0 * s;
     let rows: Vec<String> = if hardcore {
         vec![tr(zh, "Return to Title", "返回主菜单").into()]
     } else {
@@ -3103,8 +3227,8 @@ fn draw_death(
             tr(zh, "Return to Title", "返回主菜单").into(),
         ]
     };
-    let rh = 28.0 * s;
-    let ph = rows.len() as f32 * rh + 86.0 * s;
+    let rh = 34.0 * s;
+    let ph = rows.len() as f32 * rh + 92.0 * s;
     let px = cx - pw * 0.5;
     let py = (height - ph) * 0.5;
     let crimson = [0.84, 0.24, 0.22, 0.98];
@@ -3127,8 +3251,8 @@ fn draw_death(
         atlas,
         cx,
         py + 14.0 * s,
-        1.25 * s,
-        [1.0, 0.36, 0.32, 1.0],
+        ty.title,
+        [1.0, 0.38, 0.34, 1.0],
         tr(zh, "YOU HAVE FALLEN", "你已阵亡"),
     );
     let sub = if hardcore {
@@ -3141,9 +3265,10 @@ fn draw_death(
     } else {
         format!("{}: {gold} G", tr(zh, "Gold", "金币"))
     };
-    draw_centered(batch, atlas, cx, py + 40.0 * s, 0.72 * s, TEXT_DIM, &sub);
+    draw_centered(batch, atlas, cx, py + 44.0 * s, ty.body, TEXT_DIM, &sub);
     for (i, label) in rows.iter().enumerate() {
-        let ry = py + 62.0 * s + i as f32 * rh;
+        let ry = py + 72.0 * s + i as f32 * rh;
+        let box_h = rh - 5.0 * s;
         let sel = i == cursor;
         if sel {
             batch.rect(
@@ -3151,25 +3276,18 @@ fn draw_death(
                 px + 14.0 * s,
                 ry,
                 pw - 28.0 * s,
-                rh - 4.0 * s,
-                [0.28, 0.08, 0.08, 0.90],
+                box_h,
+                [0.28, 0.08, 0.08, 0.92],
             );
-            batch.border_rect(
-                atlas,
-                px + 14.0 * s,
-                ry,
-                pw - 28.0 * s,
-                rh - 4.0 * s,
-                1.1,
-                GOLD,
-            );
+            batch.border_rect(atlas, px + 14.0 * s, ry, pw - 28.0 * s, box_h, 1.2, GOLD);
         }
-        draw_centered(
+        draw_centered_in_box(
             batch,
             atlas,
             cx,
-            ry + 7.0 * s,
-            0.78 * s,
+            ry,
+            box_h,
+            ty.label,
             if sel { GOLD_HI } else { TEXT_MAIN },
             label,
         );
@@ -3183,6 +3301,7 @@ fn draw_service_list(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     title: &str,
@@ -3196,43 +3315,65 @@ fn draw_service_list(
     hint: &str,
 ) {
     batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
-    let pw = 426.0 * s;
-    let ph = 268.0 * s;
+    let pw = 462.0 * s;
+    let ph = 314.0 * s;
     let px = (width - pw) * 0.5;
-    let py = (height - ph) * 0.5 - 6.0 * s;
+    let py = (height - ph - 20.0 * s) * 0.5;
     draw_panel_box(batch, atlas, art, px, py, pw, ph, s, true);
-    batch.text(atlas, px + 14.0 * s, py + 8.0 * s, 0.86 * s, GOLD_HI, title);
+
+    let visible = 5usize;
+    let sel_idx = if entries.is_empty() {
+        0
+    } else {
+        cursor % entries.len()
+    };
+    let pager = if entries.len() > visible {
+        format!("  ({}/{})", sel_idx + 1, entries.len())
+    } else {
+        String::new()
+    };
     let gold_str = if let Some(sg) = stash_gold {
         format!(
-            "{}: {gold}G  |  {}: {sg}G",
+            "{}: {gold}G · {}: {sg}G{pager}",
             tr(zh, "Gold", "金币"),
             tr(zh, "Stash", "共享箱")
         )
     } else {
-        format!("{}: {gold}G", tr(zh, "Gold", "金币"))
+        format!("{}: {gold}G{pager}", tr(zh, "Gold", "金币"))
     };
-    let gw = atlas.measure_text(&gold_str, 0.56 * s);
+    let gsc = fit_scale(atlas, &gold_str, ty.body, ty.small, pw * 0.50);
+    let gw = atlas.measure_text(&gold_str, gsc);
+    let tsc = fit_scale(atlas, title, ty.title, ty.label, pw - gw - 34.0 * s);
+    batch.text(
+        atlas,
+        px + 12.0 * s,
+        py + 7.0 * s,
+        tsc,
+        GOLD_HI,
+        &atlas.truncate_to_width(title, tsc, (pw - gw - 30.0 * s).max(120.0 * s)),
+    );
     batch.text(
         atlas,
         px + pw - gw - 12.0 * s,
-        py + 11.0 * s,
-        0.56 * s,
+        py + 10.0 * s,
+        gsc,
         GOLD,
         &gold_str,
     );
 
-    let mut list_y = py + 29.0 * s;
+    let mut list_y = py + 32.0 * s;
     if !tabs.is_empty() {
-        let tw = (pw - 28.0 * s) / tabs.len() as f32;
+        let tw = (pw - 24.0 * s) / tabs.len() as f32;
+        let tab_h = 22.0 * s;
         for (i, tlbl) in tabs.iter().enumerate() {
-            let tx = px + 14.0 * s + i as f32 * tw;
+            let tx = px + 12.0 * s + i as f32 * tw;
             let sel = i == tab % tabs.len();
             batch.rect(
                 atlas,
                 tx + 2.0 * s,
                 list_y,
                 tw - 4.0 * s,
-                17.0 * s,
+                tab_h,
                 if sel {
                     ROW_HI
                 } else {
@@ -3244,44 +3385,45 @@ fn draw_service_list(
                 tx + 2.0 * s,
                 list_y,
                 tw - 4.0 * s,
-                17.0 * s,
-                if sel { 1.5 } else { 0.9 },
+                tab_h,
+                if sel { 1.6 } else { 0.9 },
                 if sel { GOLD_HI } else { BRONZE },
             );
-            draw_centered(
+            let t_sc = fit_scale(atlas, tlbl, ty.body, ty.small, tw - 10.0 * s);
+            draw_centered_in_box(
                 batch,
                 atlas,
                 tx + tw * 0.5,
-                list_y + 4.0 * s,
-                0.62 * s,
+                list_y,
+                tab_h,
+                t_sc,
                 if sel { GOLD_HI } else { TEXT_DIM },
                 tlbl,
             );
         }
-        list_y += 23.0 * s;
+        list_y += tab_h + 6.0 * s;
     }
 
-    let visible = 6usize;
-    let row_h = 30.0 * s;
-    let gap = 3.5 * s;
+    let row_h = if tabs.is_empty() { 48.0 * s } else { 44.0 * s };
+    let gap = 4.0 * s;
     if entries.is_empty() {
         draw_centered(
             batch,
             atlas,
             px + pw * 0.5,
-            list_y + 72.0 * s,
-            0.70 * s,
+            list_y + 84.0 * s,
+            ty.label,
             TEXT_DIM,
             empty_msg,
         );
     } else {
-        let sel_idx = cursor % entries.len();
         let scroll = sel_idx.saturating_sub(visible - 1);
+        let pr_th = atlas.text_height(ty.body);
         for (vi, idx) in (scroll..entries.len().min(scroll + visible)).enumerate() {
             let e = &entries[idx];
             let sel = idx == sel_idx;
-            let rx = px + 14.0 * s;
-            let rw = pw - 28.0 * s;
+            let rx = px + 12.0 * s;
+            let rw = pw - 24.0 * s;
             let ry = list_y + vi as f32 * (row_h + gap);
             batch.rect(
                 atlas,
@@ -3301,15 +3443,15 @@ fn draw_service_list(
                 ry,
                 rw,
                 row_h,
-                if sel { 1.6 } else { 0.8 },
+                if sel { 1.8 } else { 0.9 },
                 if sel {
                     GOLD_HI
                 } else {
-                    [e.color[0], e.color[1], e.color[2], 0.7]
+                    [e.color[0], e.color[1], e.color[2], 0.72]
                 },
             );
-            let isz = 22.0 * s;
-            let ix = rx + 5.0 * s;
+            let isz = 30.0 * s;
+            let ix = rx + 6.0 * s;
             let iy = ry + (row_h - isz) * 0.5;
             let sp = art.icon(&e.icon).or(match e.icon.as_str() {
                 "hp" => art.icon_hp_potion,
@@ -3342,72 +3484,73 @@ fn draw_service_list(
                     "respec" => "SP",
                     _ => "•",
                 };
-                draw_centered(
+                draw_centered_in_box(
                     batch,
                     atlas,
                     ix + isz * 0.5,
-                    iy + isz * 0.28,
-                    0.66 * s,
+                    iy,
+                    isz,
+                    ty.body,
                     e.color,
                     glyph,
                 );
             }
-            batch.border_rect(atlas, ix, iy, isz, isz, 0.8, e.color);
-            let tx = ix + isz + 8.0 * s;
-            let pr_w = atlas.measure_text(&e.price_label, 0.58 * s);
+            batch.border_rect(atlas, ix, iy, isz, isz, 0.9, e.color);
+            let tx = ix + isz + 9.0 * s;
+            let pr_w = atlas.measure_text(&e.price_label, ty.body);
             let delta_w = e
                 .delta
                 .as_ref()
-                .map(|(txt, _)| atlas.measure_text(txt, 0.50 * s) + 10.0 * s)
+                .map(|(txt, _)| atlas.measure_text(txt, ty.small) + 10.0 * s)
                 .unwrap_or(0.0);
+            let name_budget = (rw - isz - pr_w - 30.0 * s).max(80.0 * s);
+            let nsc = fit_scale(atlas, &e.name, ty.body, ty.small, name_budget);
             batch.text(
                 atlas,
                 tx,
-                ry + 3.5 * s,
-                0.60 * s,
+                ry + 5.0 * s,
+                nsc,
                 e.color,
-                &atlas.truncate_to_width(&e.name, 0.60 * s, rw - isz - pr_w - 28.0 * s),
+                &atlas.truncate_to_width(&e.name, nsc, name_budget),
             );
+            let sub_y = ry + if tabs.is_empty() { 26.0 * s } else { 24.0 * s };
+            let sub_budget = (rw - isz - pr_w - delta_w - 30.0 * s).max(70.0 * s);
             batch.text(
                 atlas,
                 tx,
-                ry + 16.0 * s,
-                0.48 * s,
+                sub_y,
+                ty.small,
                 TEXT_DIM,
-                &atlas.truncate_to_width(
-                    &e.sub,
-                    0.48 * s,
-                    (rw - isz - pr_w - delta_w - 28.0 * s).max(60.0 * s),
-                ),
+                &atlas.truncate_to_width(&e.sub, ty.small, sub_budget),
             );
             if let Some((ref dtxt, is_up)) = e.delta {
                 let dcol = if is_up {
-                    [0.38, 0.96, 0.48, 1.0]
+                    [0.38, 0.98, 0.48, 1.0]
                 } else {
-                    [1.0, 0.44, 0.40, 1.0]
+                    [1.0, 0.46, 0.42, 1.0]
                 };
-                let dw = atlas.measure_text(dtxt, 0.50 * s);
+                let dw = atlas.measure_text(dtxt, ty.small);
                 batch.text(
                     atlas,
                     rx + rw - pr_w - dw - 16.0 * s,
-                    ry + 16.0 * s,
-                    0.50 * s,
+                    sub_y,
+                    ty.small,
                     dcol,
                     dtxt,
                 );
             }
             batch.text(
                 atlas,
-                rx + rw - pr_w - 8.0 * s,
-                ry + 9.5 * s,
-                0.58 * s,
+                rx + rw - pr_w - 9.0 * s,
+                ry + (row_h - pr_th) * 0.5,
+                ty.body,
                 GOLD_HI,
                 &e.price_label,
             );
         }
     }
 
-    draw_hint_bar(batch, atlas, width, height, s, hint);
+    draw_hint_bar(batch, atlas, width, height, s, ty, hint);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3417,6 +3560,7 @@ fn draw_npc_dialog(
     width: f32,
     height: f32,
     s: f32,
+    ty: UiType,
     art: &UiArt,
     zh: bool,
     speaker: &str,
@@ -3424,47 +3568,50 @@ fn draw_npc_dialog(
     options: &[&str],
     cursor: usize,
 ) {
-    let bw = (width - 60.0 * s).min(426.0 * s);
+    let bw = (width - 20.0 * s).min(460.0 * s);
     let bh = if options.len() > 1 {
-        98.0 * s
+        138.0 * s
     } else {
-        78.0 * s
+        116.0 * s
     };
     let bx = (width - bw) * 0.5;
     let by = height - bh - 92.0 * s;
     draw_panel_box(batch, atlas, art, bx, by, bw, bh, s, false);
     batch.text(
         atlas,
-        bx + 12.0 * s,
-        by + 9.0 * s,
-        0.90 * s,
+        bx + 13.0 * s,
+        by + 8.0 * s,
+        ty.label,
         GOLD_HI,
-        speaker,
+        &atlas.truncate_to_width(speaker, ty.label, bw - 26.0 * s),
     );
     batch.rect(
         atlas,
-        bx + 12.0 * s,
-        by + 23.0 * s,
-        bw - 24.0 * s,
+        bx + 13.0 * s,
+        by + 27.0 * s,
+        bw - 26.0 * s,
         1.0,
-        [BRONZE[0], BRONZE[1], BRONZE[2], 0.55],
+        [BRONZE[0], BRONZE[1], BRONZE[2], 0.60],
     );
     draw_wrapped(
         batch,
         atlas,
-        bx + 12.0 * s,
-        by + 29.0 * s,
-        bw - 24.0 * s,
-        12.5 * s,
+        bx + 13.0 * s,
+        by + 33.0 * s,
+        bw - 26.0 * s,
+        17.5 * s,
         3,
-        0.64 * s,
+        ty.body,
         TEXT_MAIN,
         body,
     );
     if !options.is_empty() {
-        let oy = by + bh - 24.0 * s;
-        let ow = ((bw - 28.0 * s) / options.len().max(1) as f32).min(96.0 * s);
-        let total = ow * options.len() as f32 + 6.0 * s * options.len().saturating_sub(1) as f32;
+        let oh = 24.0 * s;
+        let oy = by + bh - oh - 7.0 * s;
+        let n = options.len().max(1);
+        let gap = 6.0 * s;
+        let ow = ((bw - 26.0 * s - gap * n.saturating_sub(1) as f32) / n as f32).min(130.0 * s);
+        let total = ow * n as f32 + gap * n.saturating_sub(1) as f32;
         let mut ox = bx + (bw - total) * 0.5;
         let sel_idx = cursor % options.len();
         for (i, opt) in options.iter().enumerate() {
@@ -3474,11 +3621,11 @@ fn draw_npc_dialog(
                 ox,
                 oy,
                 ow,
-                16.0 * s,
+                oh,
                 if sel {
                     ROW_HI
                 } else {
-                    [0.09, 0.10, 0.16, 0.92]
+                    [0.09, 0.10, 0.16, 0.94]
                 },
             );
             batch.border_rect(
@@ -3486,30 +3633,33 @@ fn draw_npc_dialog(
                 ox,
                 oy,
                 ow,
-                16.0 * s,
-                if sel { 1.4 } else { 0.8 },
+                oh,
+                if sel { 1.6 } else { 0.9 },
                 if sel { GOLD_HI } else { BRONZE },
             );
-            draw_centered(
+            let osc = fit_scale(atlas, opt, ty.body, ty.small, ow - 8.0 * s);
+            let oclip = atlas.truncate_to_width(opt, osc, ow - 8.0 * s);
+            draw_centered_in_box(
                 batch,
                 atlas,
                 ox + ow * 0.5,
-                oy + 3.5 * s,
-                0.56 * s,
+                oy,
+                oh,
+                osc,
                 if sel { GOLD_HI } else { TEXT_MAIN },
-                opt,
+                &oclip,
             );
-            ox += ow + 6.0 * s;
+            ox += ow + gap;
         }
     } else {
         let prompt = tr(zh, "[A / B] Close", "[A / B] 关闭");
-        let pw = atlas.measure_text(prompt, 0.60 * s);
+        let pw = atlas.measure_text(prompt, ty.small);
         batch.text(
             atlas,
-            bx + bw - pw - 10.0 * s,
-            by + bh - 14.0 * s,
-            0.60 * s,
-            GOLD,
+            bx + bw - pw - 12.0 * s,
+            by + bh - 19.0 * s,
+            ty.small,
+            GOLD_HI,
             prompt,
         );
     }

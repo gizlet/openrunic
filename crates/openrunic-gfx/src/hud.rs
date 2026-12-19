@@ -11,6 +11,55 @@ use openrunic_world::GameWorld;
 use crate::renderer::FrameStats;
 use crate::shader::HudVertex;
 
+/// Shared layout constants (in `s = height / 360` units) kept in sync between `hud` and `ui`.
+pub const HUD_TEL_H_UNIT: f32 = 56.0;
+pub const HUD_BAR_W_UNIT: f32 = 202.0;
+pub const HUD_BAR_H_UNIT: f32 = 34.0;
+pub const HUD_SLOT_SZ_UNIT: f32 = 25.0;
+pub const HUD_SLOT_GAP_UNIT: f32 = 7.0;
+
+/// 5-tier screen-adaptive typography scales for `FontAtlas`.
+/// On compact handheld screens (`height <= 540` or `width <= 800`, e.g. 640×480 3.5" LCD),
+/// every readable tier is elevated to arm's-length pixel heights (`14 / 16 / 18 / 20 / 24 px`)
+/// while keeping only 5 cached sizes in the dynamic glyph atlas.
+#[derive(Clone, Copy, Debug)]
+pub struct UiType {
+    /// 1-2 char badges, keycaps, potion counts, equipped tags, debuff chips (`14 px` @ 480p).
+    pub micro: f32,
+    /// Secondary lines, affixes, stats, hints, quest items, NPC badges (`16 px` @ 480p).
+    pub small: f32,
+    /// Primary item/skill names, dialog/tutorial body, telemetry, list titles (`18 px` @ 480p).
+    pub body: f32,
+    /// Menu items, tabs, dialog speaker, HP/MP orb values, prompts, toasts (`20 px` @ 480p).
+    pub label: f32,
+    /// Modal panel headers and major titles (`24 px` @ 480p).
+    pub title: f32,
+}
+
+impl UiType {
+    pub fn for_viewport(width: f32, height: f32) -> Self {
+        let s = (height / 360.0).clamp(0.75, 2.5);
+        if height <= 540.0 || width <= 800.0 {
+            let k = (height / 480.0).clamp(0.85, 1.15);
+            Self {
+                micro: 1.12 * k,
+                small: 1.28 * k,
+                body: 1.44 * k,
+                label: 1.67 * k,
+                title: 2.00 * k,
+            }
+        } else {
+            Self {
+                micro: 0.68 * s,
+                small: 0.75 * s,
+                body: 0.88 * s,
+                label: 1.00 * s,
+                title: 1.25 * s,
+            }
+        }
+    }
+}
+
 /// Contiguous index-buffer slice sharing a single bound texture (`None` = `Renderer::font_tex`).
 #[derive(Clone, Copy, Debug)]
 pub struct HudSpan {
@@ -399,65 +448,48 @@ impl HudBatch {
         color: [f32; 4],
         text: &str,
     ) {
-        // Subtle dark drop shadow for legibility
+        // High-contrast 2-tap dark drop shadow so bright/colored glyphs pop cleanly over
+        // both dark UI frames and bright sunlit 3D terrain without horizontal widening.
         self.ensure_span(None);
-        let shadow = [0.02, 0.02, 0.04, color[3] * 0.85];
+        let shadow_diag = [0.01, 0.01, 0.03, color[3] * 0.95];
+        let shadow_down = [0.01, 0.01, 0.03, color[3] * 0.65];
         let verts = &mut self.vertices;
         let idxs = &mut self.indices;
-        atlas.layout_text(
-            x + 1.0,
-            y + 1.0,
-            scale,
-            text,
-            |x0, y0, x1, y1, u0, v0, u1, v1| {
-                let b = verts.len() as u32;
-                verts.push(HudVertex {
-                    pos: [x0, y0],
-                    uv: [u0, v0],
-                    color: shadow,
-                });
-                verts.push(HudVertex {
-                    pos: [x1, y0],
-                    uv: [u1, v0],
-                    color: shadow,
-                });
-                verts.push(HudVertex {
-                    pos: [x1, y1],
-                    uv: [u1, v1],
-                    color: shadow,
-                });
-                verts.push(HudVertex {
-                    pos: [x0, y1],
-                    uv: [u0, v1],
-                    color: shadow,
-                });
-                idxs.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
-            },
-        );
-        atlas.layout_text(x, y, scale, text, |x0, y0, x1, y1, u0, v0, u1, v1| {
-            let b = verts.len() as u32;
-            verts.push(HudVertex {
-                pos: [x0, y0],
-                uv: [u0, v0],
-                color,
-            });
-            verts.push(HudVertex {
-                pos: [x1, y0],
-                uv: [u1, v0],
-                color,
-            });
-            verts.push(HudVertex {
-                pos: [x1, y1],
-                uv: [u1, v1],
-                color,
-            });
-            verts.push(HudVertex {
-                pos: [x0, y1],
-                uv: [u0, v1],
-                color,
-            });
-            idxs.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
-        });
+        let mut emit_pass = |ox: f32, oy: f32, col: [f32; 4]| {
+            atlas.layout_text(
+                x + ox,
+                y + oy,
+                scale,
+                text,
+                |x0, y0, x1, y1, u0, v0, u1, v1| {
+                    let b = verts.len() as u32;
+                    verts.push(HudVertex {
+                        pos: [x0, y0],
+                        uv: [u0, v0],
+                        color: col,
+                    });
+                    verts.push(HudVertex {
+                        pos: [x1, y0],
+                        uv: [u1, v0],
+                        color: col,
+                    });
+                    verts.push(HudVertex {
+                        pos: [x1, y1],
+                        uv: [u1, v1],
+                        color: col,
+                    });
+                    verts.push(HudVertex {
+                        pos: [x0, y1],
+                        uv: [u0, v1],
+                        color: col,
+                    });
+                    idxs.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+                },
+            );
+        };
+        emit_pass(1.0, 1.0, shadow_diag);
+        emit_pass(0.0, 1.0, shadow_down);
+        emit_pass(0.0, 0.0, color);
         self.finish_span();
     }
 }
@@ -517,57 +549,62 @@ pub fn build_arpg_hud_with_art(
 ) {
     batch.clear();
     let s = (height / 360.0).clamp(0.75, 2.5);
-    let pad = 10.0 * s;
+    let ty = UiType::for_viewport(width, height);
+    let pad = 8.0 * s;
     let bronze = [0.64, 0.49, 0.25, 0.92];
-    let panel_bg = [0.05, 0.06, 0.11, 0.72];
+    let panel_bg = [0.05, 0.06, 0.11, 0.78];
     let white = [1.0, 1.0, 1.0, 1.0];
 
     // 1. Top-left telemetry & scene badge (sized to fit measured telemetry text with padding)
     if show_telemetry {
         let line1 = format!(
-            "{} | {:>3.0} FPS | {} dc | {} tri",
-            stats.backend_tag, stats.fps, stats.draw_calls, stats.triangles
+            "{} | {:>2.0} FPS | {}dc | {}k",
+            stats.backend_tag,
+            stats.fps,
+            stats.draw_calls,
+            (stats.triangles + 500) / 1000
         );
         let vram_mb = stats.vram_bytes as f32 / (1024.0 * 1024.0);
-        let line2 = format!("VRAM {:.1} MiB | Start:Menu Sel:Bag", vram_mb);
+        let line2 = format!("VRAM {:.1}M | Start:Menu Sel:Bag", vram_mb);
         let text_w = atlas
-            .measure_text(&line1, 0.72 * s)
-            .max(atlas.measure_text(&line2, 0.68 * s));
-        let bw = (text_w + 18.0 * s).clamp(
-            240.0 * s,
-            (width - map_sz_hint(s) - 3.0 * pad).max(200.0 * s),
-        );
-        let bh = 50.0 * s;
+            .measure_text(&world.scene.name, ty.body)
+            .max(atlas.measure_text(&line1, ty.small))
+            .max(atlas.measure_text(&line2, ty.micro));
+        let max_bw = (width - map_sz_hint(s) - 3.0 * pad).max(200.0 * s);
+        let bw = (text_w + 18.0 * s).clamp(210.0 * s, max_bw);
+        let bh = HUD_TEL_H_UNIT * s;
         if let Some(ref ns) = art.panel_bold.or(art.tooltip_frame) {
-            batch.nine_slice(ns, pad, pad, bw, bh, 9.0 * s, [1.0, 1.0, 1.0, 0.90]);
+            batch.nine_slice(ns, pad, pad, bw, bh, 9.0 * s, [1.0, 1.0, 1.0, 0.92]);
         } else {
             batch.rect(atlas, pad, pad, bw, bh, panel_bg);
             batch.border_rect(atlas, pad, pad, bw, bh, (1.2 * s).max(1.0), bronze);
         }
-        let title = atlas.truncate_to_width(&world.scene.name, 0.85 * s, bw - 14.0 * s);
+        let title = atlas.truncate_to_width(&world.scene.name, ty.body, bw - 14.0 * s);
+        let line1_c = atlas.truncate_to_width(&line1, ty.small, bw - 14.0 * s);
+        let line2_c = atlas.truncate_to_width(&line2, ty.micro, bw - 14.0 * s);
         batch.text(
             atlas,
             pad + 7.0 * s,
             pad + 5.0 * s,
-            0.85 * s,
-            [0.96, 0.86, 0.56, 1.0],
+            ty.body,
+            [0.98, 0.88, 0.58, 1.0],
             &title,
         );
         batch.text(
             atlas,
             pad + 7.0 * s,
-            pad + 20.0 * s,
-            0.72 * s,
-            [0.84, 0.89, 0.96, 0.95],
-            &line1,
+            pad + 22.0 * s,
+            ty.small,
+            [0.88, 0.92, 0.98, 0.98],
+            &line1_c,
         );
         batch.text(
             atlas,
             pad + 7.0 * s,
-            pad + 34.0 * s,
-            0.68 * s,
-            [0.66, 0.74, 0.86, 0.9],
-            &line2,
+            pad + 38.0 * s,
+            ty.micro,
+            [0.72, 0.80, 0.92, 0.95],
+            &line2_c,
         );
     }
 
@@ -752,12 +789,12 @@ pub fn build_arpg_hud_with_art(
     if let Some(p) = world.player() {
         let hp_frac = (p.hp / p.max_hp.max(1.0)).clamp(0.0, 1.0);
         let mp_frac = (p.mp / p.max_mp.max(1.0)).clamp(0.0, 1.0);
-        let orb_r = 25.0 * s;
-        let bar_w = 188.0 * s;
-        let bar_h = 30.0 * s;
+        let orb_r = 28.0 * s;
+        let bar_w = HUD_BAR_W_UNIT * s;
+        let bar_h = HUD_BAR_H_UNIT * s;
         let cx = width * 0.5;
         let bar_y = height - pad - bar_h - 4.0 * s;
-        let orb_y = height - pad - orb_r - 2.0 * s;
+        let orb_y = height - pad - orb_r - 1.0 * s;
 
         if let Some(hkb) = art.hotkeys_bar {
             batch.rect(
@@ -803,11 +840,12 @@ pub fn build_arpg_hud_with_art(
             ("Y", [0.58, 0.36, 0.92, 0.85]),
             ("B", [0.28, 0.78, 0.44, 0.85]),
         ];
-        let slot_sz = 22.0 * s;
-        let gap = 7.0 * s;
+        let slot_sz = HUD_SLOT_SZ_UNIT * s;
+        let gap = HUD_SLOT_GAP_UNIT * s;
         let total_w = slots.len() as f32 * slot_sz + (slots.len() - 1) as f32 * gap;
         let sx0 = cx - total_w * 0.5;
         let sy = bar_y + (bar_h - slot_sz) * 0.5;
+        let key_h = atlas.text_height(ty.micro);
         for (i, (label, accent)) in slots.iter().enumerate() {
             let sx = sx0 + i as f32 * (slot_sz + gap);
             batch.rect(atlas, sx, sy, slot_sz, slot_sz, [0.09, 0.10, 0.14, 0.96]);
@@ -831,13 +869,13 @@ pub fn build_arpg_hud_with_art(
                     *accent,
                 );
             }
-            let lw = atlas.measure_text(label, 0.54 * s);
+            let lw = atlas.measure_text(label, ty.micro);
             batch.text(
                 atlas,
                 sx + (slot_sz - lw) * 0.5,
-                sy + 9.0 * s,
-                0.54 * s,
-                [0.92, 0.92, 0.96, 1.0],
+                sy + (slot_sz - key_h) * 0.5 + 1.0 * s,
+                ty.micro,
+                [0.95, 0.95, 0.99, 1.0],
                 label,
             );
             if let Some(sf) = art.skill_slot_frame {
@@ -910,13 +948,14 @@ pub fn build_arpg_hud_with_art(
             );
         }
         let hp_txt = format!("{:.0}", p.hp);
-        let htw = atlas.measure_text(&hp_txt, 0.72 * s);
+        let orb_th = atlas.text_height(ty.label);
+        let htw = atlas.measure_text(&hp_txt, ty.label);
         batch.text(
             atlas,
             hp_x - htw * 0.5,
-            orb_y - 4.0 * s,
-            0.72 * s,
-            [1.0, 0.94, 0.92, 1.0],
+            orb_y - orb_th * 0.5,
+            ty.label,
+            [1.0, 0.96, 0.94, 1.0],
             &hp_txt,
         );
 
@@ -977,13 +1016,13 @@ pub fn build_arpg_hud_with_art(
             );
         }
         let mp_txt = format!("{:.0}", p.mp);
-        let mtw = atlas.measure_text(&mp_txt, 0.72 * s);
+        let mtw = atlas.measure_text(&mp_txt, ty.label);
         batch.text(
             atlas,
             mp_x - mtw * 0.5,
-            orb_y - 4.0 * s,
-            0.72 * s,
-            [0.92, 0.96, 1.0, 1.0],
+            orb_y - orb_th * 0.5,
+            ty.label,
+            [0.94, 0.97, 1.0, 1.0],
             &mp_txt,
         );
     }

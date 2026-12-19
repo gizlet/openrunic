@@ -495,11 +495,9 @@ impl Renderer {
             width: fw as u32,
             height: fh as u32,
             format: TextureFormat::Rgba8,
-            sampler: if font_atlas.is_ttf() {
-                SamplerDesc::linear_clamp()
-            } else {
-                SamplerDesc::nearest_clamp()
-            },
+            // FontAtlas snaps every glyph quad 1:1 to integer screen pixels; nearest sampling
+            // preserves ab_glyph's analytical anti-aliasing without GPU bilinear softening.
+            sampler: SamplerDesc::nearest_clamp(),
             mips: &[TextureMip {
                 width: fw as u32,
                 height: fh as u32,
@@ -653,11 +651,7 @@ impl Renderer {
             width: fw as u32,
             height: fh as u32,
             format: TextureFormat::Rgba8,
-            sampler: if new_atlas.is_ttf() {
-                SamplerDesc::linear_clamp()
-            } else {
-                SamplerDesc::nearest_clamp()
-            },
+            sampler: SamplerDesc::nearest_clamp(),
             mips: &[TextureMip {
                 width: fw as u32,
                 height: fh as u32,
