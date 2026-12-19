@@ -4,6 +4,7 @@ mod cli;
 mod loader;
 mod replay;
 mod save;
+mod scene_cache;
 
 use std::fs;
 use std::io::{self, Write};
@@ -22,6 +23,7 @@ use game_kit_host::sdl::{
 use openrunic_formats::dat::{self, HashDict};
 use openrunic_formats::l10n::{Language, StringTable};
 use openrunic_formats::layout;
+use openrunic_formats::levelset::RoomPieceCatalog;
 use openrunic_formats::math::Vec3;
 use openrunic_formats::ogre_material::MaterialLibrary;
 use openrunic_formats::ogre_mesh;
@@ -291,6 +293,7 @@ fn cmd_pack(args: PackArgs) -> Result<(), String> {
         max_textures: args.max_textures,
         max_meshes: args.max_meshes,
         filter: args.filter,
+        jobs: args.jobs,
     };
     let t0 = Instant::now();
     let st = pack_dataset(&vfs, &args.output, &cfg).map_err(|e| e.to_string())?;
@@ -520,6 +523,8 @@ fn warp_to_layout(
     args: &RunArgs,
     vfs: Option<&Vfs>,
     pack: Option<&PackedDataset>,
+    catalog: Option<&RoomPieceCatalog>,
+    cache_dir: Option<&Path>,
     renderer: Option<&mut Renderer>,
     gpu: Option<&mut GfxDevice>,
     audio: &mut AudioEngine,
@@ -551,7 +556,8 @@ fn warp_to_layout(
     }
     // Drop the old world BEFORE loading the next zone so peak RAM stays bounded to one zone.
     *world = GameWorld::new();
-    let mut next_world = loader::load_world_with_profile(v, pack, &next_args, &prof, showcase)?;
+    let mut next_world =
+        loader::load_world_with_options(v, pack, &next_args, &prof, showcase, catalog, cache_dir)?;
     if args.free_cam && !showcase {
         next_world.camera.free_cam = true;
     }
@@ -1186,6 +1192,15 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
 
     let mut lang = resolve_initial_language(&args, &settings, vfs.as_ref(), has_saved_settings);
     settings.lang = lang.code().to_string();
+    let mut active_render_scale =
+        if args.render_scale_set && (args.screenshot.is_some() || args.bench) {
+            args.render_scale
+        } else {
+            settings.render_scale.unwrap_or(args.render_scale)
+        }
+        .clamp(0.5, 1.0);
+    let scene_cache_dir = save_dir.as_deref().map(|d| d.join("cache"));
+    let room_catalog = vfs.as_ref().map(RoomPieceCatalog::load);
     let mut zh = lang == Language::SimplifiedChinese;
     let mut strings = match &vfs {
         Some(v) if zh => StringTable::load(v, lang),
@@ -1290,14 +1305,24 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         };
         let mut mm_args = args.clone();
         mm_args.layout = Some(chosen.to_string());
-        loader::load_world_with_profile(v, pack.as_ref(), &mm_args, &initial_profile, true)?
+        loader::load_world_with_options(
+            v,
+            pack.as_ref(),
+            &mm_args,
+            &initial_profile,
+            true,
+            room_catalog.as_ref(),
+            None,
+        )?
     } else {
-        loader::load_world_with_profile(
+        loader::load_world_with_options(
             vfs.as_ref().unwrap(),
             pack.as_ref(),
             &args,
             &PlayerProfile::default(),
             false,
+            room_catalog.as_ref(),
+            scene_cache_dir.as_deref(),
         )?
     };
     localize_world_profile(&mut world, &strings);
@@ -1351,7 +1376,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         let mut rend = Renderer::new(
             &mut dev,
             RendererConfig {
-                render_scale: args.render_scale,
+                render_scale: active_render_scale,
                 max_tex: args.max_tex,
                 compact_textures: args.compact_tex,
                 force_handheld: args.handheld,
@@ -1846,6 +1871,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         let mut execute_loading = false;
         let mut need_save = false;
         let mut toggle_language = false;
+        let mut new_render_scale: Option<f32> = None;
         let mut pending_bgm_override: Option<String> = None;
 
         match &mut screen {
@@ -2203,11 +2229,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             }
             AppScreen::Options { cursor, from_pause } => {
                 if nav.up {
-                    *cursor = (*cursor + 4) % 5;
+                    *cursor = (*cursor + 5) % 6;
                     play_click(&mut audio, vfs.as_ref());
                 }
                 if nav.down {
-                    *cursor = (*cursor + 1) % 5;
+                    *cursor = (*cursor + 1) % 6;
                     play_click(&mut audio, vfs.as_ref());
                 }
                 let dir: i32 = if nav.left {
@@ -2239,10 +2265,29 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             play_click(&mut audio, vfs.as_ref());
                         }
                         3 => {
+                            const SCALES: [f32; 3] = [0.75, 0.85, 1.0];
+                            let cur_i = SCALES
+                                .iter()
+                                .enumerate()
+                                .min_by(|(_, a), (_, b)| {
+                                    (*a - active_render_scale)
+                                        .abs()
+                                        .total_cmp(&(*b - active_render_scale).abs())
+                                })
+                                .map(|(i, _)| i)
+                                .unwrap_or(2);
+                            let step = if dir < 0 { 2 } else { 1 };
+                            let next_s = SCALES[(cur_i + step) % SCALES.len()];
+                            active_render_scale = next_s;
+                            settings.render_scale = Some(next_s);
+                            new_render_scale = Some(next_s);
+                            play_click(&mut audio, vfs.as_ref());
+                        }
+                        4 => {
                             settings.show_telemetry = !settings.show_telemetry;
                             play_click(&mut audio, vfs.as_ref());
                         }
-                        4 if nav.confirm => {
+                        5 if nav.confirm => {
                             if let Some(ref sd) = save_dir {
                                 let _ = settings.save(sd);
                             }
@@ -2528,6 +2573,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             );
         }
 
+        if let Some(scale) = new_render_scale {
+            if let (Some(rend), Some(dev)) = (renderer.as_mut(), gpu.as_mut()) {
+                rend.set_render_scale(dev, scale);
+            }
+        }
+
         if toggle_language {
             let candidate = lang.toggle();
             let can_zh = args.font_path.is_some()
@@ -2609,6 +2660,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     &args,
                     vfs.as_ref(),
                     pack.as_ref(),
+                    room_catalog.as_ref(),
+                    None,
                     renderer.as_mut(),
                     gpu.as_mut(),
                     &mut audio,
@@ -2649,6 +2702,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         &args,
                         vfs.as_ref(),
                         pack.as_ref(),
+                        room_catalog.as_ref(),
+                        scene_cache_dir.as_deref(),
                         renderer.as_mut(),
                         gpu.as_mut(),
                         &mut audio,
@@ -3022,6 +3077,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     lang_label: lang.label(),
                     music_pct: (settings.music_volume * 100.0).round() as u32,
                     sfx_pct: (settings.sfx_volume * 100.0).round() as u32,
+                    render_scale_pct: (active_render_scale * 100.0).round() as u32,
                     show_telemetry: settings.show_telemetry,
                 },
                 AppScreen::ZoneSelect { cursor, .. } => UiScreen::ZoneSelect {
@@ -3111,7 +3167,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     out_path.display(),
                     args.width,
                     args.height,
-                    args.render_scale,
+                    active_render_scale,
                     st.backend_tag,
                     st.draw_calls,
                     st.triangles,

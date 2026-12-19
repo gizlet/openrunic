@@ -237,6 +237,28 @@ impl CollisionWorld {
         &self.circles
     }
 
+    pub fn cell_size(&self) -> f32 {
+        self.cell_size
+    }
+
+    pub fn height_grid(&self) -> &HashMap<(i32, i32), Vec<f32>> {
+        &self.height_grid
+    }
+
+    pub fn wall_grid(&self) -> &HashMap<(i32, i32), Vec<(f32, f32)>> {
+        &self.wall_grid
+    }
+
+    /// Replace the sparse walkable height & vertical wall grids from a binary cache.
+    pub fn restore_grids(
+        &mut self,
+        height_grid: HashMap<(i32, i32), Vec<f32>>,
+        wall_grid: HashMap<(i32, i32), Vec<(f32, f32)>>,
+    ) {
+        self.height_grid = height_grid;
+        self.wall_grid = wall_grid;
+    }
+
     fn push_out_solids(&self, mut x: f32, mut z: f32, r: f32) -> (f32, f32) {
         for _ in 0..3 {
             let cx0 = self.cell(x - r);

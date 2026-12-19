@@ -61,6 +61,7 @@ pub struct UserSettings {
     pub lang: String, // "en" | "zh-CN"
     pub music_volume: f32,
     pub sfx_volume: f32,
+    pub render_scale: Option<f32>,
     pub show_telemetry: bool,
     pub last_slot: Option<usize>,
 }
@@ -71,6 +72,7 @@ impl Default for UserSettings {
             lang: "en".into(),
             music_volume: 0.35,
             sfx_volume: 0.55,
+            render_scale: None,
             show_telemetry: true,
             last_slot: None,
         }
@@ -342,6 +344,10 @@ impl UserSettings {
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(0.55)
                 .clamp(0.0, 1.0),
+            render_scale: map
+                .get("render_scale")
+                .and_then(|v| v.parse::<f32>().ok())
+                .map(|v| v.clamp(0.5, 1.0)),
             show_telemetry: map
                 .get("show_telemetry")
                 .map(|v| v != "false")
@@ -358,11 +364,16 @@ impl UserSettings {
             .last_slot
             .map(|s| s.to_string())
             .unwrap_or_else(|| "null".into());
+        let rscale = self
+            .render_scale
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "null".into());
         let json = format!(
-            "{{\n  \"lang\": {},\n  \"music_volume\": {:.2},\n  \"sfx_volume\": {:.2},\n  \"show_telemetry\": {},\n  \"last_slot\": {}\n}}\n",
+            "{{\n  \"lang\": {},\n  \"music_volume\": {:.2},\n  \"sfx_volume\": {:.2},\n  \"render_scale\": {},\n  \"show_telemetry\": {},\n  \"last_slot\": {}\n}}\n",
             json_str(&self.lang),
             self.music_volume,
             self.sfx_volume,
+            rscale,
             self.show_telemetry,
             last
         );
@@ -605,6 +616,7 @@ mod tests {
             lang: "zh-CN".into(),
             music_volume: 0.4,
             sfx_volume: 0.7,
+            render_scale: Some(0.85),
             show_telemetry: false,
             last_slot: Some(1),
         };

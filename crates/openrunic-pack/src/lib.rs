@@ -11,6 +11,7 @@ pub mod meshpack;
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use game_kit_pack::binio::{BinReader, BinWriter};
 use game_kit_pack::etc2::{encode_etc2_mipchain, EncodedEtc2Texture};
@@ -40,6 +41,8 @@ pub struct PackConfig {
     pub max_meshes: Option<usize>,
     /// Optional case-insensitive substring filter applied to texture and mesh VFS paths.
     pub filter: Option<String>,
+    /// Worker threads for parallel ETC2 encoding & QEM mesh optimization (`0` = auto).
+    pub jobs: usize,
 }
 
 impl Default for PackConfig {
@@ -50,6 +53,7 @@ impl Default for PackConfig {
             max_textures: None,
             max_meshes: None,
             filter: None,
+            jobs: 0,
         }
     }
 }
@@ -224,28 +228,76 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
         Some(limit) => &all_textures[..all_textures.len().min(limit)],
         None => &all_textures[..],
     };
+    let workers = if cfg.jobs == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 16)
+    } else {
+        cfg.jobs.clamp(1, 32)
+    };
+    const BATCH: usize = 64;
+
     let mut tex_writer = StreamingTexWriter::create(&out_dir.join("textures.ortex"))?;
-    for path in tex_paths {
-        let Ok(raw) = vfs.read(path) else {
-            stats.textures_failed += 1;
-            continue;
+    let tex_total = tex_paths.len();
+    let mut tex_done = 0usize;
+    let mut next_tex_log = 250usize;
+    for chunk in tex_paths.chunks(BATCH) {
+        let mut inputs: Vec<(&String, Option<Vec<u8>>)> = Vec::with_capacity(chunk.len());
+        for path in chunk {
+            inputs.push((path, vfs.read(path).ok()));
+        }
+        let encoded: Vec<Option<(u64, EncodedEtc2Texture)>> = if workers == 1 || inputs.len() < 4 {
+            inputs
+                .iter()
+                .map(|(path, raw)| encode_one_texture(path, raw.as_deref(), cfg.max_tex))
+                .collect()
+        } else {
+            let n = inputs.len();
+            let slots: Vec<std::sync::Mutex<Option<(u64, EncodedEtc2Texture)>>> =
+                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+            let cursor = AtomicUsize::new(0);
+            let inputs_ref = &inputs;
+            let slots_ref = &slots;
+            let cursor_ref = &cursor;
+            let max_tex = cfg.max_tex;
+            std::thread::scope(|s| {
+                for _ in 0..workers.min(n) {
+                    s.spawn(move || loop {
+                        let i = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let (path, ref raw) = inputs_ref[i];
+                        if let Some(res) = encode_one_texture(path, raw.as_deref(), max_tex) {
+                            if let Ok(mut g) = slots_ref[i].lock() {
+                                *g = Some(res);
+                            }
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|m| m.into_inner().ok().flatten())
+                .collect()
         };
-        let raw_len = raw.len() as u64;
-        match texture::decode_texture(&raw, path, cfg.max_tex) {
-            Ok(decoded) => {
-                let etc2 = encode_etc2_mipchain(
-                    &decoded.rgba,
-                    decoded.width,
-                    decoded.height,
-                    decoded.has_alpha,
-                );
+        for ((path, _), item) in inputs.into_iter().zip(encoded) {
+            if let Some((raw_len, etc2)) = item {
                 tex_writer.push(path, &etc2)?;
                 stats.textures_packed += 1;
                 stats.texture_bytes_in += raw_len;
-            }
-            Err(_) => {
+            } else {
                 stats.textures_failed += 1;
             }
+            tex_done += 1;
+        }
+        if tex_total > 100 && tex_done >= next_tex_log {
+            eprintln!(
+                "[pack] textures {tex_done}/{tex_total} ({} ok, {} failed)",
+                stats.textures_packed, stats.textures_failed
+            );
+            next_tex_log = tex_done + 250;
         }
     }
     stats.texture_bytes_out = tex_writer.finish()?;
@@ -260,25 +312,68 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
         None => &filtered_meshes[..],
     };
     let mut mesh_writer = meshpack::StreamingMeshWriter::create(&out_dir.join("meshes.ormsh"))?;
-    for path in mesh_paths {
-        let Ok(raw) = vfs.read(path) else {
-            stats.meshes_failed += 1;
-            continue;
+    let mesh_total = mesh_paths.len();
+    let mut mesh_done = 0usize;
+    let mut next_mesh_log = 250usize;
+    for chunk in mesh_paths.chunks(BATCH) {
+        let mut inputs: Vec<(&String, Option<Vec<u8>>)> = Vec::with_capacity(chunk.len());
+        for path in chunk {
+            inputs.push((path, vfs.read(path).ok()));
+        }
+        type OptMesh = (u64, OgreMesh, usize, usize);
+        let optimized: Vec<Option<OptMesh>> = if workers == 1 || inputs.len() < 4 {
+            inputs
+                .iter()
+                .map(|(_, raw)| optimize_one_mesh(raw.as_deref(), cfg.lod_ratio))
+                .collect()
+        } else {
+            let n = inputs.len();
+            let slots: Vec<std::sync::Mutex<Option<OptMesh>>> =
+                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+            let cursor = AtomicUsize::new(0);
+            let inputs_ref = &inputs;
+            let slots_ref = &slots;
+            let cursor_ref = &cursor;
+            let lod_ratio = cfg.lod_ratio;
+            std::thread::scope(|s| {
+                for _ in 0..workers.min(n) {
+                    s.spawn(move || loop {
+                        let i = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let (_, ref raw) = inputs_ref[i];
+                        if let Some(res) = optimize_one_mesh(raw.as_deref(), lod_ratio) {
+                            if let Ok(mut g) = slots_ref[i].lock() {
+                                *g = Some(res);
+                            }
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|m| m.into_inner().ok().flatten())
+                .collect()
         };
-        let raw_len = raw.len() as u64;
-        match ogre_mesh::parse_mesh(&raw) {
-            Ok(mut mesh) => {
-                mesh.compact_shared_vertices();
-                let (opt, in_tris, out_tris) = meshpack::optimize_mesh(&mesh, cfg.lod_ratio);
+        for ((path, _), item) in inputs.into_iter().zip(optimized) {
+            if let Some((raw_len, opt, in_tris, out_tris)) = item {
                 mesh_writer.push(path, &opt)?;
                 stats.meshes_packed += 1;
                 stats.mesh_bytes_in += raw_len;
                 stats.mesh_tris_in += in_tris;
                 stats.mesh_tris_out += out_tris;
-            }
-            Err(_) => {
+            } else {
                 stats.meshes_failed += 1;
             }
+            mesh_done += 1;
+        }
+        if mesh_total > 100 && mesh_done >= next_mesh_log {
+            eprintln!(
+                "[pack] meshes {mesh_done}/{mesh_total} ({} ok, {} failed)",
+                stats.meshes_packed, stats.meshes_failed
+            );
+            next_mesh_log = mesh_done + 250;
         }
     }
     stats.mesh_bytes_out = mesh_writer.finish()?;
@@ -338,6 +433,28 @@ pub fn pack_dataset(vfs: &Vfs, out_dir: &Path, cfg: &PackConfig) -> Result<PackS
     );
     fs::write(out_dir.join("pack.json"), json)?;
     Ok(stats)
+}
+
+fn encode_one_texture(
+    path: &str,
+    raw: Option<&[u8]>,
+    max_tex: u32,
+) -> Option<(u64, EncodedEtc2Texture)> {
+    let raw = raw?;
+    let decoded = texture::decode_texture(raw, path, max_tex).ok()?;
+    // Treat alpha >= 248 as opaque so DXT3/DXT5 textures without real transparency encode to
+    // half-size ETC2 RGB8 (4 bpp) instead of RGBA8 EAC (8 bpp).
+    let has_alpha = decoded.has_alpha && decoded.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 248);
+    let etc2 = encode_etc2_mipchain(&decoded.rgba, decoded.width, decoded.height, has_alpha);
+    Some((raw.len() as u64, etc2))
+}
+
+fn optimize_one_mesh(raw: Option<&[u8]>, lod_ratio: f32) -> Option<(u64, OgreMesh, usize, usize)> {
+    let raw = raw?;
+    let mut mesh = ogre_mesh::parse_mesh(raw).ok()?;
+    mesh.compact_shared_vertices();
+    let (opt, in_tris, out_tris) = meshpack::optimize_mesh(&mesh, lod_ratio);
+    Some((raw.len() as u64, opt, in_tris, out_tris))
 }
 
 /// Runtime reader for a pre-packed `.openrunic/` dataset.

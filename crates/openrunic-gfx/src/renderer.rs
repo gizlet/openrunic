@@ -155,6 +155,7 @@ struct CachedStaticDraw {
     has_scroll: bool,
     tex_has_alpha: bool,
     depth_write: bool,
+    vertex_colour: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -540,6 +541,18 @@ impl Renderer {
 
     pub fn missing_texture_count(&self) -> usize {
         self.missing_textures.len()
+    }
+
+    /// Update the 3D render resolution scale at runtime (`0.5..=1.0`), releasing the scaled
+    /// offscreen render target immediately when returning to native resolution (`>= 0.995`).
+    pub fn set_render_scale(&mut self, gpu: &mut GfxDevice, scale: f32) {
+        let clamped = scale.clamp(0.5, 1.0);
+        self.cfg.render_scale = clamped;
+        if clamped >= 0.995 {
+            if let Some(rt) = self.scene_rt.take() {
+                gpu.destroy_render_target(rt.rt);
+            }
+        }
     }
 
     /// Replace the active HUD/UI font atlas at runtime (e.g. when switching English ↔ Chinese).
@@ -1138,6 +1151,7 @@ impl Renderer {
             has_scroll,
             tex_has_alpha,
             depth_write: mat.depth_write,
+            vertex_colour: mat.vertex_colour,
         };
         self.material_draw_cache.insert(cache_key, entry);
         entry
@@ -1150,6 +1164,7 @@ impl Renderer {
         sub_idx: usize,
         verts: &[OgreVertex],
         indices: &[u32],
+        use_vcol: bool,
     ) -> Result<(BufferId, BufferId, IndexType, u32), String> {
         if let Some(Some(gm)) = self
             .entity_meshes
@@ -1159,7 +1174,7 @@ impl Renderer {
             gm.last_used = self.frame_index;
             return Ok((gm.vbo, gm.ibo, gm.index_type, gm.index_count));
         }
-        pack_world_verts(verts, &mut self.scratch_world_verts);
+        pack_world_verts(verts, use_vcol, &mut self.scratch_world_verts);
         let vbytes = slice_as_bytes(&self.scratch_world_verts);
         let vbo = gpu.create_buffer(&BufferDesc {
             kind: BufferKind::Vertex,
@@ -1220,8 +1235,9 @@ impl Renderer {
         sub_idx: usize,
         verts: &[OgreVertex],
         indices: &[u32],
+        use_vcol: bool,
     ) -> Result<(BufferId, BufferId, IndexType, u32), String> {
-        pack_world_verts(verts, &mut self.scratch_world_verts);
+        pack_world_verts(verts, use_vcol, &mut self.scratch_world_verts);
         let vbytes = slice_as_bytes(&self.scratch_world_verts);
         let use_u16 = verts.len() <= u16::MAX as usize;
         let k = (entity_id, sub_idx);
@@ -1518,6 +1534,9 @@ impl Renderer {
                 MaterialBucket::Opaque | MaterialBucket::AlphaTest
             ) {
                 (dist / 10.0).clamp(0.0, 255.0) as u8
+            } else if key.bucket == MaterialBucket::AlphaBlend {
+                // Coarse back-to-front ordering for overlapping translucent terrain/foliage skirts.
+                255 - (dist / 8.0).clamp(0.0, 255.0) as u8
             } else {
                 0
             };
@@ -1623,6 +1642,7 @@ impl Renderer {
                             si,
                             &skinned_clone,
                             &sm.indices,
+                            cached.vertex_colour,
                         );
                         self.scratch_skinned = skinned_clone;
                         res?
@@ -1633,10 +1653,18 @@ impl Renderer {
                             si,
                             bind,
                             &sm.indices,
+                            cached.vertex_colour,
                         )?
                     }
                 } else {
-                    self.ensure_static_entity_submesh(gpu, &ent.mesh_key, si, bind, &sm.indices)?
+                    self.ensure_static_entity_submesh(
+                        gpu,
+                        &ent.mesh_key,
+                        si,
+                        bind,
+                        &sm.indices,
+                        cached.vertex_colour,
+                    )?
                 };
                 let mut uniform = cached.uniform;
                 uniform.model = model.to_cols_array();
@@ -1699,6 +1727,7 @@ impl Renderer {
                                 si,
                                 bind,
                                 &sm.indices,
+                                cached.vertex_colour,
                             )?;
                             let mut uniform = cached.uniform;
                             uniform.model = att_model.to_cols_array();
@@ -2291,7 +2320,7 @@ fn pack_static_verts(src: &[StaticVertex], dst: &mut Vec<WorldVertex>) {
     }
 }
 
-fn pack_world_verts(src: &[OgreVertex], dst: &mut Vec<WorldVertex>) {
+fn pack_world_verts(src: &[OgreVertex], use_vcol: bool, dst: &mut Vec<WorldVertex>) {
     dst.clear();
     dst.reserve(src.len());
     for v in src {
@@ -2299,7 +2328,7 @@ fn pack_world_verts(src: &[OgreVertex], dst: &mut Vec<WorldVertex>) {
             pos: v.pos,
             normal: v.normal,
             uv: v.uv,
-            color: v.color,
+            color: if use_vcol { v.color } else { [255; 4] },
         });
     }
 }

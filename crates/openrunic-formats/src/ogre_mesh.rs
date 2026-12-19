@@ -163,6 +163,67 @@ impl OgreMesh {
             sm.use_shared_vertices = false;
         }
     }
+
+    /// Deduplicate identical local-space vertices within each non-skinned submesh so unindexed
+    /// OgreMax triangle-soup `.mesh` assets stay compact (~3x fewer vertices) without requiring
+    /// per-placement world-space welding during scene batching.
+    pub fn weld_static_vertices(&mut self) {
+        if self.skeletally_animated {
+            return;
+        }
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct LocalKey {
+            pos: [i32; 3],
+            norm: [i16; 3],
+            uv: [i32; 2],
+            color: [u8; 4],
+        }
+        for sm in &mut self.submeshes {
+            if sm.has_skinning
+                || sm.use_shared_vertices
+                || sm.vertices.len() < 4
+                || sm.indices.is_empty()
+                || sm.vertices.len() * 2 <= sm.indices.len()
+            {
+                continue;
+            }
+            let mut map: HashMap<LocalKey, u32> = HashMap::with_capacity(sm.vertices.len() / 2);
+            let mut out_verts: Vec<OgreVertex> = Vec::with_capacity(sm.vertices.len() / 2);
+            let mut out_idx: Vec<u32> = Vec::with_capacity(sm.indices.len());
+            for &raw_i in &sm.indices {
+                let Some(&v) = sm.vertices.get(raw_i as usize) else {
+                    continue;
+                };
+                let key = LocalKey {
+                    pos: [
+                        (v.pos[0] * 1000.0).round() as i32,
+                        (v.pos[1] * 1000.0).round() as i32,
+                        (v.pos[2] * 1000.0).round() as i32,
+                    ],
+                    norm: [
+                        (v.normal[0] * 127.0).round().clamp(-127.0, 127.0) as i16,
+                        (v.normal[1] * 127.0).round().clamp(-127.0, 127.0) as i16,
+                        (v.normal[2] * 127.0).round().clamp(-127.0, 127.0) as i16,
+                    ],
+                    uv: [
+                        (v.uv[0] * 2048.0).round() as i32,
+                        (v.uv[1] * 2048.0).round() as i32,
+                    ],
+                    color: v.color,
+                };
+                let ni = *map.entry(key).or_insert_with(|| {
+                    let id = out_verts.len() as u32;
+                    out_verts.push(v);
+                    id
+                });
+                out_idx.push(ni);
+            }
+            out_verts.shrink_to_fit();
+            out_idx.shrink_to_fit();
+            sm.vertices = out_verts;
+            sm.indices = out_idx;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

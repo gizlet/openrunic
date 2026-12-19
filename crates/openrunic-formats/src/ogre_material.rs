@@ -54,6 +54,11 @@ pub struct MaterialPass {
     pub diffuse: [f32; 4],
     pub emissive: [f32; 3],
     pub scroll_anim: [f32; 2],
+    /// True when the material explicitly reads per-vertex diffuse/ambient/emissive color
+    /// (`diffuse vertexcolour`, `track_vertex_colour_type`, etc.). In OGRE fixed-function
+    /// lighting, vertex color is otherwise ignored even if the mesh contains a `VES_DIFFUSE`
+    /// stream (which OgreMax frequently leaves as `[0, 0, 0, 0]`).
+    pub vertex_colour: bool,
 }
 
 impl Default for MaterialPass {
@@ -74,6 +79,7 @@ impl Default for MaterialPass {
             diffuse: [1.0; 4],
             emissive: [0.0; 3],
             scroll_anim: [0.0; 2],
+            vertex_colour: false,
         }
     }
 }
@@ -242,6 +248,9 @@ impl MaterialLibrary {
                 p.diffuse = dp.diffuse;
                 p.emissive = dp.emissive;
                 p.scroll_anim = dp.scroll_anim;
+                if dp.vertex_colour {
+                    p.vertex_colour = true;
+                }
                 resolved.pass = p;
                 resolved.has_explicit_pass = true;
             }
@@ -409,19 +418,31 @@ fn parse_material_body(
                 mat.pass.lighting = !tokens[1].eq_ignore_ascii_case("off");
             }
             (Scope::Pass, "ambient") => {
-                if let Some(c) = parse_color4(&tokens[1..]) {
+                if tokens.get(1).is_some_and(|t| is_vertex_colour_tok(t)) {
+                    mat.pass.vertex_colour = true;
+                    mat.pass.ambient = [1.0; 4];
+                } else if let Some(c) = parse_color4(&tokens[1..]) {
                     mat.pass.ambient = c;
                 }
             }
             (Scope::Pass, "diffuse") => {
-                if let Some(c) = parse_color4(&tokens[1..]) {
+                if tokens.get(1).is_some_and(|t| is_vertex_colour_tok(t)) {
+                    mat.pass.vertex_colour = true;
+                    mat.pass.diffuse = [1.0; 4];
+                } else if let Some(c) = parse_color4(&tokens[1..]) {
                     mat.pass.diffuse = c;
                 }
             }
             (Scope::Pass, "emissive") => {
-                if let Some(c) = parse_color4(&tokens[1..]) {
+                if tokens.get(1).is_some_and(|t| is_vertex_colour_tok(t)) {
+                    mat.pass.vertex_colour = true;
+                } else if let Some(c) = parse_color4(&tokens[1..]) {
                     mat.pass.emissive = [c[0], c[1], c[2]];
                 }
+            }
+            (Scope::Pass, "track_vertex_colour_type" | "track_vertex_color_type") => {
+                mat.pass.vertex_colour =
+                    tokens[1..].iter().any(|t| !t.eq_ignore_ascii_case("none"));
             }
             (Scope::TexUnit, "texture") if tokens.len() >= 2 => {
                 mat.pass.texture = Some(unquote(tokens[1]));
@@ -465,6 +486,10 @@ fn parse_addr(s: &str) -> AddressMode {
         "mirror" => AddressMode::Mirror,
         _ => AddressMode::Wrap,
     }
+}
+
+fn is_vertex_colour_tok(t: &str) -> bool {
+    t.eq_ignore_ascii_case("vertexcolour") || t.eq_ignore_ascii_case("vertexcolor")
 }
 
 fn parse_color4(tokens: &[&str]) -> Option<[f32; 4]> {
@@ -543,5 +568,55 @@ material HeroWarrior : BaseUnit
         assert_eq!(hero.pass.cull, CullHardware::None);
         assert_eq!(hero.pass.address_u, AddressMode::Clamp);
         assert_eq!(hero.pass.scroll_anim, [0.5, -0.25]);
+        assert!(!hero.pass.vertex_colour);
+
+        lib.parse_script(
+            r#"
+material TerrainBlend
+{
+    technique
+    {
+        pass
+        {
+            diffuse vertexcolour
+        }
+    }
+}
+material TrackExplicit
+{
+    technique
+    {
+        pass
+        {
+            track_vertex_colour_type diffuse
+        }
+    }
+}
+material TrackNone
+{
+    technique
+    {
+        pass
+        {
+            diffuse 0.588 0.588 0.588
+            track_vertex_colour_type none
+        }
+    }
+}
+"#,
+        );
+        assert!(
+            lib.resolve("terrainblend", None)
+                .unwrap()
+                .pass
+                .vertex_colour
+        );
+        assert!(
+            lib.resolve("trackexplicit", None)
+                .unwrap()
+                .pass
+                .vertex_colour
+        );
+        assert!(!lib.resolve("tracknone", None).unwrap().pass.vertex_colour);
     }
 }

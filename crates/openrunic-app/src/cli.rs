@@ -23,6 +23,7 @@ pub struct RunArgs {
     pub width: u32,
     pub height: u32,
     pub render_scale: f32,
+    pub render_scale_set: bool,
     pub max_tex: u32,
     pub compact_tex: bool,
     pub handheld: bool,
@@ -57,6 +58,7 @@ impl Default for RunArgs {
             width: 1280,
             height: 720,
             render_scale: 1.0,
+            render_scale_set: false,
             max_tex: 512,
             compact_tex: true,
             handheld: false,
@@ -102,6 +104,7 @@ pub struct PackArgs {
     pub max_textures: Option<usize>,
     pub max_meshes: Option<usize>,
     pub filter: Option<String>,
+    pub jobs: usize,
 }
 
 impl Default for PackArgs {
@@ -114,6 +117,7 @@ impl Default for PackArgs {
             max_textures: None,
             max_meshes: None,
             filter: None,
+            jobs: 0,
         }
     }
 }
@@ -125,7 +129,7 @@ USAGE:
   openrunic --demo-scene [OPTIONS]
   openrunic --data <DIR> [--layout <PATH> | --levelset <PATH> [--seed <N>] | --mesh <PATH> | --unit <PATH>] [OPTIONS]
   openrunic inspect --data <DIR> [--stats] [--audit] [--filter <SUBSTR>] [--list-layouts] [--list-meshes] [--list-units] [--dump-dat <PATH>] [--extract <PATH> --out <FILE>]
-  openrunic pack --input <DIR> --output <OUT> [--max-tex 256] [--lod-ratio 0.65] [--max-textures <N>] [--max-meshes <N>]
+  openrunic pack --input <DIR> --output <OUT> [--max-tex 256] [--lod-ratio 0.65] [--jobs <N>] [--filter <SUBSTR>] [--max-textures <N>] [--max-meshes <N>]
 
 RUN OPTIONS:
   --demo-scene            Launch built-in zero-asset procedural courtyard showcase
@@ -213,6 +217,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                     .parse::<f32>()
                     .map_err(|_| "invalid --render-scale")?
                     .clamp(0.5, 1.0);
+                out.render_scale_set = true;
             }
             "--max-tex" => {
                 out.max_tex = next_val(args, &mut i, "--max-tex")?
@@ -321,6 +326,11 @@ fn parse_pack(args: &[String]) -> Result<PackArgs, String> {
             }
             "--filter" => {
                 out.filter = Some(next_val(args, &mut i, "--filter")?.to_string());
+            }
+            "--jobs" | "-j" => {
+                out.jobs = next_val(args, &mut i, "--jobs")?
+                    .parse()
+                    .map_err(|_| "invalid --jobs")?;
             }
             other => return Err(format!("unknown pack argument: {other}")),
         }

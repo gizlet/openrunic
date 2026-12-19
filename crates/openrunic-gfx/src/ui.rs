@@ -127,6 +127,7 @@ pub enum UiScreen<'a> {
         lang_label: &'a str,
         music_pct: u32,
         sfx_pct: u32,
+        render_scale_pct: u32,
         show_telemetry: bool,
     },
     ZoneSelect {
@@ -287,6 +288,7 @@ pub fn build_ui_frame(
             lang_label,
             music_pct,
             sfx_pct,
+            render_scale_pct,
             show_telemetry,
         } => draw_options(
             batch,
@@ -299,6 +301,7 @@ pub fn build_ui_frame(
             lang_label,
             music_pct,
             sfx_pct,
+            render_scale_pct,
             show_telemetry,
         ),
         UiScreen::ZoneSelect { cursor, zones } => {
@@ -1232,13 +1235,14 @@ fn draw_options(
     lang_label: &str,
     music_pct: u32,
     sfx_pct: u32,
+    render_scale_pct: u32,
     show_telemetry: bool,
 ) {
     batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
     let cx = width * 0.5;
-    let pw = 290.0 * s;
-    let rh = 26.0 * s;
-    let rows_count = 5usize;
+    let pw = 296.0 * s;
+    let rh = 25.0 * s;
+    let rows_count = 6usize;
     let ph = rows_count as f32 * rh + 48.0 * s;
     let px = cx - pw * 0.5;
     let py = (height - ph) * 0.5 - 6.0 * s;
@@ -1255,15 +1259,17 @@ fn draw_options(
     );
     let mus = format!("{music_pct}%");
     let sfx = format!("{sfx_pct}%");
+    let rscale = format!("{render_scale_pct}%");
     let tel = if show_telemetry {
         tr(zh, "On", "开启")
     } else {
         tr(zh, "Off", "关闭")
     };
-    let rows: [(&str, &str); 5] = [
+    let rows: [(&str, &str); 6] = [
         (tr(zh, "Language", "语言"), lang_label),
         (tr(zh, "Music Volume", "音乐音量"), &mus),
         (tr(zh, "SFX Volume", "音效音量"), &sfx),
+        (tr(zh, "3D Render Scale", "3D 渲染比例"), &rscale),
         (tr(zh, "FPS / VRAM Badge", "性能角标"), tel),
         (tr(zh, "Back", "返回"), ""),
     ];
@@ -2310,6 +2316,7 @@ mod tests {
                 lang_label: "English",
                 music_pct: 35,
                 sfx_pct: 55,
+                render_scale_pct: 75,
                 show_telemetry: true,
             },
             UiScreen::ZoneSelect {
