@@ -43,6 +43,7 @@ pub enum ReplayKey {
     Skill2,
     TabL,
     TabR,
+    Portal,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +106,7 @@ pub struct ReplaySnapshot<'a> {
     pub stash_gold: u32,
     pub has_save: bool,
     pub has_pet: bool,
+    pub has_portal: bool,
     pub interact_prompt: Option<&'a str>,
     pub active_quests: &'a [String],
     pub completed_quests: &'a [String],
@@ -153,6 +155,7 @@ impl ReplayRunner {
                         Some("skill2" | "4") => ReplayKey::Skill2,
                         Some("tab_l" | "l1") => ReplayKey::TabL,
                         Some("tab_r" | "r1") => ReplayKey::TabR,
+                        Some("portal" | "tp" | "t") => ReplayKey::Portal,
                         _ => return Err(format!("replay line {ln}: unknown key")),
                     };
                     cmds.push(ReplayCmd::Press(k));
@@ -283,6 +286,8 @@ impl ReplayRunner {
             snap.has_save == (v.trim() == "true")
         } else if let Some(v) = expr.strip_prefix("pet=") {
             snap.has_pet == (v.trim() == "true")
+        } else if let Some(v) = expr.strip_prefix("has_portal=") {
+            snap.has_portal == (v.trim() == "true")
         } else if let Some(v) = expr.strip_prefix("min_dist=") {
             let need: f32 = v.trim().parse().unwrap_or(0.0);
             let sp = self.start_pos.unwrap_or(snap.pos);

@@ -18,7 +18,7 @@ use game_kit_host::sdl::{
     SdlEvent, SdlWindow, WindowConfig, SCANCODE_1, SCANCODE_2, SCANCODE_3, SCANCODE_4, SCANCODE_A,
     SCANCODE_BACKSPACE, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_ESCAPE, SCANCODE_F,
     SCANCODE_I, SCANCODE_K, SCANCODE_LEFT, SCANCODE_Q, SCANCODE_RETURN, SCANCODE_RIGHT, SCANCODE_S,
-    SCANCODE_SPACE, SCANCODE_TAB, SCANCODE_UP, SCANCODE_W, SCANCODE_Y,
+    SCANCODE_SPACE, SCANCODE_T, SCANCODE_TAB, SCANCODE_UP, SCANCODE_W, SCANCODE_Y,
 };
 use openrunic_formats::dat::{self, HashDict};
 use openrunic_formats::l10n::{Language, StringTable};
@@ -28,7 +28,7 @@ use openrunic_formats::math::Vec3;
 use openrunic_formats::ogre_material::MaterialLibrary;
 use openrunic_formats::ogre_mesh;
 use openrunic_formats::ogre_skeleton;
-use openrunic_formats::rpg_data::ItemDatabase;
+use openrunic_formats::rpg_data::{ItemDatabase, ItemSlotTag};
 use openrunic_formats::sound_bank::SoundBank;
 use openrunic_formats::texture;
 use openrunic_formats::vfs::{resolve_game_root, Vfs};
@@ -43,8 +43,9 @@ use openrunic_world::entity::{EntityKind, EntityState, Faction, PetState};
 use openrunic_world::gameplay::{SimEvent, SimInput};
 use openrunic_world::quest::{TUT_COMBAT, TUT_INTERACT, TUT_MENU, TUT_MOVE};
 use openrunic_world::{
-    pick_loot_slot_tag, roll_loot_item, roll_random_affix, GameWorld, ItemInstance, ItemKind,
-    MonsterTier, PlayerInventory, PlayerProfile, Rarity, SkillBook, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
+    pick_loot_slot_tag, roll_gamble_item, roll_loot_item, roll_random_affix, upgrade_gem_tier,
+    GameWorld, ItemInstance, ItemKind, MonsterTier, PlayerInventory, PlayerProfile, Rarity,
+    SkillBook, TownPortal, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
 };
 
 use crate::cli::{parse_args, Command, InspectArgs, PackArgs, RunArgs, USAGE};
@@ -596,6 +597,7 @@ fn warp_to_layout(
     let prev_inventory = world.inventory.clone();
     let prev_skills = world.skills.clone();
     let prev_quests = world.quests.clone();
+    let prev_tp_return = world.town_portal_return.clone();
     let prev_vitals = world
         .player()
         .map(|p| (p.hp, p.max_hp, p.mp, p.max_mp, p.damage));
@@ -638,6 +640,7 @@ fn warp_to_layout(
         next_world.inventory = prev_inventory;
         next_world.skills = prev_skills;
         next_world.quests = prev_quests;
+        next_world.town_portal_return = prev_tp_return;
         next_world.quests.pending_tutorial = None;
         loader::recompute_world_stats(&mut next_world);
         loader::sync_player_equipment_visuals(v, pack, &mut next_world);
@@ -1090,8 +1093,137 @@ fn loading_art_for(layout_path: &str) -> usize {
 enum DialogAction {
     Shop,
     Enchant,
+    Gamble,
+    Transmute,
+    Respec,
     Stash,
     Close,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GambleSlot {
+    tag: ItemSlotTag,
+    name_en: &'static str,
+    name_zh: &'static str,
+    price_mul: u32,
+}
+
+const GAMBLE_SLOTS: [GambleSlot; 6] = [
+    GambleSlot {
+        tag: ItemSlotTag::MainHand,
+        name_en: "Mystery Weapon ???",
+        name_zh: "神秘武器 ???",
+        price_mul: 22,
+    },
+    GambleSlot {
+        tag: ItemSlotTag::OffHand,
+        name_en: "Mystery Offhand ???",
+        name_zh: "神秘副手 ???",
+        price_mul: 19,
+    },
+    GambleSlot {
+        tag: ItemSlotTag::Helm,
+        name_en: "Mystery Helm ???",
+        name_zh: "神秘头盔 ???",
+        price_mul: 18,
+    },
+    GambleSlot {
+        tag: ItemSlotTag::Chest,
+        name_en: "Mystery Armor ???",
+        name_zh: "神秘胸甲 ???",
+        price_mul: 20,
+    },
+    GambleSlot {
+        tag: ItemSlotTag::Ring,
+        name_en: "Mystery Ring ???",
+        name_zh: "神秘戒指 ???",
+        price_mul: 16,
+    },
+    GambleSlot {
+        tag: ItemSlotTag::Amulet,
+        name_en: "Mystery Amulet ???",
+        name_zh: "神秘护符 ???",
+        price_mul: 17,
+    },
+];
+
+fn gamble_price(level: u32, slot: GambleSlot) -> u32 {
+    35 + level.max(1) * slot.price_mul
+}
+
+/// Spawn a glowing bidirectional Town Portal right in front of the player in non-town zones.
+fn cast_town_portal(world: &mut GameWorld, zh: bool, toast: &mut Option<(String, f32)>) -> bool {
+    let in_town = world
+        .scene
+        .source_path
+        .to_ascii_lowercase()
+        .contains("town");
+    if in_town {
+        *toast = Some((
+            if zh {
+                if world.town_portal.is_some() {
+                    "已在城镇，靠近蓝色传送门即可返回原处".into()
+                } else {
+                    "已在城镇中，无需开启回城传送门".into()
+                }
+            } else if world.town_portal.is_some() {
+                "Already in town — use the blue portal to return".into()
+            } else {
+                "Already in town".into()
+            },
+            2.0,
+        ));
+        return false;
+    }
+    if world.inventory.tp_scrolls == 0 {
+        *toast = Some((
+            if zh {
+                "回城卷轴不足（可在商店购买）".into()
+            } else {
+                "No Town Portal Scrolls left (buy at Merchant)".into()
+            },
+            2.0,
+        ));
+        return false;
+    }
+    let Some((ppos, yaw)) = world.player().map(|p| (p.transform.position, p.facing_yaw)) else {
+        return false;
+    };
+    world.inventory.tp_scrolls -= 1;
+    let fwd = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+    let px = ppos.x + fwd.x * 1.9;
+    let pz = ppos.z + fwd.z * 1.9;
+    let gy = world.collision.sample_ground_y_near(px, pz, ppos.y);
+    let portal_pos = Vec3::new(px, gy, pz);
+    world.town_portal = Some(TownPortal {
+        pos: portal_pos,
+        dest_layout: loader::TOWN_ACT1_LAYOUT.to_string(),
+        dest_pos: None,
+        label_en: "Town Portal: Estherian Enclave".into(),
+        label_zh: "回城传送门：埃斯特里安飞地".into(),
+    });
+    world.town_portal_return = Some((world.scene.source_path.clone(), ppos));
+    world.particles.spawn_burst(
+        portal_pos + Vec3::new(0.0, 1.0, 0.0),
+        18,
+        [0.32, 0.88, 1.0, 0.96],
+        3.2,
+    );
+    *toast = Some((
+        if zh {
+            format!(
+                "已开启回城传送门！按 [A/F] 进入（剩余 {} 张卷轴）",
+                world.inventory.tp_scrolls
+            )
+        } else {
+            format!(
+                "Town Portal opened! Press [A/F] to enter ({} left)",
+                world.inventory.tp_scrolls
+            )
+        },
+        2.4,
+    ));
+    true
 }
 
 fn generate_shop_stock(
@@ -1124,33 +1256,61 @@ fn enchant_cost(it: &ItemInstance) -> u32 {
 fn build_dialog_options(speaker: &str, in_town: bool, zh: bool) -> Vec<(DialogAction, String)> {
     let lc = speaker.to_ascii_lowercase();
     let mut opts = Vec::new();
+    let is_gambler = lc.contains("gambler") || lc.contains("basko");
+    let is_transmuter = lc.contains("transmut") || lc.contains("stoker");
+    let is_respec = lc.contains("respec") || lc.contains("mystic");
+    let is_ench = lc.contains("enchanter") || lc.contains("borris") || lc.contains("alchemist");
     let is_shop = lc.contains("merchant")
         || lc.contains("vendor")
         || lc.contains("quartermaster")
         || lc.contains("trader")
         || lc.contains("smith");
-    let is_ench = lc.contains("enchanter") || lc.contains("borris") || lc.contains("alchemist");
-    if is_shop || (in_town && !is_ench) {
+    if is_gambler {
+        opts.push((
+            DialogAction::Gamble,
+            if zh { "神秘赌博" } else { "Gamble" }.into(),
+        ));
         opts.push((
             DialogAction::Shop,
             if zh { "交易商店" } else { "Shop" }.into(),
         ));
-    }
-    if is_ench || in_town {
+    } else if is_transmuter {
+        opts.push((
+            DialogAction::Transmute,
+            if zh { "融合合成" } else { "Transmute" }.into(),
+        ));
         opts.push((
             DialogAction::Enchant,
             if zh { "装备附魔" } else { "Enchant" }.into(),
         ));
+    } else if is_respec {
+        opts.push((
+            DialogAction::Respec,
+            if zh { "重置技能" } else { "Respec" }.into(),
+        ));
+    } else if is_ench {
+        opts.push((
+            DialogAction::Enchant,
+            if zh { "装备附魔" } else { "Enchant" }.into(),
+        ));
+        opts.push((
+            DialogAction::Transmute,
+            if zh { "融合合成" } else { "Transmute" }.into(),
+        ));
+    } else if is_shop || in_town {
+        opts.push((
+            DialogAction::Shop,
+            if zh { "交易商店" } else { "Shop" }.into(),
+        ));
+        opts.push((
+            DialogAction::Gamble,
+            if zh { "神秘赌博" } else { "Gamble" }.into(),
+        ));
     }
-    if in_town {
+    if in_town && !is_respec {
         opts.push((
             DialogAction::Stash,
-            if zh {
-                "共享储物箱"
-            } else {
-                "Shared Stash"
-            }
-            .into(),
+            if zh { "储物箱" } else { "Stash" }.into(),
         ));
     }
     opts.push((
@@ -1233,6 +1393,16 @@ enum AppScreen {
     Enchant {
         cursor: usize,
     },
+    Gamble {
+        cursor: usize,
+        roll_count: u64,
+    },
+    Transmute {
+        cursor: usize,
+    },
+    Respec {
+        cursor: usize,
+    },
     SharedStash {
         tab: usize,
         cursor: usize,
@@ -1262,6 +1432,9 @@ impl AppScreen {
             Self::NpcDialog { .. } => "dialog",
             Self::Shop { .. } => "shop",
             Self::Enchant { .. } => "enchant",
+            Self::Gamble { .. } => "gamble",
+            Self::Transmute { .. } => "transmute",
+            Self::Respec { .. } => "respec",
             Self::SharedStash { .. } => "stash",
             Self::Death { .. } => "death",
         }
@@ -1293,6 +1466,7 @@ enum PauseAction {
     Save,
     Bag,
     Skills,
+    TownPortal,
     SendPet,
     Zones,
     Options,
@@ -1313,6 +1487,7 @@ struct NavInput {
     pause: bool,
     bag: bool,
     skills: bool,
+    portal: bool,
     delete: bool,
     tab_l: bool,
     tab_r: bool,
@@ -1329,6 +1504,12 @@ fn npc_greeting(speaker: &str, zh: bool) -> String {
             "精钢与灰烬锻造的好货！把你在隘口找到的战利品都带回来吧。"
         } else if lower.contains("guard") || lower.contains("vanquisher") {
             "紧跟石板路，小心峭壁。前方有腐化的风暴熊人阻拦通往飞地的道路。"
+        } else if lower.contains("gambler") || lower.contains("basko") {
+            "来试试手气吧，旅人！盒子里兴许藏着暗金神兵！"
+        } else if lower.contains("transmut") || lower.contains("stoker") {
+            "三颗宝石融为更强灰烬，三件装备重铸极品神装！"
+        } else if lower.contains("respec") || lower.contains("mystic") {
+            "想要另辟蹊径？我可以帮你洗去旧技，重塑天赋！"
         } else if lower.contains("enchanter") || lower.contains("syl") || lower.contains("alchemist") {
             "古老的石碑中涌动着强烈的灰烬之力，面对敌群时请善用法力。"
         } else {
@@ -1342,6 +1523,12 @@ fn npc_greeting(speaker: &str, zh: bool) -> String {
         "Fine steel and ember-forged wares! Bring back whatever spoils you uncover in the pass."
     } else if lower.contains("guard") || lower.contains("vanquisher") {
         "Stay on the flagstones and watch the cliffs. Corrupted Sturmbeorn block the road to the Enclave."
+    } else if lower.contains("gambler") || lower.contains("basko") {
+        "Feeling lucky, traveler? Step right up — Uniques hide inside my mystery coffers!"
+    } else if lower.contains("transmut") || lower.contains("stoker") {
+        "Bring me three Ember gems or three pieces of gear, and I shall fuse them into greater power!"
+    } else if lower.contains("respec") || lower.contains("mystic") {
+        "Seeking a new discipline? I can unwind your learned skills and restore every spent point."
     } else if lower.contains("enchanter") || lower.contains("syl") || lower.contains("alchemist") {
         "Ember flows strongly through these ancient stones. Use your mana wisely when facing packs."
     } else {
@@ -1546,6 +1733,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             stock: Vec::new(),
         },
         Some("enchant") => AppScreen::Enchant { cursor: 0 },
+        Some("gamble") => AppScreen::Gamble {
+            cursor: 0,
+            roll_count: 0,
+        },
+        Some("transmute") => AppScreen::Transmute { cursor: 0 },
+        Some("respec") => AppScreen::Respec { cursor: 0 },
         Some("stash") => AppScreen::SharedStash { tab: 0, cursor: 0 },
         Some("death") => AppScreen::Death {
             cursor: 0,
@@ -1728,6 +1921,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     let mut toast: Option<(String, f32)> = None;
     let mut prev_stick_dir: (i8, i8) = (0, 0);
     let mut tip_counter = 0usize;
+    let mut pending_portal_dest_pos: Option<Vec3> = None;
 
     let max_frames = args
         .frames
@@ -1804,6 +1998,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             nav.bag = true;
                         } else if scancode == SCANCODE_K {
                             nav.skills = true;
+                        } else if scancode == SCANCODE_T && is_playing {
+                            nav.portal = true;
                         } else if scancode == SCANCODE_UP || scancode == SCANCODE_W {
                             nav.up = true;
                         } else if scancode == SCANCODE_DOWN || scancode == SCANCODE_S {
@@ -2031,6 +2227,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     stash_gold: stash.gold,
                     has_save: !slots.is_empty(),
                     has_pet: world.pet().is_some(),
+                    has_portal: world.town_portal.is_some(),
                     interact_prompt: pre_prompt.as_deref(),
                     active_quests: &active_ids,
                     completed_quests: &world.quests.completed,
@@ -2102,6 +2299,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     ReplayKey::Skill2 => sim_in.cast_skill = Some(1),
                     ReplayKey::TabL => nav.tab_l = true,
                     ReplayKey::TabR => nav.tab_r = true,
+                    ReplayKey::Portal => nav.portal = true,
                 }
             }
             if is_playing {
@@ -2165,6 +2363,26 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             PauseAction::Skills,
             strings.tr("Skill Tree", "技能树").to_string(),
         ));
+        let in_town_now = world
+            .scene
+            .source_path
+            .to_ascii_lowercase()
+            .contains("town");
+        if !in_town_now
+            && world.inventory.tp_scrolls > 0
+            && vfs
+                .as_ref()
+                .is_some_and(|v| v.exists(loader::TOWN_ACT1_LAYOUT))
+        {
+            pause_actions.push((
+                PauseAction::TownPortal,
+                if zh {
+                    format!("开启回城传送门 ({})", world.inventory.tp_scrolls)
+                } else {
+                    format!("Open Town Portal ({})", world.inventory.tp_scrolls)
+                },
+            ));
+        }
         let junk_count = world
             .inventory
             .bag
@@ -2247,6 +2465,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         tree_idx: 0,
                         cursor: 0,
                     });
+                } else if nav.portal && cast_town_portal(&mut world, zh, &mut toast) {
+                    play_click(&mut audio, vfs.as_ref());
                 }
             }
             AppScreen::MainMenu { cursor } => {
@@ -2792,6 +3012,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     cursor: 0,
                                 });
                             }
+                            PauseAction::TownPortal => {
+                                if cast_town_portal(&mut world, zh, &mut toast) {
+                                    play_click(&mut audio, vfs.as_ref());
+                                }
+                                next_screen = Some(AppScreen::Playing);
+                            }
                             PauseAction::SendPet => {
                                 let mut kept = Vec::new();
                                 let mut sold_gold = 0u32;
@@ -2986,6 +3212,17 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             .as_ref()
                             .is_some_and(|v| v.exists(loader::TOWN_ACT1_LAYOUT))
                     {
+                        let in_town = world
+                            .scene
+                            .source_path
+                            .to_ascii_lowercase()
+                            .contains("town");
+                        if !in_town {
+                            if let Some(ppos) = world.player().map(|p| p.transform.position) {
+                                world.town_portal_return =
+                                    Some((world.scene.source_path.clone(), ppos));
+                            }
+                        }
                         world.inventory.tp_scrolls -= 1;
                         play_click(&mut audio, vfs.as_ref());
                         let lp = loader::TOWN_ACT1_LAYOUT.to_string();
@@ -3147,6 +3384,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             stock: generate_shop_stock(&mut world, &mut item_db, vfs.as_ref()),
                         },
                         DialogAction::Enchant => AppScreen::Enchant { cursor: 0 },
+                        DialogAction::Gamble => AppScreen::Gamble {
+                            cursor: 0,
+                            roll_count: 0,
+                        },
+                        DialogAction::Transmute => AppScreen::Transmute { cursor: 0 },
+                        DialogAction::Respec => AppScreen::Respec { cursor: 0 },
                         DialogAction::Stash => AppScreen::SharedStash { tab: 0, cursor: 0 },
                         DialogAction::Close => AppScreen::Playing,
                     });
@@ -3382,6 +3625,323 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 }
                             }
                         }
+                    }
+                }
+                if nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
+            AppScreen::Gamble { cursor, roll_count } => {
+                let n = GAMBLE_SLOTS.len();
+                if *cursor >= n {
+                    *cursor = 0;
+                }
+                if nav.up {
+                    *cursor = (*cursor + n - 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.down {
+                    *cursor = (*cursor + 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.confirm {
+                    let gslot = GAMBLE_SLOTS[*cursor];
+                    let price = gamble_price(world.profile.level, gslot);
+                    if world.profile.gold < price {
+                        toast = Some((
+                            if zh {
+                                "金币不足".into()
+                            } else {
+                                "Not enough gold".into()
+                            },
+                            1.8,
+                        ));
+                    } else if world.inventory.bag.len() >= MAX_BAG_SLOTS {
+                        toast = Some((
+                            if zh {
+                                "背包已满".into()
+                            } else {
+                                "Bag is full".into()
+                            },
+                            1.8,
+                        ));
+                    } else {
+                        world.profile.gold -= price;
+                        *roll_count = roll_count.wrapping_add(1);
+                        let seed = world.profile.world_seed
+                            ^ roll_count.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            ^ ((*cursor as u64 + 1) * 0xbf58_476d_1ce4_e5b9)
+                            ^ (world.profile.gold as u64);
+                        let tpl = match (item_db.as_mut(), vfs.as_ref()) {
+                            (Some(db), Some(v)) => db.pick_slot(v, gslot.tag, seed),
+                            _ => None,
+                        };
+                        let uid = world.inventory.alloc_uid();
+                        let rolled = roll_gamble_item(
+                            world.profile.level,
+                            seed,
+                            gslot.tag,
+                            tpl.as_ref(),
+                            uid,
+                        );
+                        let r_lbl = rolled.rarity.label(zh);
+                        let nm = rolled.name.clone();
+                        world.inventory.add_to_bag(rolled);
+                        need_save = true;
+                        play_click(&mut audio, vfs.as_ref());
+                        toast = Some((
+                            if zh {
+                                format!("获得 [{r_lbl}] {nm}！")
+                            } else {
+                                format!("Won [{r_lbl}] {nm}!")
+                            },
+                            2.4,
+                        ));
+                    }
+                }
+                if nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
+            AppScreen::Transmute { cursor } => {
+                let n = 3usize;
+                if *cursor >= n {
+                    *cursor = 0;
+                }
+                if nav.up {
+                    *cursor = (*cursor + n - 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.down {
+                    *cursor = (*cursor + 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.confirm {
+                    match *cursor {
+                        0 => {
+                            let gem_indices: Vec<usize> = world
+                                .inventory
+                                .bag
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, it)| matches!(it.kind, ItemKind::Gem { .. }))
+                                .map(|(i, _)| i)
+                                .take(3)
+                                .collect();
+                            if gem_indices.len() < 3 {
+                                toast = Some((
+                                    if zh {
+                                        "需要背包中至少 3 颗灰烬宝石".into()
+                                    } else {
+                                        "Need 3 Ember Gems in bag".into()
+                                    },
+                                    1.8,
+                                ));
+                            } else if world.profile.gold < 30 {
+                                toast = Some((
+                                    if zh {
+                                        "金币不足（需要 30G）".into()
+                                    } else {
+                                        "Need 30G to transmute".into()
+                                    },
+                                    1.8,
+                                ));
+                            } else {
+                                let mut taken = Vec::with_capacity(3);
+                                for &idx in gem_indices.iter().rev() {
+                                    taken.push(world.inventory.bag.remove(idx));
+                                }
+                                let uid = world.inventory.alloc_uid();
+                                let seed = world.profile.world_seed ^ uid.wrapping_mul(1337);
+                                if let Some(upgraded) = upgrade_gem_tier(&taken, seed, uid) {
+                                    world.profile.gold -= 30;
+                                    let nm = upgraded.name.clone();
+                                    world.inventory.add_to_bag(upgraded);
+                                    need_save = true;
+                                    play_click(&mut audio, vfs.as_ref());
+                                    toast = Some((
+                                        if zh {
+                                            format!("合成成功：{nm}！")
+                                        } else {
+                                            format!("Transmuted: {nm}!")
+                                        },
+                                        2.2,
+                                    ));
+                                } else {
+                                    for g in taken {
+                                        world.inventory.add_to_bag(g);
+                                    }
+                                }
+                            }
+                        }
+                        1 => {
+                            let gear_indices: Vec<usize> = world
+                                .inventory
+                                .bag
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, it)| {
+                                    matches!(it.kind, ItemKind::Equipment(_))
+                                        && it.rarity >= Rarity::Magic
+                                })
+                                .map(|(i, _)| i)
+                                .take(3)
+                                .collect();
+                            if gear_indices.len() < 3 {
+                                toast = Some((
+                                    if zh {
+                                        "需要背包中至少 3 件附魔/稀有装备".into()
+                                    } else {
+                                        "Need 3 Magic/Rare items in bag".into()
+                                    },
+                                    1.8,
+                                ));
+                            } else if world.profile.gold < 60 {
+                                toast = Some((
+                                    if zh {
+                                        "金币不足（需要 60G）".into()
+                                    } else {
+                                        "Need 60G to reforge".into()
+                                    },
+                                    1.8,
+                                ));
+                            } else {
+                                let mut avg_lvl = world.profile.level.max(1);
+                                for &idx in gear_indices.iter().rev() {
+                                    let rem = world.inventory.bag.remove(idx);
+                                    avg_lvl = avg_lvl.max(rem.level);
+                                }
+                                world.profile.gold -= 60;
+                                let uid = world.inventory.alloc_uid();
+                                let seed = world.profile.world_seed ^ uid.wrapping_mul(0x9e37_79b9);
+                                let tag = pick_loot_slot_tag(seed);
+                                let tpl = match (item_db.as_mut(), vfs.as_ref()) {
+                                    (Some(db), Some(v)) => db.pick_slot(v, tag, seed),
+                                    _ => None,
+                                };
+                                let mut forged = roll_loot_item(
+                                    avg_lvl + 1,
+                                    seed ^ 0xface,
+                                    160,
+                                    tag,
+                                    tpl.as_ref(),
+                                );
+                                if forged.rarity < Rarity::Rare {
+                                    forged.rarity = Rarity::Rare;
+                                }
+                                forged.identified = true;
+                                forged.uid = uid;
+                                let r_lbl = forged.rarity.label(zh);
+                                let nm = forged.name.clone();
+                                world.inventory.add_to_bag(forged);
+                                need_save = true;
+                                play_click(&mut audio, vfs.as_ref());
+                                toast = Some((
+                                    if zh {
+                                        format!("重铸成功：[{r_lbl}] {nm}！")
+                                    } else {
+                                        format!("Reforged [{r_lbl}] {nm}!")
+                                    },
+                                    2.4,
+                                ));
+                            }
+                        }
+                        _ => {
+                            if world.profile.potions_hp < 2 || world.profile.potions_mp < 2 {
+                                toast = Some((
+                                    if zh {
+                                        "需要至少 2 瓶生命药水 + 2 瓶法力药水".into()
+                                    } else {
+                                        "Need 2 HP + 2 MP Potions".into()
+                                    },
+                                    1.8,
+                                ));
+                            } else if world.profile.gold < 20 {
+                                toast = Some((
+                                    if zh {
+                                        "金币不足（需要 20G）".into()
+                                    } else {
+                                        "Need 20G to distill".into()
+                                    },
+                                    1.8,
+                                ));
+                            } else {
+                                world.profile.potions_hp -= 2;
+                                world.profile.potions_mp -= 2;
+                                world.profile.gold -= 20;
+                                world.inventory.tp_scrolls += 2;
+                                world.inventory.id_scrolls += 2;
+                                need_save = true;
+                                play_click(&mut audio, vfs.as_ref());
+                                toast = Some((
+                                    if zh {
+                                        "提炼成功：+2 回城卷轴，+2 鉴定卷轴！".into()
+                                    } else {
+                                        "Distilled +2 Portal Scrolls & +2 ID Scrolls!".into()
+                                    },
+                                    2.2,
+                                ));
+                            }
+                        }
+                    }
+                }
+                if nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
+            AppScreen::Respec { cursor } => {
+                let n = 2usize;
+                if *cursor >= n {
+                    *cursor = 0;
+                }
+                if nav.up || nav.down {
+                    *cursor = (*cursor + 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.confirm {
+                    if *cursor == 0 {
+                        let pts = world.skills.respec_refundable_points();
+                        let cost = world.skills.respec_cost(world.profile.level);
+                        if pts == 0 {
+                            toast = Some((
+                                if zh {
+                                    "当前没有可重置的已分配技能点".into()
+                                } else {
+                                    "No spent skill points to refund".into()
+                                },
+                                1.8,
+                            ));
+                        } else if world.profile.gold < cost {
+                            toast = Some((
+                                if zh {
+                                    format!("金币不足（需要 {cost}G）")
+                                } else {
+                                    format!("Not enough gold (need {cost}G)")
+                                },
+                                1.8,
+                            ));
+                        } else {
+                            world.profile.gold -= cost;
+                            let refunded = world.skills.respec();
+                            loader::recompute_world_stats(&mut world);
+                            need_save = true;
+                            play_click(&mut audio, vfs.as_ref());
+                            toast = Some((
+                                if zh {
+                                    format!("技能重置完成！已返还 {refunded} 点技能点")
+                                } else {
+                                    format!("Skills reset! Refunded {refunded} skill point(s)")
+                                },
+                                2.4,
+                            ));
+                            next_screen = Some(AppScreen::Playing);
+                        }
+                    } else {
+                        play_click(&mut audio, vfs.as_ref());
+                        next_screen = Some(AppScreen::Playing);
                     }
                 }
                 if nav.cancel || nav.pause {
@@ -3763,12 +4323,57 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                     if lower.contains("act1_town") {
                         advance_quest(&mut world, "enter_town", 1, zh, &mut toast);
+                        // Spawn a glowing bidirectional return portal beside town spawn if the
+                        // hero arrived from a field/dungeon Town Portal.
+                        if let Some((ref ret_layout, ret_pos)) = world.town_portal_return.clone() {
+                            if let Some(ppos) = world.player().map(|p| p.transform.position) {
+                                let px = ppos.x - 1.8;
+                                let pz = ppos.z + 1.8;
+                                let gy = world.collision.sample_ground_y_near(px, pz, ppos.y);
+                                world.town_portal = Some(TownPortal {
+                                    pos: Vec3::new(px, gy, pz),
+                                    dest_layout: ret_layout.clone(),
+                                    dest_pos: Some(ret_pos),
+                                    label_en: format!(
+                                        "Return: {}",
+                                        loader::zone_display_name(ret_layout, false)
+                                    ),
+                                    label_zh: format!(
+                                        "返回：{}",
+                                        loader::zone_display_name(ret_layout, true)
+                                    ),
+                                });
+                            }
+                        }
                     } else if lower.contains("pass2") {
                         advance_quest(&mut world, "visit_pass2", 1, zh, &mut toast);
                     } else if lower.contains("pass3") || lower.contains("crow") {
                         advance_quest(&mut world, "visit_pass3", 1, zh, &mut toast);
                     } else if lower.contains("esthshrine") || lower.contains("wellspring") {
                         advance_quest(&mut world, "visit_wellspring", 1, zh, &mut toast);
+                    }
+                    if let Some(ret_pos) = pending_portal_dest_pos.take() {
+                        let gy = world
+                            .collision
+                            .sample_ground_y_near(ret_pos.x, ret_pos.z, ret_pos.y);
+                        let snapped = Vec3::new(ret_pos.x, gy, ret_pos.z);
+                        if let Some(p) = world.player_mut() {
+                            p.transform.position = snapped;
+                        }
+                        if let Some(pid) = world.pet_id {
+                            let pg = world.collision.sample_ground_y_near(
+                                snapped.x + 1.2,
+                                snapped.z + 1.2,
+                                snapped.y,
+                            );
+                            if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pid) {
+                                pet.transform.position =
+                                    Vec3::new(snapped.x + 1.2, pg, snapped.z + 1.2);
+                            }
+                        }
+                        world.camera.target = snapped + Vec3::new(0.0, 1.0, 0.0);
+                        world.town_portal = None;
+                        world.town_portal_return = None;
                     }
                     if preserve_player {
                         let _ = save_current_slot(
@@ -3827,6 +4432,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             | AppScreen::SkillTree { .. }
             | AppScreen::Shop { .. }
             | AppScreen::Enchant { .. }
+            | AppScreen::Gamble { .. }
+            | AppScreen::Transmute { .. }
+            | AppScreen::Respec { .. }
             | AppScreen::SharedStash { .. }
             | AppScreen::ZoneSelect { .. }
             | AppScreen::Death { .. } => Vec::new(),
@@ -4085,6 +4693,13 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 }
                 SimEvent::UseTownPortal => {
                     if let Some(tp) = world.town_portal.clone() {
+                        if tp.dest_pos.is_none() {
+                            if let Some(ppos) = world.player().map(|p| p.transform.position) {
+                                world.town_portal_return =
+                                    Some((world.scene.source_path.clone(), ppos));
+                            }
+                        }
+                        pending_portal_dest_pos = tp.dest_pos;
                         pending_warp = Some(tp.dest_layout);
                     }
                 }
@@ -4384,6 +4999,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             color: [0.98, 0.42, 0.42, 1.0],
                             icon: "hp".into(),
                             is_gem: false,
+                            delta: None,
                         });
                         service_entries.push(ServiceEntry {
                             name: if zh { "法力药水" } else { "Mana Potion" }.into(),
@@ -4396,6 +5012,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             color: [0.42, 0.72, 1.0, 1.0],
                             icon: "mp".into(),
                             is_gem: false,
+                            delta: None,
                         });
                         service_entries.push(ServiceEntry {
                             name: if zh {
@@ -4413,6 +5030,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             color: [0.98, 0.84, 0.42, 1.0],
                             icon: "id".into(),
                             is_gem: false,
+                            delta: None,
                         });
                         service_entries.push(ServiceEntry {
                             name: if zh {
@@ -4430,6 +5048,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             color: [0.42, 0.92, 1.0, 1.0],
                             icon: "tp".into(),
                             is_gem: false,
+                            delta: None,
                         });
                         for it in stock {
                             service_entries.push(ServiceEntry {
@@ -4439,6 +5058,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 color: it.rarity.color(),
                                 icon: it.icon.clone(),
                                 is_gem: matches!(it.kind, ItemKind::Gem { .. }),
+                                delta: it.compare_against_equipped(&world.inventory, zh),
                             });
                         }
                     } else {
@@ -4450,6 +5070,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 color: it.rarity.color(),
                                 icon: it.icon.clone(),
                                 is_gem: matches!(it.kind, ItemKind::Gem { .. }),
+                                delta: it.compare_against_equipped(&world.inventory, zh),
                             });
                         }
                     }
@@ -4468,6 +5089,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 color: it.rarity.color(),
                                 icon: it.icon.clone(),
                                 is_gem: false,
+                                delta: None,
                             });
                         }
                     }
@@ -4486,9 +5108,206 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 color: it.rarity.color(),
                                 icon: it.icon.clone(),
                                 is_gem: false,
+                                delta: it.compare_against_equipped(&world.inventory, zh),
                             });
                         }
                     }
+                }
+                AppScreen::Gamble { .. } => {
+                    for gslot in GAMBLE_SLOTS {
+                        let price = gamble_price(world.profile.level, gslot);
+                        service_entries.push(ServiceEntry {
+                            name: if zh { gslot.name_zh } else { gslot.name_en }.into(),
+                            sub: if zh {
+                                "高概率产出稀有 (36%) / 暗金 (14%) 装备".into()
+                            } else {
+                                "Elevated Rare (36%) / Unique (14%) mystery roll".into()
+                            },
+                            price_label: format!("{price}G"),
+                            color: [1.0, 0.78, 0.30, 1.0],
+                            icon: "?".into(),
+                            is_gem: false,
+                            delta: None,
+                        });
+                    }
+                }
+                AppScreen::Transmute { .. } => {
+                    let gem_cnt = world
+                        .inventory
+                        .bag
+                        .iter()
+                        .filter(|it| matches!(it.kind, ItemKind::Gem { .. }))
+                        .count();
+                    let gear_cnt = world
+                        .inventory
+                        .bag
+                        .iter()
+                        .filter(|it| {
+                            matches!(it.kind, ItemKind::Equipment(_)) && it.rarity >= Rarity::Magic
+                        })
+                        .count();
+                    let pot_ok = world.profile.potions_hp >= 2 && world.profile.potions_mp >= 2;
+                    service_entries.push(ServiceEntry {
+                        name: if zh {
+                            "宝石升阶（3颗灰烬宝石 → 高阶灰烬）"
+                        } else {
+                            "Upgrade Ember Gem (3 Gems -> Higher Tier)"
+                        }
+                        .into(),
+                        sub: if zh {
+                            format!("背包宝石：{gem_cnt} / 3")
+                        } else {
+                            format!("Gems in bag: {gem_cnt} / 3")
+                        },
+                        price_label: "30G".into(),
+                        color: if gem_cnt >= 3 {
+                            [0.40, 0.94, 1.0, 1.0]
+                        } else {
+                            [0.64, 0.68, 0.74, 1.0]
+                        },
+                        icon: String::new(),
+                        is_gem: true,
+                        delta: Some((
+                            if gem_cnt >= 3 {
+                                if zh {
+                                    "可合成"
+                                } else {
+                                    "READY"
+                                }
+                            } else if zh {
+                                "缺材料"
+                            } else {
+                                "NEED 3"
+                            }
+                            .into(),
+                            gem_cnt >= 3,
+                        )),
+                    });
+                    service_entries.push(ServiceEntry {
+                        name: if zh {
+                            "神装重铸（3件附魔/稀有 → 高品质装备）"
+                        } else {
+                            "Reforge Gear (3 Magic/Rare -> High-Roll Rare/Unique)"
+                        }
+                        .into(),
+                        sub: if zh {
+                            format!("可用装备：{gear_cnt} / 3")
+                        } else {
+                            format!("Eligible gear in bag: {gear_cnt} / 3")
+                        },
+                        price_label: "60G".into(),
+                        color: if gear_cnt >= 3 {
+                            [1.0, 0.72, 0.24, 1.0]
+                        } else {
+                            [0.64, 0.68, 0.74, 1.0]
+                        },
+                        icon: "reforge".into(),
+                        is_gem: false,
+                        delta: Some((
+                            if gear_cnt >= 3 {
+                                if zh {
+                                    "可重铸"
+                                } else {
+                                    "READY"
+                                }
+                            } else if zh {
+                                "缺材料"
+                            } else {
+                                "NEED 3"
+                            }
+                            .into(),
+                            gear_cnt >= 3,
+                        )),
+                    });
+                    service_entries.push(ServiceEntry {
+                        name: if zh {
+                            "卷轴提炼（2生命+2法力药水 → 2回城+2鉴定）"
+                        } else {
+                            "Distill Scrolls (2 HP + 2 MP Potions -> 2 TP + 2 ID)"
+                        }
+                        .into(),
+                        sub: if zh {
+                            format!(
+                                "当前药水：生命 {} / 2 · 法力 {} / 2",
+                                world.profile.potions_hp, world.profile.potions_mp
+                            )
+                        } else {
+                            format!(
+                                "Potions: HP {} / 2 · MP {} / 2",
+                                world.profile.potions_hp, world.profile.potions_mp
+                            )
+                        },
+                        price_label: "20G".into(),
+                        color: if pot_ok {
+                            [0.42, 0.92, 1.0, 1.0]
+                        } else {
+                            [0.64, 0.68, 0.74, 1.0]
+                        },
+                        icon: "tp".into(),
+                        is_gem: false,
+                        delta: Some((
+                            if pot_ok {
+                                if zh {
+                                    "可提炼"
+                                } else {
+                                    "READY"
+                                }
+                            } else if zh {
+                                "缺药水"
+                            } else {
+                                "NEED 2+2"
+                            }
+                            .into(),
+                            pot_ok,
+                        )),
+                    });
+                }
+                AppScreen::Respec { .. } => {
+                    let pts = world.skills.respec_refundable_points();
+                    let cost = world.skills.respec_cost(world.profile.level);
+                    service_entries.push(ServiceEntry {
+                        name: if zh {
+                            format!("重置所有已分配技能点（返还 {pts} 点）")
+                        } else {
+                            format!("Reset All Skill Points (Refund {pts} pt)")
+                        },
+                        sub: if zh {
+                            "保留 1 级职业初始技能，其余技能点全部退回".into()
+                        } else {
+                            "Keeps Lv.1 starter skill; refunds all invested ranks".into()
+                        },
+                        price_label: if cost == 0 {
+                            if zh { "免费" } else { "FREE" }.into()
+                        } else {
+                            format!("{cost}G")
+                        },
+                        color: if pts > 0 {
+                            [0.46, 0.96, 0.84, 1.0]
+                        } else {
+                            [0.64, 0.68, 0.74, 1.0]
+                        },
+                        icon: "respec".into(),
+                        is_gem: false,
+                        delta: None,
+                    });
+                    service_entries.push(ServiceEntry {
+                        name: if zh {
+                            "取消并返回"
+                        } else {
+                            "Keep Current Build"
+                        }
+                        .into(),
+                        sub: if zh {
+                            format!("当前未分配技能点：{}", world.skills.skill_points)
+                        } else {
+                            format!("Unspent skill points: {}", world.skills.skill_points)
+                        },
+                        price_label: String::new(),
+                        color: [0.84, 0.86, 0.92, 1.0],
+                        icon: "quest".into(),
+                        is_gem: false,
+                        delta: None,
+                    });
                 }
                 AppScreen::SharedStash { tab, .. } => {
                     if *tab == 0 {
@@ -4501,6 +5320,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     color: it.rarity.color(),
                                     icon: it.icon.clone(),
                                     is_gem: matches!(it.kind, ItemKind::Gem { .. }),
+                                    delta: it.compare_against_equipped(&world.inventory, zh),
                                 });
                             } else {
                                 service_entries.push(ServiceEntry {
@@ -4515,6 +5335,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     color: [0.7, 0.74, 0.8, 1.0],
                                     icon: String::new(),
                                     is_gem: false,
+                                    delta: None,
                                 });
                             }
                         }
@@ -4527,6 +5348,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 color: it.rarity.color(),
                                 icon: it.icon.clone(),
                                 is_gem: matches!(it.kind, ItemKind::Gem { .. }),
+                                delta: it.compare_against_equipped(&world.inventory, zh),
                             });
                         }
                     }
@@ -4536,7 +5358,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             if !service_entries.is_empty() {
                 if let (Some(ref v), Some(ref icat)) = (&vfs, &icon_catalog) {
                     for se in &service_entries {
-                        if !matches!(se.icon.as_str(), "" | "hp" | "mp" | "id" | "tp") {
+                        if !matches!(
+                            se.icon.as_str(),
+                            "" | "hp" | "mp" | "id" | "tp" | "quest" | "?" | "reforge" | "respec"
+                        ) {
                             rend.ensure_ui_icon(dev, v, icat, &mut ui_art, &se.icon);
                         }
                     }
@@ -4567,7 +5392,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 AppScreen::MainMenu { cursor } => UiScreen::MainMenu {
                     cursor: *cursor,
                     items: &menu_refs,
-                    subtitle: "CLEAN-ROOM ARPG ENGINE  |  M5",
+                    subtitle: "CLEAN-ROOM ARPG ENGINE  |  v0.7",
                 },
                 AppScreen::CharCreate {
                     row,
@@ -4712,6 +5537,63 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         "[上下] 选装备   [A] 附魔随机词缀   [B] 关闭"
                     } else {
                         "[Up/Dn] Gear   [A] Add Random Affix   [B] Close"
+                    },
+                },
+                AppScreen::Gamble { cursor, .. } => UiScreen::ServiceList {
+                    title: if zh {
+                        "巴斯科神秘赌坊"
+                    } else {
+                        "BASKO THE GAMBLER"
+                    },
+                    tabs: &[],
+                    tab: 0,
+                    cursor: *cursor,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: "",
+                    hint: if zh {
+                        "[上下] 选槽位   [A] 抽取神秘装备   [B] 关闭"
+                    } else {
+                        "[Up/Dn] Slot   [A] Gamble Mystery Gear   [B] Close"
+                    },
+                },
+                AppScreen::Transmute { cursor } => UiScreen::ServiceList {
+                    title: if zh {
+                        "斯托克教授融合炉"
+                    } else {
+                        "TRANSMUTER"
+                    },
+                    tabs: &[],
+                    tab: 0,
+                    cursor: *cursor,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: "",
+                    hint: if zh {
+                        "[上下] 选配方   [A] 融合合成   [B] 关闭"
+                    } else {
+                        "[Up/Dn] Recipe   [A] Transmute   [B] Close"
+                    },
+                },
+                AppScreen::Respec { cursor } => UiScreen::ServiceList {
+                    title: if zh {
+                        "飞地洗点秘师"
+                    } else {
+                        "SKILL RESPEC MYSTIC"
+                    },
+                    tabs: &[],
+                    tab: 0,
+                    cursor: *cursor,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: "",
+                    hint: if zh {
+                        "[上下] 选择   [A] 确认重置   [B] 关闭"
+                    } else {
+                        "[Up/Dn] Choose   [A] Confirm Respec   [B] Close"
                     },
                 },
                 AppScreen::SharedStash { tab, cursor } => UiScreen::ServiceList {
