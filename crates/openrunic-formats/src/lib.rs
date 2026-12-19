@@ -13,6 +13,7 @@ pub mod math;
 pub mod ogre_material;
 pub mod ogre_mesh;
 pub mod ogre_skeleton;
+pub mod particle;
 pub mod texture;
 pub mod units;
 pub mod vfs;

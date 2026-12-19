@@ -13,6 +13,7 @@ use openrunic_formats::normalize_path;
 use openrunic_formats::ogre_material::MaterialLibrary;
 use openrunic_formats::ogre_mesh::{self, OgreMesh, OgreVertex};
 use openrunic_formats::ogre_skeleton::{self, OgreSkeleton};
+use openrunic_formats::particle::{self, ParticleEmitterDef};
 use openrunic_formats::units::UnitTemplate;
 use openrunic_formats::vfs::Vfs;
 use openrunic_pack::PackedDataset;
@@ -20,7 +21,7 @@ use openrunic_world::entity::{BoneAttachment, Entity, EntityKind, Faction};
 use openrunic_world::logic::{LogicGroup, LogicOp, TriggerBox};
 use openrunic_world::particles::{ParticleEmitter, ParticleSystem};
 use openrunic_world::scene::{EnvironmentState, Interactable, PointLight, SceneMaterial};
-use openrunic_world::{GameWorld, PlayerProfile};
+use openrunic_world::{FogOfWar, GameWorld, PlayerProfile};
 
 use crate::cli::RunArgs;
 use crate::scene_cache;
@@ -81,6 +82,7 @@ pub struct LoaderState {
     pub loaded_mat_dirs: HashSet<String>,
     pub registered_meshes: HashSet<String>,
     pub mesh_cache: HashMap<String, Option<Arc<OgreMesh>>>,
+    pub particle_cache: HashMap<String, Vec<ParticleEmitterDef>>,
 }
 
 impl LoaderState {
@@ -90,6 +92,7 @@ impl LoaderState {
             loaded_mat_dirs: HashSet::new(),
             registered_meshes: HashSet::new(),
             mesh_cache: HashMap::new(),
+            particle_cache: HashMap::new(),
         };
         // Preload only tiny shared base material directories if present.
         st.ensure_dir_materials(vfs, "media/materials");
@@ -137,6 +140,19 @@ impl LoaderState {
                 world.scene.add_material(smat);
             }
         }
+    }
+
+    pub fn get_particle_defs(&mut self, vfs: &Vfs, path: &str) -> &[ParticleEmitterDef] {
+        let norm = normalize_path(path);
+        self.particle_cache.entry(norm.clone()).or_insert_with(|| {
+            let resolved = vfs
+                .resolve(&norm)
+                .or_else(|| vfs.resolve_by_basename(&norm));
+            resolved
+                .and_then(|r| vfs.read(&r).ok())
+                .map(|b| particle::parse_particle_auto(&b))
+                .unwrap_or_default()
+        })
     }
 
     pub fn get_mesh(
@@ -922,8 +938,71 @@ fn probe_sibling_environment(vfs: &Vfs, layout_path: &str, dict: &HashDict) -> O
 
 fn apply_default_environment(world: &mut GameWorld, path: &str) {
     let lower = path.to_ascii_lowercase();
-    if lower.contains("act1")
-        || lower.contains("act2")
+    if lower.contains("pass3")
+        || lower.contains("crow")
+        || lower.contains("snow")
+        || lower.contains("ice")
+    {
+        // Crisp alpine snow lighting for Crows' Pass / frozen peaks.
+        world.scene.env = EnvironmentState {
+            sun_dir: Vec3::new(0.24, 0.78, -0.56).normalize_or(Vec3::Y),
+            sun_color: [1.02, 1.04, 1.12],
+            ambient_color: [0.80, 0.88, 1.00],
+            sky_color: [0.68, 0.82, 1.00],
+            ground_color: [0.46, 0.52, 0.62],
+            sky_top: [0.22, 0.36, 0.62],
+            sky_horizon: [0.70, 0.80, 0.92],
+            fog_color: [0.64, 0.74, 0.86],
+            fog_near: 38.0,
+            fog_far: 92.0,
+        };
+        world.camera.distance = 22.0;
+        world.camera.min_distance = 6.0;
+        world.camera.max_distance = 48.0;
+        world.camera.pitch = 46.0f32.to_radians();
+        world.camera.yaw = (145.0f32).to_radians();
+        world.camera.far = 104.0;
+    } else if lower.contains("act2") || lower.contains("zeryphesh") || lower.contains("desert") {
+        // Warm golden desert sun for Zeryphesh / Act 2.
+        world.scene.env = EnvironmentState {
+            sun_dir: Vec3::new(0.32, 0.84, -0.44).normalize_or(Vec3::Y),
+            sun_color: [1.14, 0.98, 0.76],
+            ambient_color: [0.88, 0.82, 0.72],
+            sky_color: [0.88, 0.78, 0.62],
+            ground_color: [0.56, 0.44, 0.32],
+            sky_top: [0.28, 0.44, 0.68],
+            sky_horizon: [0.88, 0.76, 0.56],
+            fog_color: [0.78, 0.66, 0.48],
+            fog_near: 44.0,
+            fog_far: 100.0,
+        };
+        world.camera.distance = 22.0;
+        world.camera.min_distance = 6.0;
+        world.camera.max_distance = 48.0;
+        world.camera.pitch = 46.0f32.to_radians();
+        world.camera.yaw = (145.0f32).to_radians();
+        world.camera.far = 108.0;
+    } else if lower.contains("act3") || lower.contains("blight") || lower.contains("swamp") {
+        // Misty emerald dusk for Act 3.
+        world.scene.env = EnvironmentState {
+            sun_dir: Vec3::new(0.28, 0.76, -0.58).normalize_or(Vec3::Y),
+            sun_color: [0.90, 0.98, 0.82],
+            ambient_color: [0.68, 0.80, 0.74],
+            sky_color: [0.52, 0.68, 0.60],
+            ground_color: [0.34, 0.38, 0.32],
+            sky_top: [0.14, 0.24, 0.22],
+            sky_horizon: [0.42, 0.56, 0.48],
+            fog_color: [0.36, 0.48, 0.42],
+            fog_near: 34.0,
+            fog_far: 86.0,
+        };
+        world.camera.distance = 22.0;
+        world.camera.min_distance = 6.0;
+        world.camera.max_distance = 48.0;
+        world.camera.pitch = 46.0f32.to_radians();
+        world.camera.yaw = (145.0f32).to_radians();
+        world.camera.far = 100.0;
+    } else if lower.contains("act1")
         || lower.contains("town")
         || lower.contains("steppe")
         || lower.contains("overworld")
@@ -1598,27 +1677,20 @@ fn append_layout(
         }
     }
 
-    let max_emitters = if world.particles.capacity() <= 300 {
-        16usize
-    } else {
-        36usize
-    };
-    let max_lights = if world.particles.capacity() <= 300 {
-        16usize
-    } else {
-        32usize
-    };
+    let handheld_pool = world.particles.capacity() <= 300;
+    let max_emitters = if handheld_pool { 18usize } else { 42usize };
+    let max_lights = if handheld_pool { 16usize } else { 32usize };
+    let rate_scale = if handheld_pool { 0.65 } else { 1.0 };
     for (xform, pfile) in ingest.particles {
         let lower = pfile.to_ascii_lowercase();
         if [
             "puddle",
-            "rain",
-            "snow",
             "cloud",
             "leaf",
             "leaves",
             "waterrings",
             "riversparkle",
+            "_none",
         ]
         .iter()
         .any(|k| lower.contains(k))
@@ -1630,17 +1702,54 @@ fn append_layout(
             .iter()
             .any(|k| lower.contains(k));
         let is_lamp = lower.contains("lamp") || lower.contains("lantern");
-        let is_arcane = [
-            "aura", "healing", "exit", "portal", "crystal", "firefl", "glow", "rune", "warp",
-        ]
-        .iter()
-        .any(|k| lower.contains(k));
+        let is_portal =
+            lower.contains("portal") || lower.contains("exit") || lower.contains("warp");
+        let is_arcane = is_portal
+            || ["aura", "healing", "crystal", "firefl", "glow", "rune"]
+                .iter()
+                .any(|k| lower.contains(k));
         let is_mist =
             lower.contains("waterfall") || lower.contains("mist") || lower.contains("splash");
+        let is_weather = lower.contains("snow") || lower.contains("rain");
+
+        // Try real parsed TL2 binary particle `.LAYOUT` (or OGRE `.particle`) first.
+        let mut spawned_from_data = false;
+        if !is_weather && world.particles.emitters.len() < max_emitters {
+            let defs = st.get_particle_defs(vfs, &pfile);
+            if !defs.is_empty() {
+                // Keep at most 1 (handheld) or 2 (desktop) primary emitters per placement.
+                let take_n = if handheld_pool { 1 } else { 2 };
+                for def in defs.iter().take(take_n) {
+                    if world.particles.emitters.len() >= max_emitters {
+                        break;
+                    }
+                    world
+                        .particles
+                        .emitters
+                        .push(ParticleEmitter::from_def(wp, def, rate_scale));
+                    spawned_from_data = true;
+                }
+            }
+        }
+        if is_weather {
+            if world.weather_emitter.is_none() && world.particles.emitters.len() < max_emitters {
+                let mut em = ParticleEmitter::snow(wp + Vec3::new(0.0, 7.5, 0.0));
+                if lower.contains("rain") {
+                    em.base_vel = Vec3::new(-0.4, -7.5, 0.2);
+                    em.color_start = [0.72, 0.84, 1.0, 0.45];
+                    em.lifetime_min = 0.8;
+                    em.lifetime_max = 1.4;
+                }
+                em.rate *= rate_scale;
+                world.weather_emitter = Some(world.particles.emitters.len());
+                world.particles.emitters.push(em);
+            }
+            continue;
+        }
         if is_fire {
-            if world.particles.emitters.len() < max_emitters {
+            if !spawned_from_data && world.particles.emitters.len() < max_emitters {
                 let mut em = ParticleEmitter::torch_fire(wp);
-                em.rate = 14.0;
+                em.rate = 14.0 * rate_scale;
                 world.particles.emitters.push(em);
             }
             if world.scene.point_lights.len() < max_lights {
@@ -1668,7 +1777,7 @@ fn append_layout(
                     phase: wp.x * 0.23 + wp.z * 0.41,
                 });
             }
-            if world.particles.emitters.len() < max_emitters {
+            if !spawned_from_data && world.particles.emitters.len() < max_emitters {
                 let mut em = ParticleEmitter::arcane_wisps(wp);
                 em.rate = 3.5;
                 em.spread = 0.18;
@@ -1679,7 +1788,7 @@ fn append_layout(
                 world.particles.emitters.push(em);
             }
         } else if is_arcane {
-            if world.particles.emitters.len() < max_emitters {
+            if !spawned_from_data && world.particles.emitters.len() < max_emitters {
                 let mut em = ParticleEmitter::arcane_wisps(wp);
                 em.rate = 8.0;
                 if lower.contains("healing") {
@@ -1702,6 +1811,7 @@ fn append_layout(
                 ));
             }
         } else if is_mist
+            && !spawned_from_data
             && world.particles.capacity() > 300
             && world.particles.emitters.len() < max_emitters
         {
@@ -1938,6 +2048,36 @@ fn finalize_world_spawn(
         Some(player_yaw),
     );
     world.profile.mark_visited(&world.scene.name);
+    if !showcase {
+        world.fog = FogOfWar::from_bounds(&world.scene.bounds, 4.0);
+        world.fog.reveal(grounded, 14.0);
+        let lp = world.scene.source_path.to_ascii_lowercase();
+        if (lp.contains("pass3") || lp.contains("crow")) && world.weather_emitter.is_none() {
+            let mut em = ParticleEmitter::snow(grounded + Vec3::new(0.0, 7.5, 0.0));
+            if world.particles.capacity() <= 300 {
+                em.rate *= 0.6;
+            }
+            world.weather_emitter = Some(world.particles.emitters.len());
+            world.particles.emitters.push(em);
+        }
+        // Subtle portal glow wisps at active zone exits when none were emitted nearby.
+        let warp_positions: Vec<Vec3> = world.scene.warps.iter().map(|w| w.position).collect();
+        for wp in warp_positions.into_iter().take(4) {
+            let has_near = world
+                .particles
+                .emitters
+                .iter()
+                .any(|e| e.position.distance_sq(wp) < 16.0);
+            if !has_near && world.particles.emitters.len() < 28 {
+                let mut em =
+                    ParticleEmitter::portal(wp + Vec3::new(0.0, 0.4, 0.0), [0.35, 0.85, 1.0]);
+                if world.particles.capacity() <= 300 {
+                    em.rate *= 0.6;
+                }
+                world.particles.emitters.push(em);
+            }
+        }
+    }
 }
 
 /// Spawn or live-swap the hero & pet companion (used during character creation and zone loads).
@@ -2056,6 +2196,7 @@ fn spawn_or_replace_player_and_pet_inner(
             cls.weapon_mesh,
             &["tag_righthand", "Bip01 R Hand", "R_Hand", "RightHand"],
         );
+        apply_hero_style_visuals(vfs, pack, st, world, &mut player, profile);
         break;
     }
     world.spawn_entity(player);
@@ -2162,6 +2303,63 @@ pub fn attach_weapon_mesh(
         mesh_key: norm,
         local_offset: Transform::IDENTITY,
     });
+}
+
+/// Apply distinct appearance tint and compatible skinned/bone-attached modular gear for a hero's
+/// `style_id` (and future equipped armor/helm slots).
+pub fn apply_hero_style_visuals(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    st: &mut LoaderState,
+    world: &mut GameWorld,
+    entity: &mut Entity,
+    profile: &PlayerProfile,
+) {
+    const STYLE_TINTS: [[f32; 3]; 4] = [
+        [1.00, 1.00, 1.00], // Classic
+        [1.12, 0.86, 0.84], // Crimson
+        [0.84, 0.94, 1.14], // Cobalt
+        [1.12, 1.04, 0.80], // Gilded
+    ];
+    entity.tint = STYLE_TINTS[(profile.style_id as usize) % STYLE_TINTS.len()];
+    entity.modular_parts.clear();
+    // Attach a compatible starter TL2 wardrobe armor overlay when the hero uses `hum_m`/`hum_f`
+    // (same skeleton bone layout; `null_01.*` placeholder submeshes are skipped by the renderer).
+    if entity.mesh_key.contains("models/pcs/hum_") {
+        let prefix = if profile.gender == 1 { "huf" } else { "hum" };
+        let set_dir = match profile.class_id {
+            0 => "engineer_01",
+            1 => "light_01",
+            2 => "caster_01",
+            _ => "berserker_01",
+        };
+        let path = format!("media/wardrobe/_lvls1_10/{set_dir}/{prefix}_{set_dir}.mesh");
+        attach_modular_part(vfs, pack, st, world, entity, &path);
+    }
+}
+
+/// Load and attach a skinned modular wardrobe mesh (e.g. equipped chest/armor set) onto `entity`.
+pub fn attach_modular_part(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    st: &mut LoaderState,
+    world: &mut GameWorld,
+    entity: &mut Entity,
+    mesh_path: &str,
+) {
+    let norm = normalize_path(mesh_path);
+    if !vfs.exists(&norm) || entity.modular_parts.contains(&norm) {
+        return;
+    }
+    if !world.meshes.contains_key(&norm) {
+        let Ok(mesh) = load_mesh(vfs, pack, &norm) else {
+            return;
+        };
+        let dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        st.register_mesh_materials(vfs, world, dir, &mesh);
+        world.meshes.insert(norm.clone(), mesh);
+    }
+    entity.modular_parts.push(norm);
 }
 
 #[cfg(test)]

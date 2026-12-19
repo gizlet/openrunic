@@ -144,7 +144,12 @@ pub struct Entity {
     pub hit_flash: f32,
     pub mesh_key: String,
     pub skeleton_key: Option<String>,
+    /// Additional skinned overlay meshes (e.g. TL2 wardrobe armor sets) sharing this entity's pose;
+    /// submeshes bound to `null_01.*` placeholder textures are skipped automatically.
+    pub modular_parts: Vec<String>,
     pub attachments: Vec<BoneAttachment>,
+    /// Subtle RGB appearance tint (used for hero style/gear variants and elite/champion shading).
+    pub tint: [f32; 3],
     pub template: Option<UnitTemplate>,
     pub anim: AnimController,
     pub ai_home: Vec3,
@@ -181,7 +186,9 @@ impl Entity {
             hit_flash: 0.0,
             mesh_key: String::new(),
             skeleton_key: None,
+            modular_parts: Vec::new(),
             attachments: Vec::new(),
+            tint: [1.0; 3],
             template: None,
             anim: AnimController::default(),
             ai_home: pos,

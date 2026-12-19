@@ -9,6 +9,7 @@ pub mod camera;
 pub mod collision;
 pub mod demo_scene;
 pub mod entity;
+pub mod fog;
 pub mod gameplay;
 pub mod logic;
 pub mod particles;
@@ -24,6 +25,7 @@ use openrunic_formats::ogre_skeleton::OgreSkeleton;
 pub use camera::ArpgCamera;
 pub use collision::CollisionWorld;
 pub use entity::{AnimController, BoneAttachment, Entity, EntityKind, EntityState, Faction};
+pub use fog::FogOfWar;
 pub use gameplay::{InteractTarget, SimEvent, SimInput};
 pub use logic::{Affix, LogicGroup, LogicRuntime, SkillEvent, Timeline, TriggerBox};
 pub use particles::{Particle, ParticleEmitter, ParticleSystem};
@@ -172,6 +174,8 @@ pub struct GameWorld {
     pub pet_id: Option<u32>,
     pub camera: ArpgCamera,
     pub particles: ParticleSystem,
+    pub weather_emitter: Option<usize>,
+    pub fog: FogOfWar,
     pub logic: LogicRuntime,
     pub meshes: HashMap<String, OgreMesh>,
     pub skeletons: HashMap<String, OgreSkeleton>,
@@ -202,6 +206,8 @@ impl GameWorld {
             pet_id: None,
             camera: ArpgCamera::default(),
             particles: ParticleSystem::new(1024),
+            weather_emitter: None,
+            fog: FogOfWar::default(),
             logic: LogicRuntime::default(),
             meshes: HashMap::new(),
             skeletons: HashMap::new(),
@@ -288,13 +294,24 @@ impl GameWorld {
             }
         }
 
-        // Update logic runtime (trigger boxes & timelines) around player position.
-        if let Some(ppos) = self.player().map(|p| p.transform.position) {
+        // Update logic runtime, minimap fog of war, and weather follow emitter around player.
+        let focus = self.player().map(|p| p.transform.position);
+        if let Some(ppos) = focus {
             self.logic.step(dt, ppos);
+            if !self.showcase_mode {
+                self.fog.reveal(ppos, 14.0);
+            }
+            if let Some(wi) = self.weather_emitter {
+                if let Some(em) = self.particles.emitters.get_mut(wi) {
+                    em.position = ppos + Vec3::new(0.0, 7.5, 0.0);
+                }
+            }
         }
 
-        // Update particles & floating combat numbers.
-        self.particles.step(dt);
+        // Update particles (culled to nearby emitters so offscreen torches don't starve pool)
+        // & floating combat numbers.
+        self.particles
+            .step_around(dt, focus.or(Some(self.camera.target)), 34.0);
         self.floating_texts.retain_mut(|ft| {
             ft.age += dt;
             ft.pos.y += dt * 1.15;

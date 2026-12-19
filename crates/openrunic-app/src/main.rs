@@ -297,6 +297,9 @@ fn cmd_pack(args: PackArgs) -> Result<(), String> {
     };
     let t0 = Instant::now();
     let st = pack_dataset(&vfs, &args.output, &cfg).map_err(|e| e.to_string())?;
+    if args.transcode_intro {
+        transcode_intro_bik(&args.input, &args.output);
+    }
     println!(
         "Packed -> {} in {:.2}s",
         args.output.display(),
@@ -332,6 +335,45 @@ fn cmd_pack(args: PackArgs) -> Result<(), String> {
         verified.index.meshes.len()
     );
     Ok(())
+}
+
+/// Optional offline `.BIK` intro transcoder using system `ffmpeg` when installed; falls back
+/// gracefully to the built-in illustrated 3-page intro if `ffmpeg` or `movies/intro.bik` is absent.
+fn transcode_intro_bik(input_dir: &Path, out_dir: &Path) {
+    let root = resolve_game_root(input_dir);
+    let bik = ["movies/intro.bik", "MOVIES/intro.bik", "movies/INTRO.BIK"]
+        .iter()
+        .map(|rel| root.join(rel))
+        .find(|p| p.is_file());
+    let Some(bik) = bik else {
+        eprintln!("[pack] --transcode-intro: movies/intro.bik not found; skipping");
+        return;
+    };
+    let dst = out_dir.join("movies").join("intro");
+    if let Err(e) = fs::create_dir_all(&dst) {
+        eprintln!("[pack] --transcode-intro: mkdir failed: {e}");
+        return;
+    }
+    let pattern = dst.join("frame_%04d.png");
+    let status = process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(&bik)
+        .args(["-t", "30", "-vf", "fps=2,scale=320:180", "-an"])
+        .arg(&pattern)
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            let _ = process::Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-i"])
+                .arg(&bik)
+                .args(["-t", "30", "-vn", "-c:a", "libvorbis", "-q:a", "2"])
+                .arg(dst.join("audio.ogg"))
+                .status();
+            println!("  intro:    transcoded -> {}", dst.display());
+        }
+        Ok(s) => eprintln!("[pack] --transcode-intro: ffmpeg exited with {s}; skipping"),
+        Err(e) => eprintln!("[pack] --transcode-intro: ffmpeg unavailable ({e}); skipping"),
+    }
 }
 
 fn rss_tag() -> String {

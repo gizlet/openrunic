@@ -400,7 +400,7 @@ pub fn build_arpg_hud_ex(
     let map_sz = 82.0 * s;
     let mx = width - pad - map_sz;
     let my = pad;
-    batch.rect(atlas, mx, my, map_sz, map_sz, [0.04, 0.05, 0.10, 0.78]);
+    batch.rect(atlas, mx, my, map_sz, map_sz, [0.025, 0.03, 0.055, 0.86]);
     batch.border_rect(atlas, mx, my, map_sz, map_sz, (1.5 * s).max(1.0), bronze);
     let mcx = mx + map_sz * 0.5;
     let mcy = my + map_sz * 0.5;
@@ -408,7 +408,7 @@ pub fn build_arpg_hud_ex(
         .player()
         .map(|p| p.transform.position)
         .unwrap_or(world.camera.target);
-    let range = 14.0f32;
+    let range = 20.0f32;
     let to_map = |wx: f32, wz: f32| -> Option<(f32, f32)> {
         let nx = (wx - focus.x) / range;
         let nz = (wz - focus.z) / range;
@@ -417,6 +417,43 @@ pub fn build_arpg_hud_ex(
         }
         Some((mcx + nx * (map_sz * 0.46), mcy + nz * (map_sz * 0.46)))
     };
+    // Explored fog-of-war cells (rendered as lighter slate-blue tiles inside the dark shroud).
+    if world.fog.is_active() {
+        let cs = world.fog.cell_size().max(2.0);
+        let cell_px = (cs / range * map_sz * 0.46).clamp(2.0, map_sz * 0.25);
+        let gx0 = ((focus.x - range) / cs).floor() as i32;
+        let gx1 = ((focus.x + range) / cs).ceil() as i32;
+        let gz0 = ((focus.z - range) / cs).floor() as i32;
+        let gz1 = ((focus.z + range) / cs).ceil() as i32;
+        for gz in gz0..=gz1 {
+            let wz = (gz as f32 + 0.5) * cs;
+            for gx in gx0..=gx1 {
+                let wx = (gx as f32 + 0.5) * cs;
+                if !world.fog.is_explored(wx, wz) {
+                    continue;
+                }
+                if let Some((px, py)) = to_map(wx, wz) {
+                    let x0 = (px - cell_px * 0.5).max(mx + 2.0);
+                    let y0 = (py - cell_px * 0.5).max(my + 2.0);
+                    let x1 = (px + cell_px * 0.5).min(mx + map_sz - 2.0);
+                    let y1 = (py + cell_px * 0.5).min(my + map_sz - 2.0);
+                    if x1 > x0 && y1 > y0 {
+                        let walkable = world.collision.has_height_grid()
+                            && world
+                                .collision
+                                .try_sample_walkable(wx, wz, focus.y, 4.0, 4.0)
+                                .is_some();
+                        let col = if walkable {
+                            [0.16, 0.22, 0.34, 0.72]
+                        } else {
+                            [0.09, 0.12, 0.19, 0.55]
+                        };
+                        batch.rect(atlas, x0, y0, x1 - x0, y1 - y0, col);
+                    }
+                }
+            }
+        }
+    }
     // Subtle crosshairs
     batch.rect(
         atlas,
@@ -473,6 +510,13 @@ pub fn build_arpg_hud_ex(
     // Entities
     for e in &world.entities {
         if !e.is_alive() {
+            continue;
+        }
+        if e.faction == Faction::Hostile
+            && !world
+                .fog
+                .is_explored(e.transform.position.x, e.transform.position.z)
+        {
             continue;
         }
         if let Some((px, py)) = to_map(e.transform.position.x, e.transform.position.z) {
