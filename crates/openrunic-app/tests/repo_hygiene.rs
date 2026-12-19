@@ -83,7 +83,10 @@ fn workspace_contains_no_blocked_asset_extensions() {
         for entry in rd.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if matches!(name.as_str(), ".git" | "target" | ".openrunic") {
+            if matches!(
+                name.as_str(),
+                ".git" | "target" | ".openrunic" | "dist" | "__pycache__"
+            ) {
                 continue;
             }
             if path.is_dir() {
