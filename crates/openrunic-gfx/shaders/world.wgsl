@@ -515,7 +515,7 @@ fn vs_handheld_alpha(inp: VertexIn) -> HandheldAlphaOut {
 
 @fragment
 fn fs_handheld_opaque(inp: HandheldOpaqueOut) -> @location(0) vec4<f32> {
-    let tex = textureSampleBias(u_tex, u_smp, inp.uv_fog_a.xy, -0.55);
+    let tex = textureSampleBias(u_tex, u_smp, inp.uv_fog_a.xy, -0.25);
     var vis = 1.0;
     if (u_frame.shadow_params.z > 0.001 && inp.shadow_uvz_spec.z > 0.0 && inp.shadow_uvz_spec.z < 0.99) {
         let suv = inp.shadow_uvz_spec.xy;
@@ -535,7 +535,7 @@ fn fs_handheld_alpha(inp: HandheldAlphaOut) -> @location(0) vec4<f32> {
     if (should_dither_occluder(inp.rel_pos, inp.clip_pos.xy)) {
         discard;
     }
-    let tex = textureSampleBias(u_tex, u_smp, inp.uv_fog_a.xy, -0.55);
+    let tex = textureSample(u_tex, u_smp, inp.uv_fog_a.xy);
     let alpha = tex.a * inp.uv_fog_a.w;
     if (u_draw.params.x > 0.0 && alpha < u_draw.params.x) {
         discard;

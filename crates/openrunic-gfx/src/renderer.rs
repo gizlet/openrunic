@@ -692,28 +692,56 @@ impl Renderer {
         let resolved = vfs.resolve(&key)?;
         let raw = vfs.read(&resolved).ok()?;
         let (hdr_w, hdr_h) = peek_image_dims(&raw);
-        // Keep official .imageset UI atlases at full 1024x1024 Rgba8 on both handheld and
-        // desktop so HP/MP orb bezels, skill icons, and 9-slice brass borders stay razor-sharp.
-        let max_dim = 1024;
+        // Keep official HUD & main menu .imageset atlases at full 1024x1024 Rgba8 on handheld so
+        // HP/MP orb bezels, circular minimap, boss bar, and 9-slice brass borders stay razor-sharp,
+        // while keeping full-screen loading backdrops & small 32px icon sheets at 512 on handheld
+        // to hold total VRAM cleanly under 45 MiB on 1 GB RK3326 devices.
+        let max_dim = if self.handheld && (key.contains("/loading/") || key.contains("/icons/")) {
+            512
+        } else {
+            1024
+        };
         let decoded = texture::decode_texture(&raw, &resolved, max_dim).ok()?;
         let ow = if hdr_w > 0 { hdr_w } else { decoded.width };
         let oh = if hdr_h > 0 { hdr_h } else { decoded.height };
-        let id = gpu
-            .create_texture(&TextureDesc {
-                width: decoded.width,
-                height: decoded.height,
-                format: TextureFormat::Rgba8,
-                sampler: SamplerDesc::linear_clamp(),
-                mips: &[TextureMip {
+        let is_loading_bg = self.handheld && key.contains("/loading/") && !decoded.has_alpha;
+        let (id, bytes) = if is_loading_bg {
+            let rgb565 = decoded.to_rgb565();
+            let raw565 = slice_as_bytes(&rgb565);
+            let tid = gpu
+                .create_texture(&TextureDesc {
                     width: decoded.width,
                     height: decoded.height,
-                    data: &decoded.rgba,
-                }],
-                generate_mipmaps: false,
-                label: "ui_tex",
-            })
-            .ok()?;
-        let bytes = (decoded.width * decoded.height * 4) as usize;
+                    format: TextureFormat::Rgb565,
+                    sampler: SamplerDesc::linear_clamp(),
+                    mips: &[TextureMip {
+                        width: decoded.width,
+                        height: decoded.height,
+                        data: raw565,
+                    }],
+                    generate_mipmaps: false,
+                    label: "ui_tex_565",
+                })
+                .ok()?;
+            (tid, (decoded.width * decoded.height * 2) as usize)
+        } else {
+            let tid = gpu
+                .create_texture(&TextureDesc {
+                    width: decoded.width,
+                    height: decoded.height,
+                    format: TextureFormat::Rgba8,
+                    sampler: SamplerDesc::linear_clamp(),
+                    mips: &[TextureMip {
+                        width: decoded.width,
+                        height: decoded.height,
+                        data: &decoded.rgba,
+                    }],
+                    generate_mipmaps: false,
+                    label: "ui_tex",
+                })
+                .ok()?;
+            (tid, (decoded.width * decoded.height * 4) as usize)
+        };
         self.ui_textures.insert(key, (id, ow, oh, bytes));
         self.base_vram_bytes += bytes;
         self.vram_bytes += bytes;
@@ -1233,9 +1261,10 @@ impl Renderer {
         if let Some(pk) = pack {
             if let Ok(etc2) = pk.read_texture(&resolved_key) {
                 let has_alpha = etc2.format.has_alpha();
-                // Hardware ETC2 is 4 bpp (1/8th RGBA8 bandwidth), so full trilinear mip filtering
-                // stays fast on Mali-G31 while eliminating oblique ground mip-band transitions.
-                let etc2_sampler = if gpu.caps().supports_etc2 {
+                // On desktop, use trilinear mip filtering for ETC2; on single-pipe Mali-G31 MC1
+                // handhelds, keep bilinear mip selection (`Filter::Nearest`) so fragment texture
+                // throughput stays 2x faster while preserving 512/1024 ETC2 detail at native 640x480.
+                let etc2_sampler = if gpu.caps().supports_etc2 && !self.handheld {
                     SamplerDesc {
                         mip_filter: Some(Filter::Linear),
                         ..sampler
@@ -1768,8 +1797,8 @@ impl Renderer {
             match self.shadow_cache {
                 None => true,
                 Some((_, last_focus, last_frame)) => {
-                    self.frame_index.saturating_sub(last_frame) >= 3
-                        || last_focus.distance_sq(shadow_focus) > 1.0
+                    self.frame_index.saturating_sub(last_frame) >= 6
+                        || last_focus.distance_sq(shadow_focus) > 0.64
                 }
             }
         };
@@ -1906,15 +1935,18 @@ impl Renderer {
                 uniform.uv_scroll[0] = (cached.scroll_anim[0] * time).fract();
                 uniform.uv_scroll[1] = (cached.scroll_anim[1] * time).fract();
             }
-            // Promote mathematically opaque `AlphaBlend` terrain/props (e.g. `Grass_ridge01_shadow`
-            // with `depth_write on`, opaque texture, and all vertex alphas >= 248) into `Opaque`
-            // so they write depth and unlock Early-Z / FPK on Mali-G31.
-            if key.bucket == MaterialBucket::AlphaBlend
-                && cached.depth_write
+            // Promote mathematically opaque `AlphaBlend` and `AlphaTest` terrain/props (opaque
+            // ETC2 RGB8 texture and all vertex alphas >= 248) into `Opaque` so they keep full
+            // hardware Early-Z / Forward Pixel Kill on Mali-G31.
+            if matches!(
+                key.bucket,
+                MaterialBucket::AlphaBlend | MaterialBucket::AlphaTest
+            ) && (key.bucket == MaterialBucket::AlphaTest || cached.depth_write)
                 && !cached.tex_has_alpha
                 && !batch.has_vertex_alpha
             {
                 key.bucket = MaterialBucket::Opaque;
+                uniform.params[0] = 0.0;
             }
             // Enqueue nearby solid static batches as real-time sun shadow casters.
             // On handheld, restrict static casters to opaque geometry (buildings, trunks, walls,
@@ -1942,21 +1974,27 @@ impl Renderer {
             if self.handheld
                 && key.bucket == MaterialBucket::AlphaBlend
                 && !cached.depth_write
-                && dist > world.camera.distance + 8.0
+                && dist > world.camera.distance + 4.5
             {
                 culled_batches += 1;
                 continue;
             }
-            // Route only batches between the camera and hero (rising above the hero's feet) into
-            // the Bayer-dithered alpha-test pipeline so all other opaque batches keep full Early-Z.
+            // Route only tall occluder batches genuinely crossing the tight camera-to-hero ray
+            // into the Bayer-dithered alpha-test pipeline so hillside/ground chunks keep Early-Z.
             if let Some(pf) = player_focus {
+                let expand = if self.handheld { 0.40 } else { 0.85 };
+                let min_occluder_y = if self.handheld {
+                    pf.y + 1.85
+                } else {
+                    pf.y + 1.2
+                };
                 if !batch.is_shadow_decal
                     && matches!(
                         key.bucket,
                         MaterialBucket::Opaque | MaterialBucket::AlphaTest
                     )
-                    && batch.bounds.max.y > pf.y + 1.2
-                    && segment_intersects_aabb_expanded(cam_eye, pf, &batch.bounds, 0.95)
+                    && batch.bounds.max.y > min_occluder_y
+                    && segment_intersects_aabb_expanded(cam_eye, pf, &batch.bounds, expand)
                 {
                     key.bucket = MaterialBucket::AlphaTest;
                     uniform.uv_scroll[2] = 0.80;
@@ -2011,16 +2049,23 @@ impl Renderer {
                 }
             } else if ent_dist > 18.0 {
                 if self.handheld {
-                    12.0
+                    10.0
                 } else {
                     15.0
                 }
             } else if self.handheld {
-                20.0
+                15.0
             } else {
                 24.0
             };
-            let quantized_t = (ent.anim.time * pose_hz).floor() as u32;
+            // Stagger non-player pose quantization across 4 phases so 30+ town NPCs never all
+            // trigger CPU skinning cache misses on the exact same frame on ARM Cortex-A35.
+            let phase_off = if is_player {
+                0.0
+            } else {
+                (ent.id & 3) as f32 * 0.25
+            };
+            let quantized_t = (ent.anim.time * pose_hz + phase_off).floor() as u32;
             let has_attachments = !ent.attachments.is_empty();
             let has_modular = !ent.modular_parts.is_empty();
             let draw_base_mesh = !(ent.hide_base_mesh && has_modular);
