@@ -4,6 +4,8 @@ use openrunic_formats::math::{Quat, Transform, Vec3};
 use openrunic_formats::ogre_skeleton::{blend_poses, OgreSkeleton, SkeletonPose};
 use openrunic_formats::units::UnitTemplate;
 
+use crate::skills::{ActiveBuff, BuffKind, MonsterTier};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntityKind {
     Player,
@@ -242,6 +244,9 @@ pub struct Entity {
     pub pet_state: PetState,
     pub ai_stuck_timer: f32,
     pub ai_strafe_sign: f32,
+    pub tier: MonsterTier,
+    pub ai_skill_cooldown: f32,
+    pub buffs: Vec<ActiveBuff>,
     pub mesh_key: String,
     pub skeleton_key: Option<String>,
     /// Additional skinned overlay meshes (e.g. TL2 wardrobe armor sets) sharing this entity's pose;
@@ -293,6 +298,9 @@ impl Entity {
             pet_state: PetState::Follow,
             ai_stuck_timer: 0.0,
             ai_strafe_sign: 1.0,
+            tier: MonsterTier::Normal,
+            ai_skill_cooldown: 2.5,
+            buffs: Vec::new(),
             mesh_key: String::new(),
             skeleton_key: None,
             modular_parts: Vec::new(),
@@ -336,6 +344,55 @@ impl Entity {
 
     pub fn is_alive(&self) -> bool {
         self.state != EntityState::Dead && self.hp > 0.0
+    }
+
+    pub fn apply_buff(&mut self, kind: BuffKind, duration: f32, magnitude: f32) {
+        if let Some(b) = self.buffs.iter_mut().find(|b| b.kind == kind) {
+            b.remaining = b.remaining.max(duration);
+            b.magnitude = b.magnitude.max(magnitude);
+        } else {
+            self.buffs.push(ActiveBuff {
+                kind,
+                remaining: duration,
+                magnitude,
+                tick_accum: 0.0,
+            });
+        }
+    }
+
+    pub fn buff_magnitude(&self, kind: BuffKind) -> f32 {
+        self.buffs
+            .iter()
+            .filter(|b| b.kind == kind && b.remaining > 0.0)
+            .map(|b| b.magnitude)
+            .fold(0.0f32, f32::max)
+    }
+
+    pub fn promote_tier(&mut self, tier: MonsterTier) {
+        self.tier = tier;
+        match tier {
+            MonsterTier::Normal => {}
+            MonsterTier::Champion => {
+                self.max_hp *= 2.4;
+                self.hp = self.max_hp;
+                self.damage *= 1.35;
+                self.transform.scale *= 1.22;
+                self.radius *= 1.18;
+                self.shadow_radius *= 1.22;
+                self.tint = [1.18, 0.92, 0.62];
+                self.ai_skill_cooldown = 2.0;
+            }
+            MonsterTier::Boss => {
+                self.max_hp *= 5.5;
+                self.hp = self.max_hp;
+                self.damage *= 1.65;
+                self.transform.scale *= 1.42;
+                self.radius *= 1.35;
+                self.shadow_radius *= 1.45;
+                self.tint = [1.22, 0.72, 0.72];
+                self.ai_skill_cooldown = 1.8;
+            }
+        }
     }
 }
 

@@ -15,10 +15,10 @@ use std::time::Instant;
 use game_kit_gfx::{BackendPreference, GfxDevice, SamplerDesc};
 use game_kit_host::input::{Button, InputHost};
 use game_kit_host::sdl::{
-    SdlEvent, SdlWindow, WindowConfig, SCANCODE_1, SCANCODE_2, SCANCODE_A, SCANCODE_BACKSPACE,
-    SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_ESCAPE, SCANCODE_F, SCANCODE_I, SCANCODE_LEFT,
-    SCANCODE_Q, SCANCODE_RETURN, SCANCODE_RIGHT, SCANCODE_S, SCANCODE_SPACE, SCANCODE_TAB,
-    SCANCODE_UP, SCANCODE_W, SCANCODE_Y,
+    SdlEvent, SdlWindow, WindowConfig, SCANCODE_1, SCANCODE_2, SCANCODE_3, SCANCODE_4, SCANCODE_A,
+    SCANCODE_BACKSPACE, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_ESCAPE, SCANCODE_F,
+    SCANCODE_I, SCANCODE_K, SCANCODE_LEFT, SCANCODE_Q, SCANCODE_RETURN, SCANCODE_RIGHT, SCANCODE_S,
+    SCANCODE_SPACE, SCANCODE_TAB, SCANCODE_UP, SCANCODE_W, SCANCODE_Y,
 };
 use openrunic_formats::dat::{self, HashDict};
 use openrunic_formats::l10n::{Language, StringTable};
@@ -41,8 +41,8 @@ use openrunic_world::entity::{EntityKind, EntityState, Faction};
 use openrunic_world::gameplay::{SimEvent, SimInput};
 use openrunic_world::quest::{TUT_COMBAT, TUT_INTERACT, TUT_MENU, TUT_MOVE};
 use openrunic_world::{
-    pick_loot_slot_tag, roll_loot_item, GameWorld, ItemKind, PlayerInventory, PlayerProfile,
-    MAX_BAG_SLOTS,
+    pick_loot_slot_tag, roll_loot_item, GameWorld, ItemKind, MonsterTier, PlayerInventory,
+    PlayerProfile, SkillBook, MAX_BAG_SLOTS,
 };
 
 use crate::cli::{parse_args, Command, InspectArgs, PackArgs, RunArgs, USAGE};
@@ -590,6 +590,7 @@ fn warp_to_layout(
     };
     let prev_profile = world.profile.clone();
     let prev_inventory = world.inventory.clone();
+    let prev_skills = world.skills.clone();
     let prev_quests = world.quests.clone();
     let prev_vitals = world
         .player()
@@ -631,6 +632,7 @@ fn warp_to_layout(
         kept.mark_visited(&next_world.scene.name);
         next_world.profile = kept;
         next_world.inventory = prev_inventory;
+        next_world.skills = prev_skills;
         next_world.quests = prev_quests;
         next_world.quests.pending_tutorial = None;
         loader::recompute_world_stats(&mut next_world);
@@ -714,9 +716,9 @@ fn build_save_data(world: &GameWorld) -> SaveData {
         bag_items: world.inventory.encode_bag(),
         id_scrolls: world.inventory.id_scrolls,
         tp_scrolls: world.inventory.tp_scrolls,
-        skill_points: 1,
-        learned_skills: Vec::new(),
-        hotbar: Vec::new(),
+        skill_points: world.skills.skill_points,
+        learned_skills: world.skills.encode_ranks(),
+        hotbar: world.skills.encode_hotbar(),
         saved_epoch_secs: SaveData::now_epoch_secs(),
     }
 }
@@ -775,6 +777,15 @@ fn apply_save_to_world(
         save.tp_scrolls,
     );
     world.inventory.ensure_starter_gear(save.class_id);
+    world.skills.restore(
+        save.class_id,
+        save.skill_points,
+        &save.learned_skills,
+        &save.hotbar,
+    );
+    if let Some(v) = vfs {
+        loader::hydrate_world_skills(v, world);
+    }
     loader::recompute_world_stats(world);
     if let Some(v) = vfs {
         loader::sync_player_equipment_visuals(v, pack, world);
@@ -935,7 +946,10 @@ fn pet_name_for(idx: usize, zh: bool) -> &'static str {
 }
 
 fn apply_xp_and_level_up(world: &mut GameWorld, xp: u32, zh: bool) {
+    let prev_lv = world.profile.level;
     if world.profile.add_xp(xp) {
+        let gained = world.profile.level.saturating_sub(prev_lv).max(1);
+        world.skills.skill_points += gained;
         loader::recompute_world_stats(world);
         if let Some(p) = world.player_mut() {
             p.hp = p.max_hp;
@@ -1114,6 +1128,10 @@ enum AppScreen {
     Inventory {
         cursor: usize,
     },
+    SkillTree {
+        tree_idx: usize,
+        cursor: usize,
+    },
     NpcDialog {
         speaker: String,
         body: String,
@@ -1139,6 +1157,7 @@ impl AppScreen {
             Self::Playing => "playing",
             Self::Paused { .. } => "paused",
             Self::Inventory { .. } => "inventory",
+            Self::SkillTree { .. } => "skills",
             Self::NpcDialog { .. } => "dialog",
             Self::Death { .. } => "death",
         }
@@ -1169,6 +1188,7 @@ enum PauseAction {
     Resume,
     Save,
     Bag,
+    Skills,
     Zones,
     Options,
     Controls,
@@ -1187,6 +1207,7 @@ struct NavInput {
     action: bool,
     pause: bool,
     bag: bool,
+    skills: bool,
     delete: bool,
     tab_l: bool,
     tab_r: bool,
@@ -1404,6 +1425,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             show_controls: true,
         },
         Some("bag" | "inventory") => AppScreen::Inventory { cursor: 0 },
+        Some("skills" | "skill" | "skilltree") => AppScreen::SkillTree {
+            tree_idx: 0,
+            cursor: 0,
+        },
         Some("dialog") => AppScreen::NpcDialog {
             speaker: "Commander Vale".into(),
             body: npc_greeting("Commander Vale", zh),
@@ -1663,6 +1688,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             nav.delete = true;
                         } else if scancode == SCANCODE_I || scancode == SCANCODE_TAB {
                             nav.bag = true;
+                        } else if scancode == SCANCODE_K {
+                            nav.skills = true;
                         } else if scancode == SCANCODE_UP || scancode == SCANCODE_W {
                             nav.up = true;
                         } else if scancode == SCANCODE_DOWN || scancode == SCANCODE_S {
@@ -1681,6 +1708,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             sim_in.use_hp_potion = true;
                         } else if is_playing && scancode == SCANCODE_2 {
                             sim_in.use_mp_potion = true;
+                        } else if is_playing && scancode == SCANCODE_3 {
+                            sim_in.cast_skill = Some(0);
+                        } else if is_playing && scancode == SCANCODE_4 {
+                            sim_in.cast_skill = Some(1);
                         } else if is_playing
                             && (scancode == SCANCODE_F
                                 || (scancode == SCANCODE_E && !world.camera.free_cam))
@@ -1828,6 +1859,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     if gframe.presses[Button::X as usize] {
                         sim_in.attack_pressed = true;
                     }
+                    if gframe.presses[Button::Y as usize] {
+                        sim_in.cast_skill = Some(0);
+                    }
+                    if gframe.presses[Button::B as usize] {
+                        sim_in.cast_skill = Some(1);
+                    }
                     if win.key_down(SCANCODE_A) || win.key_down(SCANCODE_LEFT) {
                         sim_in.move_axis[0] -= 1.0;
                     }
@@ -1875,6 +1912,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     mp,
                     level: world.profile.level,
                     gold: world.profile.gold,
+                    bag_count: world.inventory.bag.len(),
+                    skill_ranks: world.skills.total_ranks(),
+                    stash_gold: stash.gold,
                     has_save: !slots.is_empty(),
                     has_pet: world.pet().is_some(),
                     interact_prompt: pre_prompt.as_deref(),
@@ -1937,7 +1977,17 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     ReplayKey::Interact => sim_in.interact_pressed = true,
                     ReplayKey::HpPotion => sim_in.use_hp_potion = true,
                     ReplayKey::MpPotion => sim_in.use_mp_potion = true,
-                    ReplayKey::Delete => nav.delete = true,
+                    ReplayKey::Delete => {
+                        nav.delete = true;
+                        if is_playing && world.quests.pending_tutorial.is_none() {
+                            sim_in.cast_skill = Some(0);
+                        }
+                    }
+                    ReplayKey::Skills => nav.skills = true,
+                    ReplayKey::Skill1 => sim_in.cast_skill = Some(0),
+                    ReplayKey::Skill2 => sim_in.cast_skill = Some(1),
+                    ReplayKey::TabL => nav.tab_l = true,
+                    ReplayKey::TabR => nav.tab_r = true,
                 }
             }
             if is_playing {
@@ -1996,6 +2046,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         pause_actions.push((
             PauseAction::Bag,
             strings.tr("Character / Bag", "角色与背包").to_string(),
+        ));
+        pause_actions.push((
+            PauseAction::Skills,
+            strings.tr("Skill Tree", "技能树").to_string(),
         ));
         if !available_zones.is_empty() {
             pause_actions.push((
@@ -2057,6 +2111,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 } else if nav.bag {
                     play_click(&mut audio, vfs.as_ref());
                     next_screen = Some(AppScreen::Inventory { cursor: 0 });
+                } else if nav.skills {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::SkillTree {
+                        tree_idx: 0,
+                        cursor: 0,
+                    });
                 }
             }
             AppScreen::MainMenu { cursor } => {
@@ -2596,6 +2656,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             PauseAction::Bag => {
                                 next_screen = Some(AppScreen::Inventory { cursor: 0 });
                             }
+                            PauseAction::Skills => {
+                                next_screen = Some(AppScreen::SkillTree {
+                                    tree_idx: 0,
+                                    cursor: 0,
+                                });
+                            }
                             PauseAction::Zones => {
                                 next_screen = Some(AppScreen::ZoneSelect {
                                     cursor: 0,
@@ -2768,7 +2834,109 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         ));
                     }
                 }
-                if nav.cancel || nav.bag || nav.pause {
+                if nav.tab_l || nav.tab_r || nav.skills {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::SkillTree {
+                        tree_idx: 0,
+                        cursor: 0,
+                    });
+                } else if nav.cancel || nav.bag || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
+            AppScreen::SkillTree { tree_idx, cursor } => {
+                if nav.tab_l || nav.left {
+                    *tree_idx = (*tree_idx + 2) % 3;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.tab_r || nav.right {
+                    *tree_idx = (*tree_idx + 1) % 3;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                let ids: Vec<String> = world
+                    .skills
+                    .defs
+                    .iter()
+                    .filter(|d| d.tree_idx == *tree_idx % 3)
+                    .map(|d| d.id.clone())
+                    .collect();
+                if !ids.is_empty() {
+                    if nav.up {
+                        *cursor = (*cursor + ids.len() - 1) % ids.len();
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.down {
+                        *cursor = (*cursor + 1) % ids.len();
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    let sid = &ids[*cursor % ids.len()];
+                    if nav.confirm {
+                        if world.skills.learn(sid) {
+                            loader::recompute_world_stats(&mut world);
+                            play_click(&mut audio, vfs.as_ref());
+                            let dname = world
+                                .skills
+                                .get_def(sid)
+                                .map(|d| d.display_name(zh).to_string())
+                                .unwrap_or_else(|| sid.clone());
+                            toast = Some((
+                                if zh {
+                                    format!("已升级：{dname} ({})", world.skills.rank(sid))
+                                } else {
+                                    format!("Learned: {dname} (Lv.{})", world.skills.rank(sid))
+                                },
+                                1.8,
+                            ));
+                        } else if world.skills.skill_points == 0 {
+                            toast = Some((
+                                if zh {
+                                    "技能点不足".into()
+                                } else {
+                                    "No skill points available".into()
+                                },
+                                1.6,
+                            ));
+                        }
+                    }
+                    if nav.action {
+                        if world.skills.rank(sid) == 0 {
+                            toast = Some((
+                                if zh {
+                                    "请先学习该技能".into()
+                                } else {
+                                    "Learn this skill first".into()
+                                },
+                                1.6,
+                            ));
+                        } else {
+                            let cur_slot = world.skills.hotbar_slot_of(sid);
+                            let next_slot = match cur_slot {
+                                Some(0) => 1,
+                                Some(1) => 0,
+                                _ => 0,
+                            };
+                            if world.skills.bind_hotbar(next_slot, sid) {
+                                play_click(&mut audio, vfs.as_ref());
+                                let key = if next_slot == 0 { "Y" } else { "B" };
+                                toast = Some((
+                                    if zh {
+                                        format!("已绑定至按键 [{key}]")
+                                    } else {
+                                        format!("Bound to [{key}]")
+                                    },
+                                    1.6,
+                                ));
+                            }
+                        }
+                    }
+                }
+                if nav.bag {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Inventory { cursor: 0 });
+                } else if nav.cancel || nav.skills || nav.pause {
                     play_click(&mut audio, vfs.as_ref());
                     next_screen = Some(AppScreen::Playing);
                 }
@@ -2879,6 +3047,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         if let (Some(prof), Some(ref v)) = (live_swap_profile, &vfs) {
             if world.showcase_mode {
                 world.inventory = PlayerInventory::default();
+                world.skills = SkillBook::default();
             }
             let (old_p, old_pet) = loader::spawn_or_replace_player_and_pet(
                 v,
@@ -3094,6 +3263,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             | AppScreen::Options { .. }
             | AppScreen::Paused { .. }
             | AppScreen::Inventory { .. }
+            | AppScreen::SkillTree { .. }
             | AppScreen::ZoneSelect { .. }
             | AppScreen::Death { .. } => Vec::new(),
         };
@@ -3138,52 +3308,80 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     play_bank_sfx(&mut audio, "MetalFlesh", SFX_HIT, 0.95, wp);
                 }
                 SimEvent::EntityDied { entity, .. } => {
-                    let wp = world
+                    let info = world
                         .entities
                         .iter()
                         .find(|e| e.id == entity)
-                        .map(|e| e.transform.position);
+                        .map(|e| (e.transform.position, e.tier));
+                    let wp = info.map(|(p, _)| p);
+                    let tier = info.map(|(_, t)| t).unwrap_or(MonsterTier::Normal);
                     play_bank_sfx(&mut audio, "GoblinDeath", SFX_DEATH, 1.0, wp);
-                    apply_xp_and_level_up(&mut world, 35, zh);
+                    let xp_gain = match tier {
+                        MonsterTier::Normal => 35,
+                        MonsterTier::Champion => 90,
+                        MonsterTier::Boss => 240,
+                    };
+                    apply_xp_and_level_up(&mut world, xp_gain, zh);
                     if let Some(pos) = wp {
                         let seed = world.profile.world_seed
                             ^ loot_seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
                             ^ (entity as u64);
                         loot_seq = loot_seq.wrapping_add(1);
+                        let tier_gold = match tier {
+                            MonsterTier::Normal => 1.0,
+                            MonsterTier::Champion => 2.5,
+                            MonsterTier::Boss => 6.0,
+                        };
                         let gold_amt = (10 + world.profile.level * 5 + (seed % 11) as u32) as f32
+                            * tier_gold
                             * (1.0 + world.derived.gold_find * 0.01);
                         world.spawn_ground_loot(
                             pos + Vec3::new(-0.35, 0.0, 0.15),
                             None,
                             gold_amt.round() as u32,
                         );
-                        if (seed & 0xFF) < 150 {
-                            let tag = pick_loot_slot_tag(seed ^ 0x55aa);
+                        let drops = match tier {
+                            MonsterTier::Boss => 2,
+                            MonsterTier::Champion => 1,
+                            MonsterTier::Normal => usize::from((seed & 0xFF) < 150),
+                        };
+                        let boost = world.profile.difficulty as u32 * 18
+                            + match tier {
+                                MonsterTier::Normal => 0,
+                                MonsterTier::Champion => 50,
+                                MonsterTier::Boss => 140,
+                            };
+                        for di in 0..drops {
+                            let dseed = seed ^ (di as u64).wrapping_mul(0x2545_f491_4f6c_dd1d);
+                            let tag = pick_loot_slot_tag(dseed ^ 0x55aa);
                             let tpl = match (&mut item_db, &vfs) {
-                                (Some(db), Some(v)) => db.pick_slot(v, tag, seed),
+                                (Some(db), Some(v)) => db.pick_slot(v, tag, dseed),
                                 _ => None,
                             };
                             let mut item = roll_loot_item(
-                                world.profile.level,
-                                seed ^ 0xa5a5,
-                                world.profile.difficulty as u32 * 18,
+                                world.profile.level + u32::from(tier != MonsterTier::Normal),
+                                dseed ^ 0xa5a5,
+                                boost,
                                 tag,
                                 tpl.as_ref(),
                             );
                             let col = item.rarity.color();
                             item.uid = world.inventory.alloc_uid();
-                            world.spawn_ground_loot(
-                                pos + Vec3::new(0.4, 0.0, -0.25),
-                                Some(item),
-                                0,
-                            );
+                            let off =
+                                Vec3::new(0.45 + di as f32 * 0.55, 0.0, -0.25 + di as f32 * 0.35);
+                            world.spawn_ground_loot(pos + off, Some(item), 0);
                             world.particles.spawn_burst(
-                                pos + Vec3::new(0.4, 0.5, -0.25),
-                                10,
+                                pos + off + Vec3::new(0.0, 0.5, 0.0),
+                                12,
                                 col,
-                                3.2,
+                                3.6,
                             );
                         }
+                    }
+                    if tier == MonsterTier::Boss
+                        && advance_quest(&mut world, "defeat_boss", 1, zh, &mut toast)
+                    {
+                        quest_autosave = true;
                     }
                     if advance_quest(&mut world, "slay_foes", 1, zh, &mut toast) {
                         quest_autosave = true;
@@ -3228,6 +3426,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             }
                         }
                     }
+                }
+                SimEvent::SkillCast { pos, .. } => {
+                    play_bank_sfx(&mut audio, "SwordSwing", SFX_SWING, 1.0, Some(pos));
                 }
                 SimEvent::PlayerDied => {
                     player_died_now = true;
@@ -3456,6 +3657,20 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         rend.ensure_ui_icon(dev, v, icat, &mut ui_art, &it.icon);
                     }
                 }
+            } else if matches!(screen, AppScreen::SkillTree { .. }) {
+                if let (Some(ref v), Some(ref icat)) = (&vfs, &icon_catalog) {
+                    for def in &world.skills.defs {
+                        rend.ensure_ui_icon(dev, v, icat, &mut ui_art, &def.icon);
+                    }
+                }
+            } else if matches!(screen, AppScreen::Playing) {
+                if let (Some(ref v), Some(ref icat)) = (&vfs, &icon_catalog) {
+                    for sid in &world.skills.hotbar {
+                        if let Some(def) = world.skills.get_def(sid) {
+                            rend.ensure_ui_icon(dev, v, icat, &mut ui_art, &def.icon);
+                        }
+                    }
+                }
             }
             let menu_refs: Vec<&str> = menu_actions.iter().map(|(_, s)| s.as_str()).collect();
             let pause_refs: Vec<&str> = pause_actions.iter().map(|(_, s)| s.as_str()).collect();
@@ -3586,6 +3801,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 AppScreen::Inventory { cursor } => UiScreen::Inventory {
                     cursor: *cursor,
                     stash_gold: stash.gold,
+                },
+                AppScreen::SkillTree { tree_idx, cursor } => UiScreen::SkillTree {
+                    tree_idx: *tree_idx,
+                    cursor: *cursor,
                 },
                 AppScreen::NpcDialog { speaker, body } => UiScreen::NpcDialog { speaker, body },
                 AppScreen::Death {
