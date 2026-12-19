@@ -8,8 +8,7 @@ use game_kit_host::font::FontAtlas;
 use openrunic_formats::math::{Mat4, Vec3};
 use openrunic_world::entity::{EntityKind, Faction};
 use openrunic_world::{
-    skill_tree_names, EquipSlot, GameWorld, ItemKind, MonsterTier, SkillKind, ALL_EQUIP_SLOTS,
-    MAX_BAG_SLOTS,
+    skill_tree_names, GameWorld, ItemKind, MonsterTier, SkillKind, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
 };
 
 use crate::hud::{build_arpg_hud_with_art, HudArt, HudBatch};
@@ -99,6 +98,7 @@ pub struct ServiceEntry {
     pub color: [f32; 4],
     pub icon: String,
     pub is_gem: bool,
+    pub delta: Option<(String, bool)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2809,35 +2809,36 @@ fn draw_inventory(
             it.rarity.color(),
             &atlas.truncate_to_width(&head, 0.58 * s, tw - 12.0 * s),
         );
-        let mut sub = it.summary_line(zh);
-        if (it.identified || it.rarity == openrunic_world::Rarity::Normal)
-            && matches!(it.kind, ItemKind::Equipment(_))
-        {
-            if let ItemKind::Equipment(es) = it.kind {
-                let cmp = inv.get_equipped(es);
-                if es == EquipSlot::MainHand {
-                    let cur = cmp.map(|c| c.avg_dmg()).unwrap_or(0.0);
-                    let diff = it.avg_dmg() - cur;
-                    if diff.abs() >= 0.5 {
-                        sub.push_str(&format!("   ({diff:+.0} DMG)"));
-                    }
-                } else if it.armor > 0.1 {
-                    let cur = cmp.map(|c| c.armor).unwrap_or(0.0);
-                    let diff = it.armor - cur;
-                    if diff.abs() >= 0.5 {
-                        sub.push_str(&format!("   ({diff:+.0} ARM)"));
-                    }
-                }
-            }
-        }
+        let sub = it.summary_line(zh);
+        let delta = it.compare_against_equipped(inv, zh);
+        let delta_w = delta
+            .as_ref()
+            .map(|(txt, _)| atlas.measure_text(txt, 0.54 * s) + 10.0 * s)
+            .unwrap_or(0.0);
         batch.text(
             atlas,
             tx + 6.0 * s,
             ty + 17.0 * s,
             0.52 * s,
             TEXT_MAIN,
-            &atlas.truncate_to_width(&sub, 0.52 * s, tw - 12.0 * s),
+            &atlas.truncate_to_width(&sub, 0.52 * s, (tw - 14.0 * s - delta_w).max(60.0 * s)),
         );
+        if let Some((dtxt, is_up)) = delta {
+            let dcol = if is_up {
+                [0.38, 0.96, 0.48, 1.0]
+            } else {
+                [1.0, 0.44, 0.40, 1.0]
+            };
+            let dw = atlas.measure_text(&dtxt, 0.54 * s);
+            batch.text(
+                atlas,
+                tx + tw - dw - 6.0 * s,
+                ty + 16.8 * s,
+                0.54 * s,
+                dcol,
+                &dtxt,
+            );
+        }
     } else {
         draw_centered(
             batch,
@@ -3315,6 +3316,7 @@ fn draw_service_list(
                 "mp" => art.icon_mp_potion,
                 "id" => art.icon_id_scroll,
                 "tp" => art.icon_tp_scroll,
+                "quest" => art.icon_quest_sigil,
                 _ if e.is_gem => art.icon_ember,
                 _ => None,
             });
@@ -3327,12 +3329,37 @@ fn draw_service_list(
                     iy,
                     isz,
                     isz,
-                    [e.color[0] * 0.3, e.color[1] * 0.3, e.color[2] * 0.3, 0.9],
+                    [
+                        e.color[0] * 0.28,
+                        e.color[1] * 0.28,
+                        e.color[2] * 0.28,
+                        0.92,
+                    ],
+                );
+                let glyph = match e.icon.as_str() {
+                    "?" => "?",
+                    "reforge" => "RF",
+                    "respec" => "SP",
+                    _ => "•",
+                };
+                draw_centered(
+                    batch,
+                    atlas,
+                    ix + isz * 0.5,
+                    iy + isz * 0.28,
+                    0.66 * s,
+                    e.color,
+                    glyph,
                 );
             }
             batch.border_rect(atlas, ix, iy, isz, isz, 0.8, e.color);
             let tx = ix + isz + 8.0 * s;
             let pr_w = atlas.measure_text(&e.price_label, 0.58 * s);
+            let delta_w = e
+                .delta
+                .as_ref()
+                .map(|(txt, _)| atlas.measure_text(txt, 0.50 * s) + 10.0 * s)
+                .unwrap_or(0.0);
             batch.text(
                 atlas,
                 tx,
@@ -3347,8 +3374,28 @@ fn draw_service_list(
                 ry + 16.0 * s,
                 0.48 * s,
                 TEXT_DIM,
-                &atlas.truncate_to_width(&e.sub, 0.48 * s, rw - isz - pr_w - 28.0 * s),
+                &atlas.truncate_to_width(
+                    &e.sub,
+                    0.48 * s,
+                    (rw - isz - pr_w - delta_w - 28.0 * s).max(60.0 * s),
+                ),
             );
+            if let Some((ref dtxt, is_up)) = e.delta {
+                let dcol = if is_up {
+                    [0.38, 0.96, 0.48, 1.0]
+                } else {
+                    [1.0, 0.44, 0.40, 1.0]
+                };
+                let dw = atlas.measure_text(dtxt, 0.50 * s);
+                batch.text(
+                    atlas,
+                    rx + rw - pr_w - dw - 16.0 * s,
+                    ry + 16.0 * s,
+                    0.50 * s,
+                    dcol,
+                    dtxt,
+                );
+            }
             batch.text(
                 atlas,
                 rx + rw - pr_w - 8.0 * s,
@@ -3627,7 +3674,15 @@ mod tests {
                 cursor: 0,
                 gold: 120,
                 stash_gold: None,
-                entries: &[],
+                entries: &[ServiceEntry {
+                    name: "Tempered Blade".into(),
+                    sub: "22-30 DMG".into(),
+                    price_label: "90G".into(),
+                    color: [0.40, 0.74, 1.0, 1.0],
+                    icon: String::new(),
+                    is_gem: false,
+                    delta: Some(("+12 DMG".into(), true)),
+                }],
                 empty_msg: "Empty",
                 hint: "[B] Close",
             },

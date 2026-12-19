@@ -1353,6 +1353,42 @@ impl SkillBook {
         self.hotbar.iter().position(|s| s == id)
     }
 
+    /// Number of invested skill ranks that can be refunded (keeps 1 free starter rank).
+    pub fn respec_refundable_points(&self) -> u32 {
+        let total: u32 = self.ranks.values().map(|&r| r as u32).sum();
+        total.saturating_sub(1)
+    }
+
+    /// Gold cost to respec spent skill points (free for Lv.1-3 novices, modest gold afterwards).
+    pub fn respec_cost(&self, level: u32) -> u32 {
+        let pts = self.respec_refundable_points();
+        if pts == 0 || level <= 3 {
+            0
+        } else {
+            pts * 45
+        }
+    }
+
+    /// Refund all non-starter skill ranks back into `skill_points` and reset hotbar to starter.
+    /// Returns the number of refunded skill points.
+    pub fn respec(&mut self) -> u32 {
+        let refundable = self.respec_refundable_points();
+        if refundable == 0 {
+            return 0;
+        }
+        self.ranks.clear();
+        self.cooldowns.clear();
+        self.hotbar = Default::default();
+        if let Some(first) = self.defs.first() {
+            self.ranks.insert(first.id.clone(), 1);
+            if first.kind != SkillKind::Passive {
+                self.hotbar[0] = first.id.clone();
+            }
+        }
+        self.skill_points = self.skill_points.saturating_add(refundable);
+        refundable
+    }
+
     pub fn tick(&mut self, dt: f32) {
         self.cooldowns.retain(|_, v| {
             *v -= dt;
@@ -1494,5 +1530,18 @@ mod tests {
         sb2.restore(0, sb.skill_points, &enc, &hb);
         assert_eq!(sb2.rank("seismicslam"), 1);
         assert_eq!(sb2.hotbar[1], "seismicslam");
+
+        // Respec refunds all non-starter ranks and resets hotbar cleanly.
+        assert_eq!(sb2.respec_refundable_points(), 2);
+        assert_eq!(sb2.respec_cost(2), 0);
+        assert_eq!(sb2.respec_cost(6), 90);
+        let refunded = sb2.respec();
+        assert_eq!(refunded, 2);
+        assert_eq!(sb2.rank("flamehammer"), 1);
+        assert_eq!(sb2.rank("seismicslam"), 0);
+        assert_eq!(sb2.rank("bulwark"), 0);
+        assert_eq!(sb2.hotbar[0], "flamehammer");
+        assert!(sb2.hotbar[1].is_empty());
+        assert_eq!(sb2.respec_refundable_points(), 0);
     }
 }

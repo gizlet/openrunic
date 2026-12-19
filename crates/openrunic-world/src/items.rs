@@ -247,6 +247,121 @@ impl ItemInstance {
         (self.min_dmg + self.max_dmg) * 0.5
     }
 
+    /// Total effective damage score (base average damage + flat Damage/ElemDmg/Strength affixes & gems).
+    pub fn effective_dmg(&self) -> f32 {
+        let mut d = self.avg_dmg();
+        for a in &self.affixes {
+            match a.stat {
+                StatKind::Damage | StatKind::ElemDmg => d += a.value,
+                StatKind::Strength => d += a.value * 0.6,
+                _ => {}
+            }
+        }
+        for &(st, v) in &self.socketed_gems {
+            match st {
+                StatKind::Damage | StatKind::ElemDmg => d += v,
+                StatKind::Strength => d += v * 0.6,
+                _ => {}
+            }
+        }
+        d
+    }
+
+    /// Total effective armor score (base armor + Armor/Vitality affixes & gems).
+    pub fn effective_armor(&self) -> f32 {
+        let mut arm = self.armor;
+        for a in &self.affixes {
+            if a.stat == StatKind::Armor {
+                arm += a.value;
+            }
+        }
+        for &(st, v) in &self.socketed_gems {
+            if st == StatKind::Armor {
+                arm += v;
+            }
+        }
+        arm
+    }
+
+    /// Total effective HP bonus from affixes & socketed gems.
+    pub fn effective_hp(&self) -> f32 {
+        let mut hp = 0.0;
+        for a in &self.affixes {
+            match a.stat {
+                StatKind::MaxHp => hp += a.value,
+                StatKind::Vitality => hp += a.value * 6.0,
+                _ => {}
+            }
+        }
+        for &(st, v) in &self.socketed_gems {
+            match st {
+                StatKind::MaxHp => hp += v,
+                StatKind::Vitality => hp += v * 6.0,
+                _ => {}
+            }
+        }
+        hp
+    }
+
+    /// Side-by-side stat delta summary against the currently equipped item in the matching slot.
+    /// Returns `Some((delta_text, is_net_upgrade))` for identified equipment items.
+    pub fn compare_against_equipped(
+        &self,
+        inv: &PlayerInventory,
+        zh: bool,
+    ) -> Option<(String, bool)> {
+        if !self.identified && self.rarity != Rarity::Normal {
+            return None;
+        }
+        let ItemKind::Equipment(slot) = self.kind else {
+            return None;
+        };
+        let cmp = if slot == EquipSlot::Ring1 {
+            if inv.get_equipped(EquipSlot::Ring1).is_none()
+                || inv.get_equipped(EquipSlot::Ring2).is_none()
+            {
+                None
+            } else {
+                inv.get_equipped(EquipSlot::Ring1)
+            }
+        } else {
+            inv.get_equipped(slot)
+        };
+        let Some(cur) = cmp else {
+            return Some((if zh { "[空槽]" } else { "[NEW]" }.into(), true));
+        };
+        let d_dmg = self.effective_dmg() - cur.effective_dmg();
+        let d_arm = self.effective_armor() - cur.effective_armor();
+        let d_hp = self.effective_hp() - cur.effective_hp();
+        let mut parts: Vec<String> = Vec::new();
+        if d_dmg.abs() >= 0.5 {
+            parts.push(if zh {
+                format!("{d_dmg:+.0}攻")
+            } else {
+                format!("{d_dmg:+.0} DMG")
+            });
+        }
+        if d_arm.abs() >= 0.5 {
+            parts.push(if zh {
+                format!("{d_arm:+.0}甲")
+            } else {
+                format!("{d_arm:+.0} ARM")
+            });
+        }
+        if d_hp.abs() >= 1.0 && parts.len() < 2 {
+            parts.push(if zh {
+                format!("{d_hp:+.0}血")
+            } else {
+                format!("{d_hp:+.0} HP")
+            });
+        }
+        if parts.is_empty() {
+            return Some((if zh { "持平" } else { "EVEN" }.into(), true));
+        }
+        let score = d_dmg * 1.4 + d_arm + d_hp * 0.25;
+        Some((parts.join(" "), score >= 0.0))
+    }
+
     pub fn display_name(&self, zh: bool) -> String {
         if self.identified || self.rarity == Rarity::Normal {
             self.name.clone()
@@ -1045,6 +1160,112 @@ pub fn roll_loot_item(
     }
 }
 
+/// Roll a mystery equipment piece from Basko the Gambler with elevated Rare & Unique odds.
+pub fn roll_gamble_item(
+    level: u32,
+    seed: u64,
+    slot_tag: ItemSlotTag,
+    tpl: Option<&ItemTemplate>,
+    uid: u64,
+) -> ItemInstance {
+    let r = splitmix64(seed ^ 0x6a09_e667_f3bc_c908) % 100;
+    let rarity_boost: u32 = if r < 14 {
+        260 // Unique
+    } else if r < 50 {
+        115 // Rare
+    } else if r < 86 {
+        40 // Magic
+    } else {
+        0 // Normal
+    };
+    let mut it = roll_loot_item(
+        level.max(1),
+        seed ^ 0xbb67_ae85_84ca_a73b,
+        rarity_boost,
+        slot_tag,
+        tpl,
+    );
+    if r < 14 && it.rarity < Rarity::Unique {
+        it.rarity = Rarity::Unique;
+        it.min_dmg *= 1.18;
+        it.max_dmg *= 1.18;
+        it.armor *= 1.18;
+        it.value = (it.value as f32 * 1.35) as u32;
+        if it.affixes.len() < 3 {
+            let (_, aff, _) = roll_random_affix(level.max(1), seed ^ 0x3c6e_f372);
+            it.affixes.push(aff);
+        }
+    }
+    it.identified = true;
+    it.uid = uid;
+    it
+}
+
+/// Transmute 3 socketable Ember Gems into a stronger higher-tier Ember Gem.
+pub fn upgrade_gem_tier(gems: &[ItemInstance], seed: u64, uid: u64) -> Option<ItemInstance> {
+    if gems.len() < 3 {
+        return None;
+    }
+    let mut best_stat = StatKind::Damage;
+    let mut max_val = 20i32;
+    let mut max_lvl = 1u32;
+    let mut max_rarity = Rarity::Normal;
+    for g in gems.iter().take(3) {
+        if let ItemKind::Gem { stat, value_x10 } = g.kind {
+            if value_x10 >= max_val {
+                max_val = value_x10;
+                best_stat = stat;
+            }
+            max_lvl = max_lvl.max(g.level);
+            if g.rarity > max_rarity {
+                max_rarity = g.rarity;
+            }
+        } else {
+            return None;
+        }
+    }
+    let next_rarity = match max_rarity {
+        Rarity::Normal => Rarity::Magic,
+        Rarity::Magic => Rarity::Rare,
+        Rarity::Rare | Rarity::Unique | Rarity::Set => Rarity::Unique,
+    };
+    let boosted = max_val + 25 + ((splitmix64(seed) % 10) as i32);
+    let tier_prefix = match next_rarity {
+        Rarity::Magic => "Refined",
+        Rarity::Rare => "Radiant",
+        _ => "Prismatic",
+    };
+    let stat_word = match best_stat {
+        StatKind::Damage | StatKind::ElemDmg | StatKind::Strength => "Blood Ember",
+        StatKind::Armor | StatKind::MaxHp | StatKind::Vitality => "Iron Ember",
+        StatKind::CritChance | StatKind::Dexterity => "Chaos Ember",
+        _ => "Void Ember",
+    };
+    Some(ItemInstance {
+        uid,
+        template_id: format!("transmuted_gem_{}", next_rarity as u8),
+        name: format!("{tier_prefix} {stat_word}"),
+        kind: ItemKind::Gem {
+            stat: best_stat,
+            value_x10: boosted,
+        },
+        rarity: next_rarity,
+        level: max_lvl + 1,
+        icon: String::new(),
+        mesh: String::new(),
+        wardrobe_mesh: String::new(),
+        min_dmg: 0.0,
+        max_dmg: 0.0,
+        armor: 0.0,
+        sockets: 0,
+        socketed_gems: Vec::new(),
+        affixes: Vec::new(),
+        enchants: 0,
+        identified: true,
+        value: (35 + max_lvl * 25) * (next_rarity as u32 + 1),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,5 +1302,52 @@ mod tests {
                 .len(),
             1
         );
+
+        // Live gear comparison vs equipped weapon & empty chest/helm slot.
+        let strong_wp = roll_gamble_item(8, 42, ItemSlotTag::MainHand, None, 9001);
+        assert!(strong_wp.identified);
+        let (delta_txt, is_up) = strong_wp.compare_against_equipped(&inv2, false).unwrap();
+        assert!(
+            is_up,
+            "Lv.8 gamble sword should beat starter weapon: {delta_txt}"
+        );
+        assert!(delta_txt.contains("DMG"));
+
+        let helm = roll_gamble_item(4, 77, ItemSlotTag::Helm, None, 9002);
+        let (helm_delta, helm_up) = helm.compare_against_equipped(&inv2, false).unwrap();
+        assert!(helm_up);
+        assert_eq!(helm_delta, "[NEW]");
+
+        // Transmuting 3 gems produces an upgraded higher-tier gem.
+        let mk_gem = |uid: u64| ItemInstance {
+            uid,
+            template_id: "rough_ember".into(),
+            name: "Rough Ember".into(),
+            kind: ItemKind::Gem {
+                stat: StatKind::Damage,
+                value_x10: 30,
+            },
+            rarity: Rarity::Normal,
+            level: 2,
+            icon: String::new(),
+            mesh: String::new(),
+            wardrobe_mesh: String::new(),
+            min_dmg: 0.0,
+            max_dmg: 0.0,
+            armor: 0.0,
+            sockets: 0,
+            socketed_gems: Vec::new(),
+            affixes: Vec::new(),
+            enchants: 0,
+            identified: true,
+            value: 20,
+        };
+        let upgraded = upgrade_gem_tier(&[mk_gem(1), mk_gem(2), mk_gem(3)], 123, 99).unwrap();
+        assert_eq!(upgraded.rarity, Rarity::Magic);
+        if let ItemKind::Gem { value_x10, .. } = upgraded.kind {
+            assert!(value_x10 >= 55);
+        } else {
+            panic!("expected upgraded gem");
+        }
     }
 }

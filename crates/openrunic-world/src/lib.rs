@@ -34,9 +34,9 @@ pub use entity::{
 pub use fog::FogOfWar;
 pub use gameplay::{InteractTarget, SimEvent, SimInput};
 pub use items::{
-    pick_loot_slot_tag, roll_loot_item, roll_random_affix, DerivedStats, EquipSlot, GroundLoot,
-    ItemInstance, ItemKind, PlayerInventory, Rarity, RolledAffix, StatKind, ALL_EQUIP_SLOTS,
-    MAX_BAG_SLOTS,
+    pick_loot_slot_tag, roll_gamble_item, roll_loot_item, roll_random_affix, upgrade_gem_tier,
+    DerivedStats, EquipSlot, GroundLoot, ItemInstance, ItemKind, PlayerInventory, Rarity,
+    RolledAffix, StatKind, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
 };
 pub use logic::{Affix, LogicGroup, LogicRuntime, LogicWire, SkillEvent, Timeline, TriggerBox};
 pub use particles::{Particle, ParticleEmitter, ParticleSystem};
