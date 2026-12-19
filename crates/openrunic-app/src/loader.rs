@@ -15,6 +15,7 @@ use openrunic_formats::ogre_material::MaterialLibrary;
 use openrunic_formats::ogre_mesh::{self, OgreMesh, OgreVertex};
 use openrunic_formats::ogre_skeleton::{self, OgreSkeleton};
 use openrunic_formats::particle::{self, ParticleEmitterDef};
+use openrunic_formats::skills as skill_fmt;
 use openrunic_formats::units::UnitTemplate;
 use openrunic_formats::vfs::Vfs;
 use openrunic_pack::PackedDataset;
@@ -2334,10 +2335,19 @@ fn spawn_or_replace_player_and_pet_inner(
     }
     world.spawn_entity(pet);
     world.inventory.ensure_starter_gear(cls.id);
+    world.skills.ensure_class(cls.id);
+    hydrate_world_skills(vfs, world);
     recompute_world_stats(world);
     sync_player_equipment_visuals(vfs, pack, world);
 
     (old_player, old_pet)
+}
+
+pub fn hydrate_world_skills(vfs: &Vfs, world: &mut GameWorld) {
+    let tpls = skill_fmt::load_class_skills(vfs, world.profile.class_id);
+    if !tpls.is_empty() {
+        world.skills.hydrate_from_templates(&tpls);
+    }
 }
 
 pub fn recompute_world_stats(world: &mut GameWorld) {

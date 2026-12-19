@@ -16,6 +16,7 @@ pub mod logic;
 pub mod particles;
 pub mod quest;
 pub mod scene;
+pub mod skills;
 
 use std::collections::HashMap;
 
@@ -43,6 +44,10 @@ pub use scene::{
     EnvironmentState, Interactable, PointLight, SceneMaterial, StaticBatch, StaticVertex,
     WorldScene,
 };
+pub use skills::{
+    tree_names as skill_tree_names, ActiveBuff, BuffKind, Element, MonsterTier, SkillBook,
+    SkillDef, SkillKind,
+};
 
 /// Active physical/magical projectile simulated in [`GameWorld`].
 #[derive(Clone, Debug)]
@@ -58,6 +63,7 @@ pub struct Projectile {
     pub lifetime: f32,
     pub piercing: bool,
     pub aoe_radius: f32,
+    pub debuff: Option<(BuffKind, f32, f32)>,
     pub color: [f32; 4],
     pub hit_ids: Vec<u32>,
 }
@@ -212,6 +218,7 @@ pub struct GameWorld {
     pub profile: PlayerProfile,
     pub inventory: PlayerInventory,
     pub derived: DerivedStats,
+    pub skills: SkillBook,
     pub quests: QuestLog,
     pub showcase_mode: bool,
     pub time: f32,
@@ -248,6 +255,7 @@ impl GameWorld {
             profile: PlayerProfile::default(),
             inventory: PlayerInventory::default(),
             derived: DerivedStats::default(),
+            skills: SkillBook::default(),
             quests: QuestLog::default(),
             showcase_mode: false,
             time: 0.0,
@@ -312,7 +320,7 @@ impl GameWorld {
         base_spd: f32,
     ) {
         let lv_bonus = self.profile.level.saturating_sub(1) as f32;
-        let d = self.inventory.compute_stats(
+        let mut d = self.inventory.compute_stats(
             self.profile.strength,
             self.profile.dexterity,
             self.profile.focus,
@@ -322,6 +330,11 @@ impl GameWorld {
             base_dmg + lv_bonus * 2.5,
             base_spd,
         );
+        let (p_dmg, p_arm, p_crit) = self.skills.passive_bonuses();
+        d.min_dmg *= 1.0 + p_dmg;
+        d.max_dmg *= 1.0 + p_dmg;
+        d.armor *= 1.0 + p_arm;
+        d.crit_chance = (d.crit_chance + p_crit).clamp(5.0, 70.0);
         if let Some(mh) = self.inventory.get_equipped(EquipSlot::MainHand) {
             self.profile.weapon_name = mh.name.clone();
         }

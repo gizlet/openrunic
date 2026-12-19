@@ -38,6 +38,11 @@ pub enum ReplayKey {
     HpPotion,
     MpPotion,
     Delete,
+    Skills,
+    Skill1,
+    Skill2,
+    TabL,
+    TabR,
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +100,9 @@ pub struct ReplaySnapshot<'a> {
     pub mp: f32,
     pub level: u32,
     pub gold: u32,
+    pub bag_count: usize,
+    pub skill_ranks: u32,
+    pub stash_gold: u32,
     pub has_save: bool,
     pub has_pet: bool,
     pub interact_prompt: Option<&'a str>,
@@ -140,6 +148,11 @@ impl ReplayRunner {
                         Some("hp" | "l2" | "1") => ReplayKey::HpPotion,
                         Some("mp" | "r2" | "2") => ReplayKey::MpPotion,
                         Some("delete" | "y") => ReplayKey::Delete,
+                        Some("skills" | "k") => ReplayKey::Skills,
+                        Some("skill1" | "3") => ReplayKey::Skill1,
+                        Some("skill2" | "4") => ReplayKey::Skill2,
+                        Some("tab_l" | "l1") => ReplayKey::TabL,
+                        Some("tab_r" | "r1") => ReplayKey::TabR,
                         _ => return Err(format!("replay line {ln}: unknown key")),
                     };
                     cmds.push(ReplayCmd::Press(k));
@@ -281,6 +294,15 @@ impl ReplayRunner {
         } else if let Some(v) = expr.strip_prefix("gold>=") {
             let need: u32 = v.trim().parse().unwrap_or(0);
             snap.gold >= need
+        } else if let Some(v) = expr.strip_prefix("bag>=") {
+            let need: usize = v.trim().parse().unwrap_or(0);
+            snap.bag_count >= need
+        } else if let Some(v) = expr.strip_prefix("skills>=") {
+            let need: u32 = v.trim().parse().unwrap_or(0);
+            snap.skill_ranks >= need
+        } else if let Some(v) = expr.strip_prefix("stash_gold>=") {
+            let need: u32 = v.trim().parse().unwrap_or(0);
+            snap.stash_gold >= need
         } else if let Some(v) = expr.strip_prefix("level>=") {
             let need: u32 = v.trim().parse().unwrap_or(1);
             snap.level >= need

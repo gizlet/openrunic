@@ -8,7 +8,10 @@ use game_kit_gfx::TextureId;
 use game_kit_host::font::FontAtlas;
 use openrunic_formats::math::{Mat4, Vec3};
 use openrunic_world::entity::{EntityKind, Faction};
-use openrunic_world::{EquipSlot, GameWorld, ItemKind, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS};
+use openrunic_world::{
+    skill_tree_names, EquipSlot, GameWorld, ItemKind, MonsterTier, SkillKind, ALL_EQUIP_SLOTS,
+    MAX_BAG_SLOTS,
+};
 
 use crate::hud::{build_arpg_hud_ex, HudBatch};
 use crate::renderer::FrameStats;
@@ -159,6 +162,10 @@ pub enum UiScreen<'a> {
     Inventory {
         cursor: usize,
         stash_gold: u32,
+    },
+    SkillTree {
+        tree_idx: usize,
+        cursor: usize,
     },
     NpcDialog {
         speaker: &'a str,
@@ -363,6 +370,9 @@ pub fn build_ui_frame(
         UiScreen::Inventory { cursor, stash_gold } => draw_inventory(
             batch, atlas, width, height, s, art, zh, world, cursor, stash_gold,
         ),
+        UiScreen::SkillTree { tree_idx, cursor } => draw_skill_tree(
+            batch, atlas, width, height, s, art, zh, world, tree_idx, cursor,
+        ),
         UiScreen::NpcDialog { speaker, body } => {
             draw_npc_dialog(batch, atlas, width, height, s, zh, speaker, body)
         }
@@ -391,7 +401,7 @@ pub fn build_ui_frame(
             {
                 64.0 * s
             } else {
-                16.0 * s
+                8.0 * s
             };
             draw_toast(batch, atlas, width, s, ty, msg, alpha.clamp(0.0, 1.0));
         }
@@ -1629,6 +1639,117 @@ fn draw_playing_widgets(
                 &cnt,
             );
         }
+        // Draw bound hotbar skill icons & cooldown countdowns inside slots 3 (Y) and 4 (B).
+        for (hb_idx, bar_idx) in [(0usize, 3usize), (1usize, 4usize)] {
+            let sid = &world.skills.hotbar[hb_idx];
+            if sid.is_empty() {
+                continue;
+            }
+            let sx = sx0 + bar_idx as f32 * (slot_sz + gap);
+            if let Some(def) = world.skills.get_def(sid) {
+                if let Some(sp) = art.icon(&def.icon) {
+                    batch.sprite(
+                        sp.tex,
+                        sx + 2.0,
+                        sy + 2.0,
+                        slot_sz - 4.0,
+                        slot_sz - 4.0,
+                        sp.uv,
+                        WHITE,
+                    );
+                } else {
+                    let ec = def.element.color();
+                    batch.rect(
+                        atlas,
+                        sx + 2.0,
+                        sy + 2.0,
+                        slot_sz - 4.0,
+                        slot_sz - 4.0,
+                        [ec[0] * 0.45, ec[1] * 0.45, ec[2] * 0.45, 0.95],
+                    );
+                    let abbr: String = def.name_en.chars().take(2).collect();
+                    draw_centered(
+                        batch,
+                        atlas,
+                        sx + slot_sz * 0.5,
+                        sy + 6.5 * s,
+                        0.52 * s,
+                        ec,
+                        &abbr,
+                    );
+                }
+                let cd = world.skills.cooldown_remaining(sid);
+                if cd > 0.05 {
+                    batch.rect(
+                        atlas,
+                        sx + 1.0,
+                        sy + 1.0,
+                        slot_sz - 2.0,
+                        slot_sz - 2.0,
+                        [0.02, 0.02, 0.05, 0.72],
+                    );
+                    draw_centered(
+                        batch,
+                        atlas,
+                        sx + slot_sz * 0.5,
+                        sy + 7.0 * s,
+                        0.56 * s,
+                        GOLD_HI,
+                        &format!("{cd:.0}"),
+                    );
+                }
+                let key_lbl = if hb_idx == 0 { "Y" } else { "B" };
+                batch.text(atlas, sx + 2.0, sy + 1.0, 0.42 * s, TEXT_MAIN, key_lbl);
+            }
+        }
+
+        // Active player buff pills above HP globe.
+        if let Some(p) = world.player() {
+            let mut bx = cx - bar_w * 0.5 - 52.0 * s;
+            let by = bar_y - 18.0 * s;
+            for b in p.buffs.iter().take(4) {
+                let bc = b.kind.color();
+                batch.rect(atlas, bx, by, 26.0 * s, 11.0 * s, [0.04, 0.05, 0.10, 0.85]);
+                batch.border_rect(atlas, bx, by, 26.0 * s, 11.0 * s, 0.8, bc);
+                draw_centered(
+                    batch,
+                    atlas,
+                    bx + 13.0 * s,
+                    by + 2.0 * s,
+                    0.44 * s,
+                    bc,
+                    &format!("{}{:.0}", b.kind.short_label(), b.remaining.ceil()),
+                );
+                bx += 28.0 * s;
+            }
+        }
+
+        // Class Charge Bar right above the bottom action bar.
+        let ch_frac = (world.skills.charge / 100.0).clamp(0.0, 1.0);
+        let ch_y = bar_y - 5.5 * s;
+        batch.rect(
+            atlas,
+            cx - bar_w * 0.5,
+            ch_y,
+            bar_w,
+            3.8 * s,
+            [0.05, 0.05, 0.09, 0.9],
+        );
+        let ch_col = if world.skills.is_frenzied() {
+            [1.0, 0.30, 0.22, 1.0]
+        } else {
+            [1.0, 0.68, 0.18, 0.96]
+        };
+        if ch_frac > 0.005 {
+            batch.rect(
+                atlas,
+                cx - bar_w * 0.5,
+                ch_y,
+                bar_w * ch_frac,
+                3.8 * s,
+                ch_col,
+            );
+        }
 
         let xp_frac =
             (world.profile.xp as f32 / world.profile.xp_to_next().max(1) as f32).clamp(0.0, 1.0);
@@ -1657,9 +1778,62 @@ fn draw_playing_widgets(
         let tw = atlas.measure_text(&info, 0.62 * s);
         let pw = tw + 12.0 * s;
         let ph = 13.0 * s;
-        let py = bar_y - ph - 3.0 * s;
+        let py = bar_y - ph - 8.0 * s;
         batch.rect(atlas, cx - pw * 0.5, py, pw, ph, [0.05, 0.06, 0.11, 0.74]);
         draw_centered(batch, atlas, cx, py + 2.5 * s, 0.62 * s, GOLD, &info);
+    }
+
+    // Top-center Boss HP bar when a living Boss is within 28m.
+    if let Some(ppos) = world.player().map(|p| p.transform.position) {
+        if let Some(boss) = world
+            .entities
+            .iter()
+            .filter(|e| {
+                e.tier == MonsterTier::Boss
+                    && e.is_alive()
+                    && e.transform.position.distance(ppos) <= 28.0
+            })
+            .min_by(|a, b| {
+                a.transform
+                    .position
+                    .distance(ppos)
+                    .total_cmp(&b.transform.position.distance(ppos))
+            })
+        {
+            let bw = 208.0 * s;
+            let bh = 10.0 * s;
+            let bx = (width - bw) * 0.5;
+            let by = 22.0 * s;
+            let frac = (boss.hp / boss.max_hp.max(1.0)).clamp(0.0, 1.0);
+            draw_centered(
+                batch,
+                atlas,
+                width * 0.5,
+                by - 12.0 * s,
+                0.68 * s,
+                [1.0, 0.76, 0.34, 1.0],
+                &boss.name,
+            );
+            batch.rect(
+                atlas,
+                bx - 1.5,
+                by - 1.5,
+                bw + 3.0,
+                bh + 3.0,
+                [0.04, 0.02, 0.04, 0.92],
+            );
+            batch.rect(atlas, bx, by, bw * frac, bh, [0.84, 0.14, 0.16, 0.98]);
+            batch.border_rect(atlas, bx - 1.5, by - 1.5, bw + 3.0, bh + 3.0, 1.2, GOLD);
+            draw_centered(
+                batch,
+                atlas,
+                width * 0.5,
+                by + 1.5 * s,
+                0.48 * s,
+                WHITE,
+                &format!("{:.0} / {:.0}", boss.hp, boss.max_hp),
+            );
+        }
     }
 }
 
@@ -2202,7 +2376,12 @@ fn draw_inventory(
                 );
             }
             if !it.identified && it.rarity != openrunic_world::Rarity::Normal {
-                batch.text(atlas, sx + 2.5 * s, sy + 1.5 * s, 0.56 * s, GOLD_HI, "?");
+                let qy = if sp.is_some() {
+                    sy + 1.5 * s
+                } else {
+                    sy + 6.5 * s
+                };
+                batch.text(atlas, sx + 2.5 * s, qy, 0.54 * s, GOLD_HI, "?");
             }
             for si in 0..it.sockets.min(3) {
                 let filled = (si as usize) < it.socketed_gems.len();
@@ -2352,6 +2531,210 @@ fn draw_inventory(
             zh,
             "[D-Pad] Slot   [A] Equip/ID   [X] Drop/TP   [Y] +Stat   [B] Close",
             "[十字键] 选槽   [A] 装备/鉴定   [X] 丢弃/回城   [Y] 加点   [B] 关闭",
+        ),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_skill_tree(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    s: f32,
+    art: &UiArt,
+    zh: bool,
+    world: &GameWorld,
+    tree_idx: usize,
+    cursor: usize,
+) {
+    batch.rect(atlas, 0.0, 0.0, width, height, DIM_BG);
+    let pw = 420.0 * s;
+    let ph = 266.0 * s;
+    let px = (width - pw) * 0.5;
+    let py = (height - ph) * 0.5 - 6.0 * s;
+    batch.rect(atlas, px, py, pw, ph, PANEL_BG);
+    batch.border_rect(atlas, px, py, pw, ph, 1.6, GOLD);
+    let title = format!(
+        "{}  ·  {} ({}: {})",
+        world.profile.class_name,
+        tr(zh, "SKILLS", "技能树"),
+        tr(zh, "Pts", "点数"),
+        world.skills.skill_points
+    );
+    draw_centered(
+        batch,
+        atlas,
+        px + pw * 0.5,
+        py + 8.0 * s,
+        0.90 * s,
+        GOLD_HI,
+        &title,
+    );
+
+    // 3 tree tabs
+    let active_tree = tree_idx % 3;
+    let tabs = skill_tree_names(world.profile.class_id);
+    let tab_w = (pw - 32.0 * s) / 3.0;
+    let tab_y = py + 28.0 * s;
+    for (i, (en, cn)) in tabs.iter().enumerate() {
+        let tx = px + 16.0 * s + i as f32 * tab_w;
+        let sel = i == active_tree;
+        batch.rect(
+            atlas,
+            tx + 2.0 * s,
+            tab_y,
+            tab_w - 4.0 * s,
+            18.0 * s,
+            if sel {
+                ROW_HI
+            } else {
+                [0.08, 0.09, 0.15, 0.92]
+            },
+        );
+        batch.border_rect(
+            atlas,
+            tx + 2.0 * s,
+            tab_y,
+            tab_w - 4.0 * s,
+            18.0 * s,
+            if sel { 1.5 } else { 0.9 },
+            if sel { GOLD_HI } else { BRONZE },
+        );
+        draw_centered(
+            batch,
+            atlas,
+            tx + tab_w * 0.5,
+            tab_y + 4.5 * s,
+            0.66 * s,
+            if sel { GOLD_HI } else { TEXT_DIM },
+            tr(zh, en, cn),
+        );
+    }
+
+    let list: Vec<_> = world
+        .skills
+        .defs
+        .iter()
+        .filter(|d| d.tree_idx == active_tree)
+        .collect();
+    let sel_row = if list.is_empty() {
+        0
+    } else {
+        cursor % list.len()
+    };
+    let ry0 = tab_y + 26.0 * s;
+    let row_h = 43.0 * s;
+    for (i, def) in list.iter().enumerate() {
+        let ry = ry0 + i as f32 * (row_h + 4.0 * s);
+        let sel = i == sel_row;
+        let rank = world.skills.rank(&def.id);
+        let rx = px + 16.0 * s;
+        let rw = pw - 32.0 * s;
+        batch.rect(
+            atlas,
+            rx,
+            ry,
+            rw,
+            row_h,
+            if sel {
+                ROW_HI
+            } else {
+                [0.08, 0.09, 0.15, 0.92]
+            },
+        );
+        batch.border_rect(
+            atlas,
+            rx,
+            ry,
+            rw,
+            row_h,
+            if sel { 1.7 } else { 0.9 },
+            if sel {
+                GOLD_HI
+            } else if rank > 0 {
+                def.element.color()
+            } else {
+                BRONZE
+            },
+        );
+        let isz = 32.0 * s;
+        let ix = rx + 6.0 * s;
+        let iy = ry + (row_h - isz) * 0.5;
+        if let Some(sp) = art.icon(&def.icon) {
+            batch.sprite(sp.tex, ix, iy, isz, isz, sp.uv, WHITE);
+        } else {
+            let ec = def.element.color();
+            batch.rect(
+                atlas,
+                ix,
+                iy,
+                isz,
+                isz,
+                [ec[0] * 0.35, ec[1] * 0.35, ec[2] * 0.35, 0.95],
+            );
+            let abbr: String = def.name_en.chars().take(2).collect();
+            draw_centered(
+                batch,
+                atlas,
+                ix + isz * 0.5,
+                iy + 11.0 * s,
+                0.64 * s,
+                ec,
+                &abbr,
+            );
+        }
+        batch.border_rect(atlas, ix, iy, isz, isz, 1.0, def.element.color());
+
+        let tx = ix + isz + 10.0 * s;
+        let bind_tag = match world.skills.hotbar_slot_of(&def.id) {
+            Some(0) => "  [Y]",
+            Some(1) => "  [B]",
+            Some(2) => "  [5]",
+            _ => "",
+        };
+        let hdr = format!(
+            "{}  ({}/{}){bind_tag}",
+            def.display_name(zh),
+            rank,
+            def.max_level
+        );
+        batch.text(
+            atlas,
+            tx,
+            ry + 5.0 * s,
+            0.68 * s,
+            if rank > 0 { GOLD_HI } else { TEXT_MAIN },
+            &atlas.truncate_to_width(&hdr, 0.68 * s, rw - 135.0 * s),
+        );
+        let meta = if def.kind == SkillKind::Passive {
+            tr(zh, "Passive", "被动").to_string()
+        } else {
+            let r_eff = rank.max(1);
+            format!("MP {:.0}  CD {:.1}s", def.scaled_mana(r_eff), def.cooldown)
+        };
+        batch.text(
+            atlas,
+            rx + rw - 86.0 * s,
+            ry + 6.0 * s,
+            0.54 * s,
+            [0.54, 0.86, 1.0, 0.96],
+            &meta,
+        );
+        let desc = atlas.truncate_to_width(def.description(zh), 0.52 * s, rw - isz - 24.0 * s);
+        batch.text(atlas, tx, ry + 23.0 * s, 0.52 * s, TEXT_DIM, &desc);
+    }
+
+    draw_hint_bar(
+        batch,
+        atlas,
+        width,
+        height,
+        s,
+        tr(
+            zh,
+            "[Up/Dn] Skill   [L1/R1] Tree   [A] Learn   [X] Bind Y/B   [B] Close",
+            "[上下] 选技能   [L1/R1] 切换系   [A] 学习/升级   [X] 绑定 Y/B   [B] 关闭",
         ),
     );
 }
