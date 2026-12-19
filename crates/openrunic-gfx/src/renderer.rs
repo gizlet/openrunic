@@ -156,6 +156,7 @@ struct CachedStaticDraw {
     tex_has_alpha: bool,
     depth_write: bool,
     vertex_colour: bool,
+    is_null_placeholder: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1117,6 +1118,14 @@ impl Renderer {
         } else {
             mat.rim_strength
         };
+        let is_null_placeholder = mat.texture.as_deref().is_some_and(|t| {
+            let base = t
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(t)
+                .to_ascii_lowercase();
+            base.starts_with("null_01") || base == "null.png" || base == "null.dds"
+        });
         let entry = CachedStaticDraw {
             key: pkey,
             tex,
@@ -1152,6 +1161,7 @@ impl Renderer {
             tex_has_alpha,
             depth_write: mat.depth_write,
             vertex_colour: mat.vertex_colour,
+            is_null_placeholder,
         };
         self.material_draw_cache.insert(cache_key, entry);
         entry
@@ -1596,6 +1606,7 @@ impl Renderer {
                 false
             };
             let has_attachments = !ent.attachments.is_empty();
+            let has_modular = !ent.modular_parts.is_empty();
             let skel_ref = ent
                 .skeleton_key
                 .as_ref()
@@ -1603,7 +1614,7 @@ impl Renderer {
             let need_bone_worlds = has_attachments
                 && skel_ref.is_some()
                 && (!reuse_skin || !self.entity_bone_worlds.contains_key(&ent.id));
-            let skin_mats = if reuse_skin && !need_bone_worlds {
+            let skin_mats = if reuse_skin && !need_bone_worlds && !has_modular {
                 None
             } else {
                 skel_ref.map(|skel| {
@@ -1668,6 +1679,9 @@ impl Renderer {
                 };
                 let mut uniform = cached.uniform;
                 uniform.model = model.to_cols_array();
+                uniform.tint[0] *= ent.tint[0];
+                uniform.tint[1] *= ent.tint[1];
+                uniform.tint[2] *= ent.tint[2];
                 if flash > 0.0 {
                     uniform.emissive[0] += flash * 0.9;
                     uniform.emissive[1] += flash * 0.45;
@@ -1687,6 +1701,91 @@ impl Renderer {
                     tex: cached.tex,
                     uniform,
                 });
+            }
+
+            // Skinned modular wardrobe overlays (e.g. equipped armor sets sharing hero's pose).
+            if has_modular {
+                for (pi, part_key) in ent.modular_parts.iter().enumerate() {
+                    let Some(pmesh) = world.meshes.get(part_key) else {
+                        continue;
+                    };
+                    for (si, sm) in pmesh.submeshes.iter().enumerate() {
+                        if sm.indices.is_empty() {
+                            continue;
+                        }
+                        let cached = self.resolve_cached_material(
+                            gpu,
+                            &world.scene,
+                            &sm.material,
+                            true,
+                            vfs,
+                            pack,
+                        );
+                        if cached.is_null_placeholder {
+                            continue;
+                        }
+                        let bind = pmesh.submesh_vertices(si);
+                        let slot_id = 1024 + pi * 64 + si;
+                        let (vbo, ibo, index_type, ic) = if sm.has_skinning {
+                            if reuse_skin && self.skinned_meshes.contains_key(&(ent.id, slot_id)) {
+                                let gm = self.skinned_meshes.get_mut(&(ent.id, slot_id)).unwrap();
+                                gm.last_used = self.frame_index;
+                                (gm.vbo, gm.ibo, gm.index_type, gm.index_count)
+                            } else if let Some(ref mats) = skin_mats {
+                                skin_vertices(bind, mats, &mut self.scratch_skinned);
+                                let skinned_clone = std::mem::take(&mut self.scratch_skinned);
+                                let res = self.upload_skinned_submesh(
+                                    gpu,
+                                    ent.id,
+                                    slot_id,
+                                    &skinned_clone,
+                                    &sm.indices,
+                                    cached.vertex_colour,
+                                );
+                                self.scratch_skinned = skinned_clone;
+                                res?
+                            } else {
+                                self.ensure_static_entity_submesh(
+                                    gpu,
+                                    part_key,
+                                    si,
+                                    bind,
+                                    &sm.indices,
+                                    cached.vertex_colour,
+                                )?
+                            }
+                        } else {
+                            self.ensure_static_entity_submesh(
+                                gpu,
+                                part_key,
+                                si,
+                                bind,
+                                &sm.indices,
+                                cached.vertex_colour,
+                            )?
+                        };
+                        let mut uniform = cached.uniform;
+                        uniform.model = model.to_cols_array();
+                        uniform.tint[0] *= ent.tint[0];
+                        uniform.tint[1] *= ent.tint[1];
+                        uniform.tint[2] *= ent.tint[2];
+                        if flash > 0.0 {
+                            uniform.emissive[0] += flash * 0.9;
+                            uniform.emissive[1] += flash * 0.45;
+                            uniform.emissive[2] += flash * 0.35;
+                        }
+                        self.scratch_draws.push(PreparedDraw {
+                            key: cached.key,
+                            dist_bucket: (ent_dist / 10.0).clamp(0.0, 255.0) as u8,
+                            vbo,
+                            ibo,
+                            index_type,
+                            index_count: ic,
+                            tex: cached.tex,
+                            uniform,
+                        });
+                    }
+                }
             }
 
             // Rigid bone-mounted attachments (weapons, shields, armor props).

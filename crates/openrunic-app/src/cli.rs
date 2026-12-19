@@ -105,6 +105,7 @@ pub struct PackArgs {
     pub max_meshes: Option<usize>,
     pub filter: Option<String>,
     pub jobs: usize,
+    pub transcode_intro: bool,
 }
 
 impl Default for PackArgs {
@@ -118,6 +119,7 @@ impl Default for PackArgs {
             max_meshes: None,
             filter: None,
             jobs: 0,
+            transcode_intro: false,
         }
     }
 }
@@ -129,7 +131,7 @@ USAGE:
   openrunic --demo-scene [OPTIONS]
   openrunic --data <DIR> [--layout <PATH> | --levelset <PATH> [--seed <N>] | --mesh <PATH> | --unit <PATH>] [OPTIONS]
   openrunic inspect --data <DIR> [--stats] [--audit] [--filter <SUBSTR>] [--list-layouts] [--list-meshes] [--list-units] [--dump-dat <PATH>] [--extract <PATH> --out <FILE>]
-  openrunic pack --input <DIR> --output <OUT> [--max-tex 256] [--lod-ratio 0.65] [--jobs <N>] [--filter <SUBSTR>] [--max-textures <N>] [--max-meshes <N>]
+  openrunic pack --input <DIR> --output <OUT> [--max-tex 256] [--lod-ratio 0.65] [--jobs <N>] [--filter <SUBSTR>] [--transcode-intro] [--max-textures <N>] [--max-meshes <N>]
 
 RUN OPTIONS:
   --demo-scene            Launch built-in zero-asset procedural courtyard showcase
@@ -332,6 +334,7 @@ fn parse_pack(args: &[String]) -> Result<PackArgs, String> {
                     .parse()
                     .map_err(|_| "invalid --jobs")?;
             }
+            "--transcode-intro" => out.transcode_intro = true,
             other => return Err(format!("unknown pack argument: {other}")),
         }
         i += 1;

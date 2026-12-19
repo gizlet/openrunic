@@ -469,6 +469,18 @@ fn parse_material_body(
                 let v = tokens[2].parse().unwrap_or(0.0);
                 mat.pass.scroll_anim = [u, v];
             }
+            (Scope::TexUnit, "wave_xform") if tokens.len() >= 6 => {
+                // e.g. `wave_xform scroll_x sine 1.0 0.07 0.0 -0.1` -> gentle UV drift on water.
+                let kind = tokens[1].to_ascii_lowercase();
+                let freq: f32 = tokens[4].parse().unwrap_or(0.0);
+                let amp: f32 = tokens.get(6).and_then(|t| t.parse().ok()).unwrap_or(0.08);
+                let rate = (freq * amp.signum() * amp.abs().clamp(0.03, 0.4)).clamp(-0.35, 0.35);
+                if kind == "scroll_x" {
+                    mat.pass.scroll_anim[0] = rate;
+                } else if kind == "scroll_y" {
+                    mat.pass.scroll_anim[1] = rate;
+                }
+            }
             _ => {}
         }
 

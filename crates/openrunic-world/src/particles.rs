@@ -1,6 +1,7 @@
 //! Capped CPU billboard particle pool with lifetime, color/size ramps, and additive/alpha modes.
 
 use openrunic_formats::math::Vec3;
+use openrunic_formats::particle::ParticleEmitterDef;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Particle {
@@ -95,6 +96,75 @@ impl ParticleEmitter {
             color_start: [0.35, 0.92, 1.0, 0.9],
             color_end: [0.55, 0.32, 1.0, 0.0],
             gravity: -0.1,
+            additive: true,
+            enabled: true,
+        }
+    }
+
+    /// Build a runtime emitter from a parsed TL2 binary particle `.LAYOUT` or OGRE `.particle` def.
+    pub fn from_def(origin: Vec3, def: &ParticleEmitterDef, rate_scale: f32) -> Self {
+        let dir = Vec3::from_array(def.direction).normalize_or(Vec3::Y);
+        let spd = (def.velocity_min + def.velocity_max) * 0.5;
+        let base_size = ((def.width + def.height) * 0.5).clamp(0.08, 3.0);
+        let jitter = (def.angle_deg / 45.0).clamp(0.15, 2.0) * (spd * 0.35 + 0.25);
+        Self {
+            position: origin + Vec3::from_array(def.offset),
+            rate: (def.rate * rate_scale).clamp(0.5, 45.0),
+            accum: 0.0,
+            spread: def.spread.clamp(0.04, 3.5),
+            base_vel: dir * spd,
+            vel_jitter: Vec3::new(
+                jitter,
+                (def.velocity_max - def.velocity_min) * 0.5 + 0.2,
+                jitter,
+            ),
+            lifetime_min: def.ttl_min.clamp(0.1, 6.0),
+            lifetime_max: def.ttl_max.clamp(def.ttl_min.max(0.1), 8.0),
+            size_start: (base_size * def.scale_start).clamp(0.05, 3.2),
+            size_end: (base_size * def.scale_end).clamp(0.01, 3.2),
+            color_start: def.color_start,
+            color_end: def.color_end,
+            gravity: def.gravity,
+            additive: def.additive,
+            enabled: true,
+        }
+    }
+
+    pub fn snow(position: Vec3) -> Self {
+        Self {
+            position,
+            rate: 18.0,
+            accum: 0.0,
+            spread: 11.0,
+            base_vel: Vec3::new(-0.6, -2.4, 0.35),
+            vel_jitter: Vec3::new(0.45, 0.35, 0.45),
+            lifetime_min: 2.2,
+            lifetime_max: 3.6,
+            size_start: 0.14,
+            size_end: 0.08,
+            color_start: [0.92, 0.96, 1.0, 0.65],
+            color_end: [0.92, 0.96, 1.0, 0.0],
+            gravity: 0.0,
+            additive: false,
+            enabled: true,
+        }
+    }
+
+    pub fn portal(position: Vec3, color: [f32; 3]) -> Self {
+        Self {
+            position,
+            rate: 14.0,
+            accum: 0.0,
+            spread: 0.9,
+            base_vel: Vec3::new(0.0, 1.1, 0.0),
+            vel_jitter: Vec3::new(0.4, 0.35, 0.4),
+            lifetime_min: 0.7,
+            lifetime_max: 1.4,
+            size_start: 0.32,
+            size_end: 0.04,
+            color_start: [color[0], color[1], color[2], 0.9],
+            color_end: [color[0] * 0.6, color[1] * 0.6, 1.0, 0.0],
+            gravity: -0.2,
             additive: true,
             enabled: true,
         }
@@ -197,6 +267,13 @@ impl ParticleSystem {
     }
 
     pub fn step(&mut self, dt: f32) {
+        self.step_around(dt, None, f32::INFINITY);
+    }
+
+    /// Advance particles, emitting only from emitters within `max_dist` of `focus` (when set) so
+    /// offscreen torches/portals do not starve the handheld particle pool.
+    pub fn step_around(&mut self, dt: f32, focus: Option<Vec3>, max_dist: f32) {
+        let max_d2 = max_dist * max_dist;
         // Advance and expire existing particles.
         let mut i = 0;
         while i < self.particles.len() {
@@ -216,6 +293,11 @@ impl ParticleSystem {
         for em in &mut self.emitters {
             if !em.enabled || em.rate <= 0.0 {
                 continue;
+            }
+            if let Some(fp) = focus {
+                if em.position.distance_sq(fp) > max_d2 {
+                    continue;
+                }
             }
             em.accum += em.rate * dt;
             while em.accum >= 1.0 {
