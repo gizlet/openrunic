@@ -1564,6 +1564,9 @@ impl Renderer {
 
         // Dynamic / skeletal entities
         for ent in &world.entities {
+            if ent.hidden {
+                continue;
+            }
             let Some(mesh) = world.meshes.get(&ent.mesh_key) else {
                 continue;
             };

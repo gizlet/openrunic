@@ -5,8 +5,8 @@ use std::f32::consts::PI;
 
 use openrunic_formats::math::Vec3;
 
-use crate::entity::{EntityKind, EntityState, Faction};
-use crate::GameWorld;
+use crate::entity::{EntityKind, EntityState, Faction, PetState};
+use crate::{GameWorld, Projectile};
 
 #[derive(Clone, Debug, Default)]
 pub struct SimInput {
@@ -92,7 +92,8 @@ impl GameWorld {
         }
         let mut best_npc: Option<(f32, String, InteractTarget)> = None;
         for e in &self.entities {
-            if e.id == p.id || e.kind != EntityKind::Npc || !e.can_talk || !e.is_alive() {
+            if e.id == p.id || e.kind != EntityKind::Npc || !e.can_talk || e.hidden || !e.is_alive()
+            {
                 continue;
             }
             let d = pp.distance(e.transform.position);
@@ -144,6 +145,8 @@ pub enum SimEvent {
     PotionUsed {
         is_hp: bool,
     },
+    PlayerDied,
+    PetReturned,
 }
 
 pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<SimEvent> {
@@ -224,6 +227,17 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
         if let Some(p) = world.entities.iter_mut().find(|e| e.id == pid) {
             p.attack_cooldown = (p.attack_cooldown - dt).max(0.0);
             p.mp = (p.mp + dt * 4.0).min(p.max_mp);
+            if p.knockback_vel.length_sq() > 0.04 {
+                p.transform.position = world.collision.move_and_slide(
+                    p.transform.position,
+                    [p.knockback_vel.x * dt, p.knockback_vel.z * dt],
+                    p.radius,
+                );
+                let damp = (-9.5 * dt).exp();
+                p.knockback_vel *= damp;
+            } else {
+                p.knockback_vel = Vec3::ZERO;
+            }
 
             if p.is_alive() {
                 if input.use_hp_potion && world.profile.potions_hp > 0 && p.hp < p.max_hp - 0.5 {
@@ -244,11 +258,22 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                 {
                     p.state = EntityState::Attack;
                     p.attack_timer = 0.42;
-                    p.attack_cooldown = 0.48;
+                    p.attack_cooldown = if p.weapon_style.is_ranged() {
+                        0.40
+                    } else {
+                        0.46
+                    };
                     p.attack_hit_applied = false;
                     world.move_target = None;
                     world.move_path.clear();
-                    p.anim.play("Attack", false, 0.08);
+                    let req_clip = p.weapon_style.attack_clip();
+                    let chosen_clip = p
+                        .skeleton_key
+                        .as_ref()
+                        .and_then(|k| world.skeletons.get(k))
+                        .and_then(|sk| sk.find_animation(req_clip).map(|_| req_clip))
+                        .unwrap_or("Attack");
+                    p.anim.play(chosen_clip, false, 0.08);
                     events.push(SimEvent::AttackSwing { attacker: pid });
                 }
 
@@ -256,7 +281,8 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
                     EntityState::Attack => {
                         p.attack_timer -= dt;
                         p.velocity = Vec3::ZERO;
-                        if !p.attack_hit_applied && p.attack_timer <= 0.24 {
+                        let hit_rem = (0.42 - p.attack_hit_time.clamp(0.06, 0.34)).max(0.05);
+                        if !p.attack_hit_applied && p.attack_timer <= hit_rem {
                             p.attack_hit_applied = true;
                             pending_attack = Some((
                                 pid,
@@ -340,16 +366,36 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
         }
 
         if let Some((attacker, origin, fwd, range, dmg)) = pending_attack {
-            apply_melee_arc(
-                world,
-                attacker,
-                Faction::Player,
-                origin,
-                fwd,
-                range,
-                dmg,
-                &mut events,
-            );
+            let style = world.player().map(|p| p.weapon_style).unwrap_or_default();
+            if style.is_ranged() {
+                let is_cannon = style == crate::entity::WeaponAnimStyle::Cannon;
+                world.spawn_projectile(Projectile {
+                    id: 0,
+                    owner: attacker,
+                    faction: Faction::Player,
+                    pos: origin + Vec3::new(0.0, 1.05, 0.0) + fwd * 0.65,
+                    vel: fwd * if is_cannon { 14.0 } else { 18.0 },
+                    radius: if is_cannon { 0.45 } else { 0.32 },
+                    damage: dmg,
+                    knockback: if is_cannon { 6.5 } else { 3.0 },
+                    lifetime: 1.15,
+                    piercing: false,
+                    aoe_radius: if is_cannon { 2.2 } else { 0.0 },
+                    color: style.projectile_color(),
+                    hit_ids: Vec::new(),
+                });
+            } else {
+                apply_melee_arc(
+                    world,
+                    attacker,
+                    Faction::Player,
+                    origin,
+                    fwd,
+                    range,
+                    dmg,
+                    &mut events,
+                );
+            }
         }
 
         world
@@ -380,7 +426,21 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
             if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pet_id) {
                 pet.attack_cooldown = (pet.attack_cooldown - dt).max(0.0);
                 pet.hp = (pet.hp + dt * 2.0).min(pet.max_hp);
-                if pet.is_alive() {
+                if let PetState::ReturningToTown { ref mut remaining } = pet.pet_state {
+                    pet.hidden = true;
+                    *remaining -= dt;
+                    if *remaining <= 0.0 {
+                        pet.pet_state = PetState::Follow;
+                        pet.hidden = false;
+                        let gy = world.collision.sample_ground_y_near(
+                            ppos.x + 1.4,
+                            ppos.z - 1.2,
+                            ppos.y,
+                        );
+                        pet.transform.position = Vec3::new(ppos.x + 1.4, gy, ppos.z - 1.2);
+                        events.push(SimEvent::PetReturned);
+                    }
+                } else if pet.is_alive() {
                     let dist_owner = pet.transform.position.distance(ppos);
                     if dist_owner > 16.0 {
                         // Catch up smoothly if the player warped or outran the pet.
@@ -475,10 +535,23 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
     let mut monster_attacks = Vec::new();
     let entity_count = world.entities.len();
     for i in 0..entity_count {
-        if world.entities[i].kind != EntityKind::Monster || !world.entities[i].is_alive() {
+        if world.entities[i].kind != EntityKind::Monster
+            || !world.entities[i].is_alive()
+            || world.entities[i].hidden
+        {
             continue;
         }
         let e = &mut world.entities[i];
+        if e.knockback_vel.length_sq() > 0.04 {
+            e.transform.position = world.collision.move_and_slide(
+                e.transform.position,
+                [e.knockback_vel.x * dt, e.knockback_vel.z * dt],
+                e.radius,
+            );
+            e.knockback_vel *= (-9.5 * dt).exp();
+        } else {
+            e.knockback_vel = Vec3::ZERO;
+        }
         if e.move_speed <= 0.01 && e.damage <= 0.01 {
             // Stationary training dummy: never chases or attacks.
             continue;
@@ -564,17 +637,31 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
             );
             let dist = to.length();
             if dist > 0.35 {
-                let dir = to / dist;
+                let mut dir = to / dist;
                 let spd = if chase {
                     e.move_speed
                 } else {
                     e.move_speed * 0.45
                 };
+                if e.ai_stuck_timer > 0.0 {
+                    e.ai_stuck_timer = (e.ai_stuck_timer - dt).max(0.0);
+                    let perp = Vec3::new(-dir.z * e.ai_strafe_sign, 0.0, dir.x * e.ai_strafe_sign);
+                    dir = (dir * 0.35 + perp * 0.94).normalize_or(dir);
+                }
+                let prev_p = e.transform.position;
                 e.transform.position = world.collision.move_and_slide(
                     e.transform.position,
                     [dir.x * spd * dt, dir.z * spd * dt],
                     e.radius,
                 );
+                if chase
+                    && dt > 1e-4
+                    && e.transform.position.distance(prev_p) < spd * dt * 0.18
+                    && e.ai_stuck_timer <= 0.0
+                {
+                    e.ai_stuck_timer = 0.55;
+                    e.ai_strafe_sign = -e.ai_strafe_sign;
+                }
                 e.facing_yaw = lerp_angle(e.facing_yaw, dir.x.atan2(dir.z), (dt * 8.0).min(1.0));
                 e.sync_rotation_from_yaw();
                 e.state = EntityState::Move;
@@ -599,7 +686,227 @@ pub fn step_gameplay(world: &mut GameWorld, dt: f32, input: &SimInput) -> Vec<Si
         );
     }
 
+    step_projectiles(world, dt, &mut events);
+
     events
+}
+
+fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
+    if world.projectiles.is_empty() {
+        return;
+    }
+    let mut projectiles = std::mem::take(&mut world.projectiles);
+    let mut keep = Vec::with_capacity(projectiles.len());
+    for mut pr in projectiles.drain(..) {
+        pr.lifetime -= dt;
+        if pr.lifetime <= 0.0 {
+            continue;
+        }
+        pr.pos += pr.vel * dt;
+        world.particles.spawn_burst(pr.pos, 1, pr.color, 0.8);
+        if world
+            .collision
+            .is_point_blocked(pr.pos.x, pr.pos.y, pr.pos.z)
+        {
+            world.particles.spawn_burst(pr.pos, 8, pr.color, 3.6);
+            if pr.aoe_radius > 0.1 {
+                apply_aoe_damage(
+                    world,
+                    pr.owner,
+                    pr.faction,
+                    pr.pos,
+                    pr.aoe_radius,
+                    pr.damage,
+                    pr.knockback,
+                    events,
+                );
+            }
+            continue;
+        }
+        let mut hit_any = false;
+        let mut hit_targets = Vec::new();
+        for e in &world.entities {
+            if e.id == pr.owner
+                || !e.is_alive()
+                || e.hidden
+                || e.invulnerable
+                || e.faction == pr.faction
+                || e.faction == Faction::Neutral
+                || pr.hit_ids.contains(&e.id)
+            {
+                continue;
+            }
+            let dx = e.transform.position.x - pr.pos.x;
+            let dz = e.transform.position.z - pr.pos.z;
+            let r = pr.radius + e.radius;
+            if dx * dx + dz * dz <= r * r {
+                hit_targets.push(e.id);
+                hit_any = true;
+                if !pr.piercing {
+                    break;
+                }
+            }
+        }
+        if hit_any {
+            if pr.aoe_radius > 0.1 {
+                apply_aoe_damage(
+                    world,
+                    pr.owner,
+                    pr.faction,
+                    pr.pos,
+                    pr.aoe_radius,
+                    pr.damage,
+                    pr.knockback,
+                    events,
+                );
+                world.particles.spawn_burst(pr.pos, 14, pr.color, 4.8);
+                if !pr.piercing {
+                    continue;
+                }
+            } else {
+                let dir = Vec3::new(pr.vel.x, 0.0, pr.vel.z).normalize_or(Vec3::Z);
+                for tid in hit_targets {
+                    pr.hit_ids.push(tid);
+                    apply_direct_damage(
+                        world,
+                        pr.owner,
+                        tid,
+                        pr.damage,
+                        dir * pr.knockback,
+                        false,
+                        events,
+                    );
+                }
+                world.particles.spawn_burst(pr.pos, 10, pr.color, 3.8);
+                if !pr.piercing {
+                    continue;
+                }
+            }
+        }
+        keep.push(pr);
+    }
+    world.projectiles = keep;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_aoe_damage(
+    world: &mut GameWorld,
+    attacker: u32,
+    attacker_faction: Faction,
+    center: Vec3,
+    radius: f32,
+    damage: f32,
+    knockback: f32,
+    events: &mut Vec<SimEvent>,
+) {
+    let targets: Vec<(u32, Vec3)> = world
+        .entities
+        .iter()
+        .filter(|e| {
+            e.id != attacker
+                && e.is_alive()
+                && !e.hidden
+                && !e.invulnerable
+                && e.faction != attacker_faction
+                && e.faction != Faction::Neutral
+        })
+        .filter_map(|e| {
+            let to = Vec3::new(
+                e.transform.position.x - center.x,
+                0.0,
+                e.transform.position.z - center.z,
+            );
+            if to.length() <= radius + e.radius {
+                Some((e.id, to.normalize_or(Vec3::Z) * knockback))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (tid, kb) in targets {
+        apply_direct_damage(world, attacker, tid, damage, kb, false, events);
+    }
+}
+
+pub fn apply_direct_damage(
+    world: &mut GameWorld,
+    attacker: u32,
+    target: u32,
+    damage: f32,
+    knockback_vel: Vec3,
+    is_crit: bool,
+    events: &mut Vec<SimEvent>,
+) {
+    let Some(idx) = world.entities.iter().position(|e| e.id == target) else {
+        return;
+    };
+    if !world.entities[idx].is_alive() || world.entities[idx].invulnerable {
+        return;
+    }
+    let e = &mut world.entities[idx];
+    e.hp = (e.hp - damage.max(1.0)).max(0.0);
+    e.hit_flash = 1.0;
+    if e.move_speed > 0.01 {
+        e.knockback_vel = knockback_vel;
+    }
+    let pos = e.transform.position;
+    let is_player = e.kind == EntityKind::Player;
+    let died = e.hp <= 0.0;
+    let name = e.name.clone();
+    let guid = e.layout_guid;
+    if died {
+        e.state = EntityState::Dead;
+        e.anim.play("Die", false, 0.15);
+    } else if e.state != EntityState::Attack {
+        e.state = EntityState::Hit;
+        e.state_timer = 0.20;
+        let has_hit = e
+            .skeleton_key
+            .as_ref()
+            .and_then(|k| world.skeletons.get(k))
+            .is_some_and(|sk| sk.find_animation("Hit").is_some());
+        if has_hit {
+            e.anim.play("Hit", false, 0.06);
+        }
+    }
+    let col = if is_player {
+        [1.0, 0.28, 0.26, 1.0]
+    } else if is_crit {
+        [1.0, 0.62, 0.16, 1.0]
+    } else {
+        [1.0, 0.92, 0.38, 1.0]
+    };
+    let label = if is_crit {
+        format!("-{:.0}!", damage.round())
+    } else {
+        format!("-{:.0}", damage.round())
+    };
+    world.push_floating_text(pos + Vec3::new(0.0, 1.85, 0.0), label, col);
+    events.push(SimEvent::EntityHit {
+        attacker,
+        target,
+        damage,
+    });
+    if died {
+        if is_player {
+            events.push(SimEvent::PlayerDied);
+        } else {
+            events.push(SimEvent::EntityDied {
+                entity: target,
+                name,
+            });
+            if guid != 0 {
+                world.logic.emit_event(guid, "Monster Killed");
+                let any_left = world
+                    .entities
+                    .iter()
+                    .any(|o| o.layout_guid == guid && o.is_alive());
+                if !any_left {
+                    world.logic.emit_event(guid, "All Monsters Dead");
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -618,6 +925,8 @@ fn apply_melee_arc(
     for e in &mut world.entities {
         if e.id == attacker
             || !e.is_alive()
+            || e.hidden
+            || e.invulnerable
             || e.faction == attacker_faction
             || e.faction == Faction::Neutral
         {
@@ -638,6 +947,10 @@ fn apply_melee_arc(
             if dot >= 0.25 {
                 e.hp = (e.hp - damage).max(0.0);
                 e.hit_flash = 1.0;
+                if e.move_speed > 0.01 {
+                    let push_dir = if dist > 1e-4 { to / dist } else { fwd };
+                    e.knockback_vel = push_dir * 4.5;
+                }
                 hit_positions.push(e.transform.position + Vec3::new(0.0, 0.9, 0.0));
                 let col = if e.faction == Faction::Player {
                     [1.0, 0.30, 0.28, 1.0]
@@ -656,11 +969,15 @@ fn apply_melee_arc(
                 });
                 if e.hp <= 0.0 {
                     e.state = EntityState::Dead;
-                    e.anim.play("Dead", false, 0.15);
-                    events.push(SimEvent::EntityDied {
-                        entity: e.id,
-                        name: e.name.clone(),
-                    });
+                    e.anim.play("Die", false, 0.15);
+                    if e.kind == EntityKind::Player {
+                        events.push(SimEvent::PlayerDied);
+                    } else {
+                        events.push(SimEvent::EntityDied {
+                            entity: e.id,
+                            name: e.name.clone(),
+                        });
+                    }
                 } else if e.state != EntityState::Attack {
                     e.state = EntityState::Hit;
                     e.state_timer = 0.22;
@@ -737,5 +1054,68 @@ mod tests {
             .find(|e| e.id == foe_id)
             .unwrap()
             .is_alive());
+    }
+
+    #[test]
+    fn ranged_projectile_hits_and_applies_knockback() {
+        let mut world = GameWorld::new();
+        let mut hero = Entity::new("Ranger", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        hero.facing_yaw = 0.0;
+        hero.weapon_style = crate::entity::WeaponAnimStyle::Pistol;
+        hero.damage = 25.0;
+        world.spawn_entity(hero);
+
+        let mut foe = Entity::new(
+            "Target",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(0.0, 0.0, 5.0),
+        );
+        foe.hp = 100.0;
+        foe.max_hp = 100.0;
+        let foe_id = world.spawn_entity(foe);
+
+        let mut z_at_hit = None;
+        for i in 0..45 {
+            let evs = world.step(
+                1.0 / 60.0,
+                &SimInput {
+                    attack_pressed: i == 0,
+                    ..Default::default()
+                },
+            );
+            if z_at_hit.is_none()
+                && evs
+                    .iter()
+                    .any(|e| matches!(e, SimEvent::EntityHit { target, .. } if *target == foe_id))
+            {
+                z_at_hit = world
+                    .entities
+                    .iter()
+                    .find(|e| e.id == foe_id)
+                    .map(|e| e.transform.position.z);
+            }
+            if let Some(zh) = z_at_hit {
+                let cur_z = world
+                    .entities
+                    .iter()
+                    .find(|e| e.id == foe_id)
+                    .unwrap()
+                    .transform
+                    .position
+                    .z;
+                if cur_z > zh + 0.05 {
+                    break;
+                }
+            }
+        }
+        let zh = z_at_hit.expect("projectile should have hit foe");
+        let f = world.entities.iter().find(|e| e.id == foe_id).unwrap();
+        assert!(f.hp < 100.0, "projectile should have damaged foe");
+        assert!(
+            f.transform.position.z > zh + 0.05,
+            "knockback should push foe back ({zh:.3} -> {:.3})",
+            f.transform.position.z
+        );
     }
 }

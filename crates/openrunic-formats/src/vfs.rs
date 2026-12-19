@@ -1394,4 +1394,24 @@ mod tests {
         assert!(err.contains("99"));
         assert!(err.contains("63 00"));
     }
+
+    #[test]
+    fn later_mount_dir_overrides_earlier_layer() {
+        let root = std::env::temp_dir().join(format!("openrunic_vfs_prio_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("base")).unwrap();
+        fs::create_dir_all(root.join("mod_layer")).unwrap();
+        fs::create_dir_all(root.join("loose")).unwrap();
+        fs::write(root.join("base/test.txt"), b"pak").unwrap();
+        fs::write(root.join("mod_layer/test.txt"), b"mod").unwrap();
+        fs::write(root.join("loose/test.txt"), b"loose").unwrap();
+        let mut vfs = Vfs::new();
+        vfs.mount_dir(&root.join("base"), "media").unwrap();
+        assert_eq!(vfs.read("media/test.txt").unwrap(), b"pak");
+        vfs.mount_dir(&root.join("mod_layer"), "media").unwrap();
+        assert_eq!(vfs.read("media/test.txt").unwrap(), b"mod");
+        vfs.mount_dir(&root.join("loose"), "media").unwrap();
+        assert_eq!(vfs.read("media/test.txt").unwrap(), b"loose");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

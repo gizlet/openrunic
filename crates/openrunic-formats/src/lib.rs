@@ -4,6 +4,7 @@
 //! `.LAYOUT`, `.RULESET`/`.LEVELSET`, `.ANIMATION`, OGRE `.MESH`/`.SKELETON`/`.MATERIAL`,
 //! `.DDS`/`.PNG`/`.TGA`), with a `.ZIP` VFS backend for Torchlight I archives.
 
+pub mod animation;
 pub mod dat;
 pub mod imageset;
 pub mod l10n;
@@ -14,6 +15,7 @@ pub mod ogre_material;
 pub mod ogre_mesh;
 pub mod ogre_skeleton;
 pub mod particle;
+pub mod sound_bank;
 pub mod texture;
 pub mod units;
 pub mod vfs;

@@ -75,6 +75,7 @@ pub struct SaveSlotCard {
     pub zone: String,
     pub diff_badge: String,
     pub hardcore: bool,
+    pub dead: bool,
     pub gold: u32,
     pub playtime_label: String,
 }
@@ -147,6 +148,12 @@ pub enum UiScreen<'a> {
     NpcDialog {
         speaker: &'a str,
         body: &'a str,
+    },
+    Death {
+        cursor: usize,
+        hardcore: bool,
+        revive_cost: u32,
+        gold: u32,
     },
 }
 
@@ -344,6 +351,23 @@ pub fn build_ui_frame(
         UiScreen::NpcDialog { speaker, body } => {
             draw_npc_dialog(batch, atlas, width, height, s, zh, speaker, body)
         }
+        UiScreen::Death {
+            cursor,
+            hardcore,
+            revive_cost,
+            gold,
+        } => draw_death(
+            batch,
+            atlas,
+            width,
+            height,
+            s,
+            zh,
+            cursor,
+            hardcore,
+            revive_cost,
+            gold,
+        ),
     }
 
     if let Some((msg, alpha)) = overlay.and_then(|o| o.toast) {
@@ -1017,22 +1041,24 @@ fn draw_load_game(
                 batch.sprite(sp.tex, px + 13.0 * s, ry + 2.0 * s, isz, isz, sp.uv, WHITE);
             }
             let tx = px + 18.0 * s + isz;
+            let badge = match (sl.hardcore, sl.dead) {
+                (true, true) => tr(zh, " [HC DEAD]", " [专家·已阵亡]"),
+                (true, false) => tr(zh, " [HC]", " [专家]"),
+                _ => "",
+            };
             let header = format!(
                 "{}  -  Lv.{} {}{}",
-                sl.name,
-                sl.level,
-                sl.class_label,
-                if sl.hardcore { " [HC]" } else { "" }
+                sl.name, sl.level, sl.class_label, badge
             );
             let hclip = atlas.truncate_to_width(&header, 0.72 * s, pw - 42.0 * s - isz);
-            batch.text(
-                atlas,
-                tx,
-                ry + 4.0 * s,
-                0.72 * s,
-                if sel { GOLD_HI } else { TEXT_MAIN },
-                &hclip,
-            );
+            let hcol = if sl.hardcore && sl.dead {
+                [0.92, 0.34, 0.30, 0.95]
+            } else if sel {
+                GOLD_HI
+            } else {
+                TEXT_MAIN
+            };
+            batch.text(atlas, tx, ry + 4.0 * s, 0.72 * s, hcol, &hclip);
             let sub = format!(
                 "{}  |  {}  |  {} G  |  {}",
                 sl.zone, sl.diff_badge, sl.gold, sl.playtime_label
@@ -2141,6 +2167,97 @@ fn draw_inventory(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_death(
+    batch: &mut HudBatch,
+    atlas: &mut FontAtlas,
+    width: f32,
+    height: f32,
+    s: f32,
+    zh: bool,
+    cursor: usize,
+    hardcore: bool,
+    revive_cost: u32,
+    gold: u32,
+) {
+    batch.rect(atlas, 0.0, 0.0, width, height, [0.08, 0.01, 0.01, 0.72]);
+    let cx = width * 0.5;
+    let pw = 300.0 * s;
+    let rows: Vec<String> = if hardcore {
+        vec![tr(zh, "Return to Title", "返回主菜单").into()]
+    } else {
+        let here = if revive_cost == 0 {
+            tr(zh, "Revive Here (Free)", "原地复活（免费）").into()
+        } else {
+            format!("{} ({revive_cost} G)", tr(zh, "Revive Here", "原地复活"))
+        };
+        vec![
+            tr(zh, "Revive in Town (Free)", "回城复活（免费）").into(),
+            here,
+            tr(zh, "Return to Title", "返回主菜单").into(),
+        ]
+    };
+    let rh = 28.0 * s;
+    let ph = rows.len() as f32 * rh + 86.0 * s;
+    let px = cx - pw * 0.5;
+    let py = (height - ph) * 0.5;
+    let crimson = [0.84, 0.24, 0.22, 0.98];
+    batch.rect(atlas, px, py, pw, ph, [0.06, 0.02, 0.03, 0.95]);
+    batch.border_rect(atlas, px, py, pw, ph, 1.8, crimson);
+    draw_centered(
+        batch,
+        atlas,
+        cx,
+        py + 14.0 * s,
+        1.25 * s,
+        [1.0, 0.36, 0.32, 1.0],
+        tr(zh, "YOU HAVE FALLEN", "你已阵亡"),
+    );
+    let sub = if hardcore {
+        tr(
+            zh,
+            "Hardcore hero permanently lost.",
+            "专家模式角色已永久阵亡，无法继续读取。",
+        )
+        .to_string()
+    } else {
+        format!("{}: {gold} G", tr(zh, "Gold", "金币"))
+    };
+    draw_centered(batch, atlas, cx, py + 40.0 * s, 0.72 * s, TEXT_DIM, &sub);
+    for (i, label) in rows.iter().enumerate() {
+        let ry = py + 62.0 * s + i as f32 * rh;
+        let sel = i == cursor;
+        if sel {
+            batch.rect(
+                atlas,
+                px + 14.0 * s,
+                ry,
+                pw - 28.0 * s,
+                rh - 4.0 * s,
+                [0.28, 0.08, 0.08, 0.90],
+            );
+            batch.border_rect(
+                atlas,
+                px + 14.0 * s,
+                ry,
+                pw - 28.0 * s,
+                rh - 4.0 * s,
+                1.1,
+                GOLD,
+            );
+        }
+        draw_centered(
+            batch,
+            atlas,
+            cx,
+            ry + 7.0 * s,
+            0.78 * s,
+            if sel { GOLD_HI } else { TEXT_MAIN },
+            label,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_npc_dialog(
     batch: &mut HudBatch,
     atlas: &mut FontAtlas,
@@ -2270,6 +2387,7 @@ mod tests {
             zone: "act1_town".into(),
             diff_badge: "Normal".into(),
             hardcore: false,
+            dead: false,
             gold: 120,
             playtime_label: "00:05".into(),
         }];
@@ -2341,6 +2459,12 @@ mod tests {
             UiScreen::NpcDialog {
                 speaker: "Guard",
                 body: "Welcome to the Enclave.",
+            },
+            UiScreen::Death {
+                cursor: 0,
+                hardcore: false,
+                revive_cost: 25,
+                gold: 250,
             },
         ];
         for sc in screens {

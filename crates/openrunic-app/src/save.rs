@@ -407,6 +407,43 @@ impl SharedStash {
         );
         atomic_write(&save_dir.join(STASH_FILENAME), &json, true)
     }
+
+    #[allow(dead_code)]
+    pub const MAX_ITEMS: usize = 40;
+
+    #[allow(dead_code)]
+    pub fn deposit_gold(&mut self, amount: u32, player_gold: &mut u32) -> u32 {
+        let moved = amount.min(*player_gold);
+        *player_gold -= moved;
+        self.gold = self.gold.saturating_add(moved);
+        moved
+    }
+
+    #[allow(dead_code)]
+    pub fn withdraw_gold(&mut self, amount: u32, player_gold: &mut u32) -> u32 {
+        let moved = amount.min(self.gold);
+        self.gold -= moved;
+        *player_gold = player_gold.saturating_add(moved);
+        moved
+    }
+
+    #[allow(dead_code)]
+    pub fn deposit_item(&mut self, item: String) -> bool {
+        if self.items.len() >= Self::MAX_ITEMS {
+            return false;
+        }
+        self.items.push(item);
+        true
+    }
+
+    #[allow(dead_code)]
+    pub fn withdraw_item(&mut self, idx: usize) -> Option<String> {
+        if idx < self.items.len() {
+            Some(self.items.remove(idx))
+        } else {
+            None
+        }
+    }
 }
 
 fn json_str(s: &str) -> String {
@@ -623,10 +660,17 @@ mod tests {
         cfg.save(&dir).unwrap();
         assert_eq!(UserSettings::load(&dir).unwrap(), cfg);
 
-        let stash = SharedStash {
+        let mut stash = SharedStash {
             gold: 250,
             items: vec!["icons_void_ember3".into()],
         };
+        let mut pgold = 80;
+        assert_eq!(stash.deposit_gold(50, &mut pgold), 50);
+        assert_eq!((stash.gold, pgold), (300, 30));
+        assert_eq!(stash.withdraw_gold(100, &mut pgold), 100);
+        assert_eq!((stash.gold, pgold), (200, 130));
+        assert!(stash.deposit_item("iron_sword".into()));
+        assert_eq!(stash.withdraw_item(1).as_deref(), Some("iron_sword"));
         stash.save(&dir).unwrap();
         assert_eq!(SharedStash::load(&dir), stash);
 

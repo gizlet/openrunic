@@ -24,16 +24,37 @@ use openrunic_formats::ogre_skeleton::OgreSkeleton;
 
 pub use camera::ArpgCamera;
 pub use collision::CollisionWorld;
-pub use entity::{AnimController, BoneAttachment, Entity, EntityKind, EntityState, Faction};
+pub use entity::{
+    AnimController, BoneAttachment, Entity, EntityKind, EntityState, Faction, PetState,
+    WeaponAnimStyle,
+};
 pub use fog::FogOfWar;
 pub use gameplay::{InteractTarget, SimEvent, SimInput};
-pub use logic::{Affix, LogicGroup, LogicRuntime, SkillEvent, Timeline, TriggerBox};
+pub use logic::{Affix, LogicGroup, LogicRuntime, LogicWire, SkillEvent, Timeline, TriggerBox};
 pub use particles::{Particle, ParticleEmitter, ParticleSystem};
 pub use quest::{QuestLog, QuestObjective, QuestState, TutorialTip};
 pub use scene::{
     EnvironmentState, Interactable, PointLight, SceneMaterial, StaticBatch, StaticVertex,
     WorldScene,
 };
+
+/// Active physical/magical projectile simulated in [`GameWorld`].
+#[derive(Clone, Debug)]
+pub struct Projectile {
+    pub id: u32,
+    pub owner: u32,
+    pub faction: Faction,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub radius: f32,
+    pub damage: f32,
+    pub knockback: f32,
+    pub lifetime: f32,
+    pub piercing: bool,
+    pub aoe_radius: f32,
+    pub color: [f32; 4],
+    pub hit_ids: Vec<u32>,
+}
 
 /// World-space floating combat/reward text projected onto the HUD each frame.
 #[derive(Clone, Debug)]
@@ -170,6 +191,7 @@ pub struct GameWorld {
     pub scene: WorldScene,
     pub collision: CollisionWorld,
     pub entities: Vec<Entity>,
+    pub projectiles: Vec<Projectile>,
     pub player_id: Option<u32>,
     pub pet_id: Option<u32>,
     pub camera: ArpgCamera,
@@ -202,6 +224,7 @@ impl GameWorld {
             scene: WorldScene::default(),
             collision: CollisionWorld::new(4.0),
             entities: Vec::new(),
+            projectiles: Vec::new(),
             player_id: None,
             pet_id: None,
             camera: ArpgCamera::default(),
@@ -234,6 +257,16 @@ impl GameWorld {
             age: 0.0,
             lifetime: 1.05,
         });
+    }
+
+    pub fn spawn_projectile(&mut self, mut pr: Projectile) -> u32 {
+        let id = self.next_entity_id;
+        self.next_entity_id += 1;
+        pr.id = id;
+        if self.projectiles.len() < 128 {
+            self.projectiles.push(pr);
+        }
+        id
     }
 
     pub fn spawn_entity(&mut self, mut entity: Entity) -> u32 {

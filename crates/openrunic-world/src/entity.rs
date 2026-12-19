@@ -29,6 +29,97 @@ pub enum EntityState {
     Dead,
 }
 
+/// Weapon family controlling attack animation clip selection and melee vs ranged basic attacks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WeaponAnimStyle {
+    #[default]
+    OneHand,
+    Unarmed,
+    TwoHandAxe,
+    TwoHandSword,
+    DualWield,
+    Staff,
+    Pistol,
+    Bow,
+    Crossbow,
+    Cannon,
+    Claw,
+}
+
+impl WeaponAnimStyle {
+    pub fn from_weapon_path(path: &str) -> Self {
+        let lc = path.to_ascii_lowercase();
+        if lc.contains("cannon") {
+            Self::Cannon
+        } else if lc.contains("crossbow") || lc.contains("xbow") {
+            Self::Crossbow
+        } else if lc.contains("bow") {
+            Self::Bow
+        } else if lc.contains("pistol") || lc.contains("wand") {
+            Self::Pistol
+        } else if lc.contains("staff") || lc.contains("staves") {
+            Self::Staff
+        } else if lc.contains("greathammer")
+            || lc.contains("greataxe")
+            || lc.contains("2haxe")
+            || lc.contains("2hmace")
+            || lc.contains("polearm")
+        {
+            Self::TwoHandAxe
+        } else if lc.contains("greatsword") || lc.contains("2hsword") {
+            Self::TwoHandSword
+        } else if lc.contains("claw") || lc.contains("fist") {
+            Self::Claw
+        } else if lc.contains("dagger") || lc.contains("dw") {
+            Self::DualWield
+        } else if lc.is_empty() {
+            Self::Unarmed
+        } else {
+            Self::OneHand
+        }
+    }
+
+    pub fn is_ranged(self) -> bool {
+        matches!(
+            self,
+            Self::Pistol | Self::Bow | Self::Crossbow | Self::Cannon | Self::Staff
+        )
+    }
+
+    pub fn attack_clip(self) -> &'static str {
+        match self {
+            Self::TwoHandAxe => "2HAxe1",
+            Self::TwoHandSword => "2HSword1",
+            Self::DualWield => "Dag_DW1",
+            Self::Staff => "Staff1",
+            Self::Pistol => "Pistol1",
+            Self::Bow => "Bow1",
+            Self::Crossbow => "Crossbow1",
+            Self::Cannon => "Cannon1",
+            Self::Claw | Self::OneHand | Self::Unarmed => "Attack",
+        }
+    }
+
+    pub fn projectile_color(self) -> [f32; 4] {
+        match self {
+            Self::Staff => [0.38, 0.78, 1.0, 1.0],
+            Self::Cannon => [1.0, 0.56, 0.16, 1.0],
+            Self::Pistol => [1.0, 0.90, 0.45, 1.0],
+            Self::Bow | Self::Crossbow => [0.92, 0.95, 0.78, 1.0],
+            _ => [1.0, 0.85, 0.40, 1.0],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PetState {
+    #[default]
+    Follow,
+    ReturningToTown {
+        remaining: f32,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct AnimController {
     pub current: String,
@@ -139,9 +230,18 @@ pub struct Entity {
     pub damage: f32,
     pub attack_cooldown: f32,
     pub attack_timer: f32,
+    pub attack_hit_time: f32,
     pub attack_hit_applied: bool,
+    pub weapon_style: WeaponAnimStyle,
+    pub knockback_vel: Vec3,
     pub state_timer: f32,
     pub hit_flash: f32,
+    pub layout_guid: u64,
+    pub invulnerable: bool,
+    pub hidden: bool,
+    pub pet_state: PetState,
+    pub ai_stuck_timer: f32,
+    pub ai_strafe_sign: f32,
     pub mesh_key: String,
     pub skeleton_key: Option<String>,
     /// Additional skinned overlay meshes (e.g. TL2 wardrobe armor sets) sharing this entity's pose;
@@ -181,9 +281,18 @@ impl Entity {
             damage: 25.0,
             attack_cooldown: 0.0,
             attack_timer: 0.0,
+            attack_hit_time: 0.18,
             attack_hit_applied: false,
+            weapon_style: WeaponAnimStyle::OneHand,
+            knockback_vel: Vec3::ZERO,
             state_timer: 0.0,
             hit_flash: 0.0,
+            layout_guid: 0,
+            invulnerable: false,
+            hidden: false,
+            pet_state: PetState::Follow,
+            ai_stuck_timer: 0.0,
+            ai_strafe_sign: 1.0,
             mesh_key: String::new(),
             skeleton_key: None,
             modular_parts: Vec::new(),

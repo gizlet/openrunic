@@ -28,6 +28,7 @@ use openrunic_formats::math::Vec3;
 use openrunic_formats::ogre_material::MaterialLibrary;
 use openrunic_formats::ogre_mesh;
 use openrunic_formats::ogre_skeleton;
+use openrunic_formats::sound_bank::SoundBank;
 use openrunic_formats::texture;
 use openrunic_formats::vfs::{resolve_game_root, Vfs};
 use openrunic_gfx::audio::AudioEngine;
@@ -35,7 +36,7 @@ use openrunic_gfx::renderer::{Renderer, RendererConfig};
 use openrunic_gfx::ui::{CharCreateView, ClassCard, SaveSlotCard, UiArt, UiOverlay, UiScreen};
 use openrunic_pack::{pack_dataset, PackConfig, PackedDataset};
 use openrunic_world::demo_scene::{build_demo_textures, build_demo_world, TEX_RUNE_DAIS};
-use openrunic_world::entity::{EntityKind, Faction};
+use openrunic_world::entity::{EntityKind, EntityState, Faction};
 use openrunic_world::gameplay::{SimEvent, SimInput};
 use openrunic_world::quest::{TUT_COMBAT, TUT_INTERACT, TUT_MENU, TUT_MOVE};
 use openrunic_world::{GameWorld, PlayerProfile};
@@ -520,7 +521,12 @@ fn start_zone_bgm(
         return;
     }
     let t_aud = Instant::now();
-    if audio.play_bgm_vfs(v, &track, 1.0, true) {
+    let started = if current_bgm.is_some() {
+        audio.crossfade_bgm_vfs(v, &track, true, 0.9)
+    } else {
+        audio.play_bgm_vfs(v, &track, 1.0, true)
+    };
+    if started {
         eprintln!(
             "[audio] streaming BGM: {track} ({} ms){}",
             t_aud.elapsed().as_millis(),
@@ -588,8 +594,20 @@ fn warp_to_layout(
         .unwrap_or_else(|| prev_profile.clone());
 
     let mut next_args = args.clone();
-    next_args.layout = Some(layout_path.to_string());
-    next_args.levelset = None;
+    let lp_lc = layout_path.to_ascii_lowercase();
+    if lp_lc.ends_with(".levelset") || lp_lc.ends_with(".ruleset") || lp_lc.ends_with(".template") {
+        next_args.levelset = Some(layout_path.to_string());
+        next_args.layout = None;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in lp_lc.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        next_args.seed = prof.world_seed ^ h;
+    } else {
+        next_args.layout = Some(layout_path.to_string());
+        next_args.levelset = None;
+    }
     next_args.mesh = None;
     next_args.unit = None;
 
@@ -814,6 +832,7 @@ fn build_slot_cards(slots: &[SaveData], strings: &StringTable, zh: bool) -> Vec<
                     prof.difficulty_label_en().to_string()
                 },
                 hardcore: s.hardcore,
+                dead: s.dead,
                 gold: s.gold,
                 playtime_label: format_playtime(s.playtime_secs),
             }
@@ -1069,6 +1088,11 @@ enum AppScreen {
         speaker: String,
         body: String,
     },
+    Death {
+        cursor: usize,
+        hardcore: bool,
+        revive_cost: u32,
+    },
 }
 
 impl AppScreen {
@@ -1086,6 +1110,7 @@ impl AppScreen {
             Self::Paused { .. } => "paused",
             Self::Inventory { .. } => "inventory",
             Self::NpcDialog { .. } => "dialog",
+            Self::Death { .. } => "death",
         }
     }
 
@@ -1243,6 +1268,21 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         .clamp(0.5, 1.0);
     let scene_cache_dir = save_dir.as_deref().map(|d| d.join("cache"));
     let room_catalog = vfs.as_ref().map(RoomPieceCatalog::load);
+    let mut sound_bank = SoundBank::default();
+    if let Some(ref v) = vfs {
+        for sf in [
+            "media/sounds/attacks.dat",
+            "media/sounds/hits.dat",
+            "media/sounds/items.dat",
+            "media/sounds/events.dat",
+            "media/sounds/monsters.dat",
+        ] {
+            if let Ok(raw) = v.read(sf) {
+                sound_bank.ingest_bytes(&raw);
+            }
+        }
+    }
+    let mut sfx_seq = 0usize;
     let mut zh = lang == Language::SimplifiedChinese;
     let mut strings = match &vfs {
         Some(v) if zh => StringTable::load(v, lang),
@@ -1322,6 +1362,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         Some("dialog") => AppScreen::NpcDialog {
             speaker: "Commander Vale".into(),
             body: npc_greeting("Commander Vale", zh),
+        },
+        Some("death") => AppScreen::Death {
+            cursor: 0,
+            hardcore: false,
+            revive_cost: 25,
         },
         _ if args.title_screen => AppScreen::BootSplash { elapsed: 0.0 },
         _ => AppScreen::Playing,
@@ -2205,25 +2250,36 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         *confirm_delete = true;
                         play_click(&mut audio, vfs.as_ref());
                     } else if nav.confirm {
-                        play_click(&mut audio, vfs.as_ref());
                         let sd = slots[*cursor].clone();
-                        let lp = if sd.layout.is_empty() {
-                            opening_layout.clone()
+                        if sd.hardcore && sd.dead {
+                            toast = Some((
+                                if zh {
+                                    "专家模式角色已阵亡，无法读取".into()
+                                } else {
+                                    "Hardcore hero is dead".into()
+                                },
+                                2.4,
+                            ));
                         } else {
-                            sd.layout.clone()
-                        };
-                        tip_counter += 1;
-                        next_screen = Some(AppScreen::Loading {
-                            zone_title: loader::zone_display_name(&lp, zh),
-                            art_idx: loading_art_for(&lp),
-                            bgm: Some(default_bgm_for_layout(&lp).into()),
-                            layout: lp,
-                            preserve_player: false,
-                            pending_profile: Some(Box::new(profile_from_save(&sd))),
-                            pending_save: Some(Box::new(sd)),
-                            is_new_game: false,
-                            frames_shown: 0,
-                        });
+                            play_click(&mut audio, vfs.as_ref());
+                            let lp = if sd.layout.is_empty() {
+                                opening_layout.clone()
+                            } else {
+                                sd.layout.clone()
+                            };
+                            tip_counter += 1;
+                            next_screen = Some(AppScreen::Loading {
+                                zone_title: loader::zone_display_name(&lp, zh),
+                                art_idx: loading_art_for(&lp),
+                                bgm: Some(default_bgm_for_layout(&lp).into()),
+                                layout: lp,
+                                preserve_player: false,
+                                pending_profile: Some(Box::new(profile_from_save(&sd))),
+                                pending_save: Some(Box::new(sd)),
+                                is_new_game: false,
+                                frames_shown: 0,
+                            });
+                        }
                     } else if nav.cancel {
                         play_click(&mut audio, vfs.as_ref());
                         next_screen = Some(AppScreen::MainMenu { cursor: 0 });
@@ -2602,6 +2658,55 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     next_screen = Some(AppScreen::Playing);
                 }
             }
+            AppScreen::Death {
+                cursor,
+                hardcore,
+                revive_cost,
+            } => {
+                let n = if *hardcore { 1 } else { 3 };
+                if nav.up {
+                    *cursor = (*cursor + n - 1) % n;
+                }
+                if nav.down {
+                    *cursor = (*cursor + 1) % n;
+                }
+                if nav.confirm {
+                    play_click(&mut audio, vfs.as_ref());
+                    if *hardcore || *cursor == 2 {
+                        return_to_title = true;
+                    } else if *cursor == 0 {
+                        if let Some(p) = world.player_mut() {
+                            p.hp = p.max_hp;
+                            p.mp = p.max_mp;
+                            p.state = EntityState::Idle;
+                        }
+                        let town = loader::TOWN_ACT1_LAYOUT.to_string();
+                        tip_counter += 1;
+                        next_screen = Some(AppScreen::Loading {
+                            zone_title: loader::zone_display_name(&town, zh),
+                            art_idx: loading_art_for(&town),
+                            bgm: Some("music/Town.ogg".into()),
+                            layout: town,
+                            preserve_player: true,
+                            pending_profile: None,
+                            pending_save: None,
+                            is_new_game: false,
+                            frames_shown: 0,
+                        });
+                    } else {
+                        let cost = (*revive_cost).min(world.profile.gold);
+                        world.profile.gold -= cost;
+                        if let Some(p) = world.player_mut() {
+                            p.hp = p.max_hp;
+                            p.mp = p.max_mp;
+                            p.state = EntityState::Idle;
+                            p.anim.play("Idle", true, 0.12);
+                        }
+                        need_save = true;
+                        next_screen = Some(AppScreen::Playing);
+                    }
+                }
+            }
         }
 
         if let Some(track) = pending_bgm_override {
@@ -2865,33 +2970,75 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             | AppScreen::Options { .. }
             | AppScreen::Paused { .. }
             | AppScreen::Inventory { .. }
-            | AppScreen::ZoneSelect { .. } => Vec::new(),
+            | AppScreen::ZoneSelect { .. }
+            | AppScreen::Death { .. } => Vec::new(),
         };
 
+        let listener = world
+            .player()
+            .map(|p| p.transform.position)
+            .unwrap_or(world.camera.target);
+        let mut play_bank_sfx =
+            |audio: &mut AudioEngine, name: &str, fallback: &str, gain: f32, pos: Option<Vec3>| {
+                let Some(ref v) = vfs else { return };
+                sfx_seq = sfx_seq.wrapping_add(1);
+                let (path, bvol, rad) = sound_bank
+                    .pick(name, sfx_seq)
+                    .unwrap_or((fallback, 1.0, 22.0));
+                let g = gain * bvol * sfx_vol;
+                if let Some(wp) = pos {
+                    audio.play_sfx_3d(v, path, g, wp.distance(listener), rad);
+                } else {
+                    audio.play_sfx_vfs(v, path, g);
+                }
+            };
         let mut pending_warp: Option<String> = None;
         let mut quest_autosave = false;
+        let mut player_died_now = false;
         for ev in events {
             match ev {
-                SimEvent::AttackSwing { .. } => {
-                    if let Some(ref v) = vfs {
-                        audio.play_sfx_vfs(v, SFX_SWING, 0.70 * sfx_vol);
-                    }
+                SimEvent::AttackSwing { attacker } => {
+                    let wp = world
+                        .entities
+                        .iter()
+                        .find(|e| e.id == attacker)
+                        .map(|e| e.transform.position);
+                    play_bank_sfx(&mut audio, "SwordSwing", SFX_SWING, 0.90, wp);
                 }
-                SimEvent::EntityHit { .. } => {
-                    if let Some(ref v) = vfs {
-                        audio.play_sfx_vfs(v, SFX_HIT, 0.75 * sfx_vol);
-                    }
+                SimEvent::EntityHit { target, .. } => {
+                    let wp = world
+                        .entities
+                        .iter()
+                        .find(|e| e.id == target)
+                        .map(|e| e.transform.position);
+                    play_bank_sfx(&mut audio, "MetalFlesh", SFX_HIT, 0.95, wp);
                 }
-                SimEvent::EntityDied { .. } => {
-                    if let Some(ref v) = vfs {
-                        audio.play_sfx_vfs(v, SFX_DEATH, 0.80 * sfx_vol);
-                    }
+                SimEvent::EntityDied { entity, .. } => {
+                    let wp = world
+                        .entities
+                        .iter()
+                        .find(|e| e.id == entity)
+                        .map(|e| e.transform.position);
+                    play_bank_sfx(&mut audio, "GoblinDeath", SFX_DEATH, 1.0, wp);
                     world.profile.gold += 12;
                     apply_xp_and_level_up(&mut world, 35, zh);
                     if advance_quest(&mut world, "slay_foes", 1, zh, &mut toast) {
                         quest_autosave = true;
                     }
                     world.quests.trigger_tutorial(TUT_MENU);
+                }
+                SimEvent::PlayerDied => {
+                    player_died_now = true;
+                }
+                SimEvent::PetReturned => {
+                    toast = Some((
+                        if zh {
+                            format!("{} 已从城镇归来", world.profile.pet_name)
+                        } else {
+                            format!("{} returned from town", world.profile.pet_name)
+                        },
+                        2.5,
+                    ));
                 }
                 SimEvent::PotionUsed { is_hp } => {
                     if let Some(p) = world.player() {
@@ -2924,6 +3071,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 SimEvent::InteractProp {
                     id, action, target, ..
                 } => {
+                    world.logic.emit_event(id, "Activated");
                     if action.eq_ignore_ascii_case("LeaveArea") && !target.is_empty() {
                         pending_warp = Some(target);
                     } else if let Some(it) =
@@ -2950,6 +3098,56 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                 }
             }
+        }
+        if !world.logic.pending_actions.is_empty() {
+            let actions = std::mem::take(&mut world.logic.pending_actions);
+            for (target_guid, input_ev) in actions {
+                let lc = input_ev.to_ascii_lowercase();
+                if lc.contains("open") || lc == "disable" || lc == "hide" {
+                    world.collision.set_dynamic_enabled(target_guid, false);
+                    for e in &mut world.entities {
+                        if e.layout_guid == target_guid {
+                            e.hidden = true;
+                        }
+                    }
+                } else if lc.contains("close") || lc == "enable" || lc == "show" {
+                    world.collision.set_dynamic_enabled(target_guid, true);
+                    for e in &mut world.entities {
+                        if e.layout_guid == target_guid {
+                            e.hidden = false;
+                        }
+                    }
+                } else if lc == "make invulnerable" {
+                    for e in &mut world.entities {
+                        if e.layout_guid == target_guid {
+                            e.invulnerable = true;
+                        }
+                    }
+                } else if lc == "make vulnerable" {
+                    for e in &mut world.entities {
+                        if e.layout_guid == target_guid {
+                            e.invulnerable = false;
+                        }
+                    }
+                }
+            }
+        }
+        if player_died_now && !matches!(screen, AppScreen::Death { .. }) {
+            let hc = world.profile.hardcore;
+            if hc {
+                world.profile.dead = true;
+                quest_autosave = true;
+            }
+            let cost = if hc || world.profile.gold < 10 {
+                0
+            } else {
+                (world.profile.gold / 10).min(100)
+            };
+            screen = AppScreen::Death {
+                cursor: 0,
+                hardcore: hc,
+                revive_cost: cost,
+            };
         }
         if quest_autosave {
             let _ = save_current_slot(
@@ -3140,6 +3338,16 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     stash_gold: stash.gold,
                 },
                 AppScreen::NpcDialog { speaker, body } => UiScreen::NpcDialog { speaker, body },
+                AppScreen::Death {
+                    cursor,
+                    hardcore,
+                    revive_cost,
+                } => UiScreen::Death {
+                    cursor: *cursor,
+                    hardcore: *hardcore,
+                    revive_cost: *revive_cost,
+                    gold: world.profile.gold,
+                },
             };
             let toast_ref = toast
                 .as_ref()
@@ -3304,6 +3512,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             }
         }
 
+        audio.update(dt, vfs.as_ref());
         if let Some(ref win) = window {
             audio.pump(win);
         }
