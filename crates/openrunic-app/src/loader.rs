@@ -20,11 +20,15 @@ use openrunic_formats::skills as skill_fmt;
 use openrunic_formats::units::UnitTemplate;
 use openrunic_formats::vfs::Vfs;
 use openrunic_pack::PackedDataset;
-use openrunic_world::entity::{BoneAttachment, Entity, EntityKind, Faction, WeaponAnimStyle};
+use openrunic_world::entity::{
+    wardrobe_slot, BoneAttachment, Entity, EntityKind, Faction, ModularPart, WeaponAnimStyle,
+};
 use openrunic_world::logic::{LogicGroup, LogicOp, LogicWire, TriggerBox};
 use openrunic_world::particles::{ParticleEmitter, ParticleSystem};
 use openrunic_world::scene::{EnvironmentState, Interactable, PointLight, SceneMaterial};
-use openrunic_world::{EquipSlot, FogOfWar, GameWorld, MonsterTier, PlayerProfile};
+use openrunic_world::{
+    EquipSlot, FogOfWar, GameWorld, MonsterTier, PlayerInventory, PlayerProfile,
+};
 
 use crate::cli::RunArgs;
 use crate::scene_cache;
@@ -213,15 +217,13 @@ pub const HERO_CLASSES: [HeroClass; 4] = [
         focus: 6,
         vitality: 14,
         meshes: &[
-            "media/models/npcs/destroyer/destroyer.mesh",
-            "media/models/npcs/est_m/grand_regent/grand_regent.mesh",
-            "media/models/bosses/alric/alric.mesh",
             "media/models/pcs/hum_m/hum_m.mesh",
+            "media/models/npcs/destroyer/destroyer.mesh",
+            "media/models/bosses/alric/alric.mesh",
         ],
         meshes_female: &[
-            "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
-            "media/models/npcs/vanquishers/vanquisher/vanquisher_tl1.mesh",
             "media/models/pcs/hum_f/hum_f.mesh",
+            "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
         ],
         weapon_mesh: "media/models/weapons/_greathammers/greathammer01.mesh",
         weapon_name: "Iron Greathammer",
@@ -243,15 +245,13 @@ pub const HERO_CLASSES: [HeroClass; 4] = [
         focus: 8,
         vitality: 8,
         meshes: &[
+            "media/models/pcs/hum_m/hum_m.mesh",
             "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
             "media/models/bosses/alric/alric.mesh",
-            "media/models/npcs/destroyer/destroyer.mesh",
-            "media/models/pcs/hum_m/hum_m.mesh",
         ],
         meshes_female: &[
-            "media/models/npcs/vanquishers/vanquisher/vanquisher_tl1.mesh",
-            "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
             "media/models/pcs/hum_f/hum_f.mesh",
+            "media/models/npcs/vanquishers/vanquisher/vanquisher_tl1.mesh",
         ],
         weapon_mesh: "media/models/weapons/_pistols/pistol01.mesh",
         weapon_name: "Flintlock Pistol",
@@ -273,15 +273,13 @@ pub const HERO_CLASSES: [HeroClass; 4] = [
         focus: 16,
         vitality: 9,
         meshes: &[
+            "media/models/pcs/hum_m/hum_m.mesh",
             "media/models/npcs/est_m/grand_regent/grand_regent.mesh",
             "media/models/bosses/alric/alric.mesh",
-            "media/models/pcs/hum_m/embermageavatar/embermageavatar.mesh",
-            "media/models/pcs/hum_m/hum_m.mesh",
         ],
         meshes_female: &[
-            "media/models/npcs/vanquishers/vanquisher/vanquisher_tl1.mesh",
-            "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
             "media/models/pcs/hum_f/hum_f.mesh",
+            "media/models/npcs/vanquishers/vanquisher/vanquisher_tl1.mesh",
         ],
         weapon_mesh: "media/models/weapons/_staves/staff01.mesh",
         weapon_name: "Ember Staff",
@@ -303,14 +301,13 @@ pub const HERO_CLASSES: [HeroClass; 4] = [
         focus: 5,
         vitality: 8,
         meshes: &[
+            "media/models/pcs/hum_m/hum_m.mesh",
             "media/models/bosses/alric/alric.mesh",
             "media/models/npcs/destroyer/destroyer.mesh",
-            "media/models/pcs/hum_m/hum_m.mesh",
         ],
         meshes_female: &[
-            "media/models/npcs/vanquishers/vanquisher/vanquisher_tl1.mesh",
-            "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
             "media/models/pcs/hum_f/hum_f.mesh",
+            "media/models/npcs/vanquishers/vanquisher/vanquisher_tl1.mesh",
         ],
         weapon_mesh: "media/models/weapons/_axes/axe01.mesh",
         weapon_name: "Iron Axe",
@@ -1905,6 +1902,7 @@ fn append_layout(
                 gravity: -0.05,
                 additive: false,
                 enabled: true,
+                ttl: None,
             });
         }
     }
@@ -2458,15 +2456,7 @@ fn spawn_or_replace_player_and_pet_inner(
     } else {
         cls.meshes
     };
-    let rot = if base_list.is_empty() {
-        0
-    } else {
-        (profile.style_id as usize) % base_list.len()
-    };
-    let ordered = base_list[rot..]
-        .iter()
-        .chain(base_list[..rot].iter())
-        .chain(HERO_MESH_CANDIDATES.iter());
+    let ordered = base_list.iter().chain(HERO_MESH_CANDIDATES.iter());
 
     for &cand in ordered {
         if !vfs.exists(cand) {
@@ -2605,67 +2595,71 @@ pub fn sync_player_equipment_visuals(
         return;
     };
     let cls = hero_class(world.profile.class_id);
-    let mh_mesh = world
-        .inventory
+    let profile = world.profile.clone();
+    let inventory = world.inventory.clone();
+
+    let mh_mesh = inventory
         .get_equipped(EquipSlot::MainHand)
         .map(|it| it.mesh.clone())
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| cls.weapon_mesh.to_string());
-    let chest_wardrobe = world
-        .inventory
-        .get_equipped(EquipSlot::Chest)
-        .map(|it| it.wardrobe_mesh.clone())
-        .filter(|m| !m.is_empty());
+    let oh_mesh = inventory.get_equipped(EquipSlot::OffHand).map(|it| {
+        if !it.mesh.is_empty() && vfs.exists(&normalize_path(&it.mesh)) {
+            it.mesh.clone()
+        } else {
+            let n = (it.level as usize % 9) + 1;
+            format!("media/models/weapons/_shields/shield0{n}.mesh")
+        }
+    });
 
     let mut player = world.entities.swap_remove(idx);
-    let cur_wp = player.attachments.first().map(|a| a.mesh_key.as_str());
-    let norm_mh = normalize_path(&mh_mesh);
-    let need_wp = cur_wp != Some(norm_mh.as_str());
-    let need_chest = chest_wardrobe.as_deref().is_some_and(|w| {
-        player.mesh_key.contains("models/pcs/hum_")
-            && !player.modular_parts.contains(&normalize_path(w))
-    });
-    if need_wp || need_chest {
-        let mut st = LoaderState::new(vfs);
-        if need_wp {
-            player.attachments.clear();
-            attach_weapon_mesh(
-                vfs,
-                pack,
-                &mut st,
-                world,
-                &mut player,
-                &mh_mesh,
-                &["tag_righthand", "Bip01 R Hand", "R_Hand", "RightHand"],
-            );
-            if player.attachments.is_empty() && mh_mesh != cls.weapon_mesh {
-                attach_weapon_mesh(
-                    vfs,
-                    pack,
-                    &mut st,
-                    world,
-                    &mut player,
-                    cls.weapon_mesh,
-                    &["tag_righthand", "Bip01 R Hand", "R_Hand", "RightHand"],
-                );
-            }
-            player.weapon_style = WeaponAnimStyle::from_weapon_path(&mh_mesh);
-            let dir = player
-                .mesh_key
-                .rsplit_once('/')
-                .map(|(d, _)| d)
-                .unwrap_or("");
-            if let Some(ht) = probe_anim_hit_time(vfs, dir, player.weapon_style.attack_clip()) {
-                player.attack_hit_time = ht.clamp(0.08, 0.34);
-            }
-        }
-        if let Some(wpath) = chest_wardrobe {
-            if player.mesh_key.contains("models/pcs/hum_") {
-                player.modular_parts.clear();
-                attach_modular_part(vfs, pack, &mut st, world, &mut player, &wpath);
-            }
-        }
+    let mut st = LoaderState::new(vfs);
+
+    // Sync MainHand weapon + OffHand shield bone attachments.
+    player.attachments.clear();
+    attach_weapon_mesh(
+        vfs,
+        pack,
+        &mut st,
+        world,
+        &mut player,
+        &mh_mesh,
+        &["tag_righthand", "Bip01 R Hand", "R_Hand", "RightHand"],
+    );
+    if player.attachments.is_empty() && mh_mesh != cls.weapon_mesh {
+        attach_weapon_mesh(
+            vfs,
+            pack,
+            &mut st,
+            world,
+            &mut player,
+            cls.weapon_mesh,
+            &["tag_righthand", "Bip01 R Hand", "R_Hand", "RightHand"],
+        );
     }
+    if let Some(ref shield_path) = oh_mesh {
+        attach_weapon_mesh(
+            vfs,
+            pack,
+            &mut st,
+            world,
+            &mut player,
+            shield_path,
+            &["tag_lefthand", "Bip01 L Hand", "L_Hand", "LeftHand"],
+        );
+    }
+    player.weapon_style = WeaponAnimStyle::from_weapon_path(&mh_mesh);
+    let dir = player
+        .mesh_key
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("");
+    if let Some(ht) = probe_anim_hit_time(vfs, dir, player.weapon_style.attack_clip()) {
+        player.attack_hit_time = ht.clamp(0.08, 0.34);
+    }
+
+    // Re-assemble full modular wardrobe (head/hair + starter set + per-slot equipped armor swaps).
+    assemble_hero_wardrobe(vfs, pack, &mut st, world, &mut player, &profile, &inventory);
     world.entities.push(player);
 }
 
@@ -2706,8 +2700,8 @@ pub fn attach_weapon_mesh(
     });
 }
 
-/// Apply distinct appearance tint and compatible skinned/bone-attached modular gear for a hero's
-/// `style_id` (and future equipped armor/helm slots).
+/// Apply authentic `hum_m`/`hum_f` sculpted class head, hairstyle, starter armor set, and any
+/// equipped armor pieces onto `entity`.
 pub fn apply_hero_style_visuals(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
@@ -2716,51 +2710,540 @@ pub fn apply_hero_style_visuals(
     entity: &mut Entity,
     profile: &PlayerProfile,
 ) {
-    const STYLE_TINTS: [[f32; 3]; 4] = [
-        [1.00, 1.00, 1.00], // Classic
-        [1.12, 0.86, 0.84], // Crimson
-        [0.84, 0.94, 1.14], // Cobalt
-        [1.12, 1.04, 0.80], // Gilded
+    let inv = world.inventory.clone();
+    assemble_hero_wardrobe(vfs, pack, st, world, entity, profile, &inv);
+}
+
+fn ensure_wardrobe_material(
+    world: &mut GameWorld,
+    tex_path: &str,
+    composite_over_body: bool,
+    double_sided: bool,
+    alpha_reject: f32,
+) -> String {
+    let norm = normalize_path(tex_path);
+    let body_base = "media/wardrobe/human/body.png";
+    let tex_spec = if composite_over_body && norm != body_base {
+        format!("composite://{body_base}+{norm}")
+    } else {
+        norm.clone()
+    };
+    let key = format!("wardrobe_mat://{tex_spec}");
+    if world.scene.material(&key).is_none() {
+        let dir = norm.rsplit_once('/').map(|(d, _)| d.to_string());
+        world.scene.add_material(SceneMaterial {
+            name: key.clone(),
+            texture: Some(tex_spec),
+            texture_dir: dir,
+            cull: if double_sided {
+                openrunic_formats::ogre_material::CullHardware::None
+            } else {
+                openrunic_formats::ogre_material::CullHardware::Clockwise
+            },
+            alpha_rejection: alpha_reject,
+            vertex_colour: false,
+            ..Default::default()
+        });
+    }
+    key
+}
+
+/// Discover sibling body-slot skin textures (`*_chest.png`, `*_pant*.png`, `*_boot*.png`,
+/// `*_glove*.png`, `*_helm*.png`) next to a TL2 wardrobe armor mesh.
+fn collect_armor_slot_materials(
+    vfs: &Vfs,
+    world: &mut GameWorld,
+    mesh_path: &str,
+    gender_prefix: &str,
+) -> Vec<(u16, String)> {
+    let norm = normalize_path(mesh_path);
+    let dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let files = vfs.files_in_dir(dir, ".png");
+    let mut chest = None;
+    let mut chest_any = None;
+    let mut pant = None;
+    let mut boot = None;
+    let mut glove = None;
+    let mut helm = None;
+    for p in &files {
+        let base = p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
+        if base.starts_with("null") {
+            continue;
+        }
+        if base.contains("chest") {
+            if base.starts_with(gender_prefix) {
+                chest = Some(p.clone());
+            } else if chest_any.is_none() {
+                chest_any = Some(p.clone());
+            }
+        } else if base.contains("pant") && pant.is_none() {
+            pant = Some(p.clone());
+        } else if base.contains("boot") && boot.is_none() {
+            boot = Some(p.clone());
+        } else if base.contains("glove") && glove.is_none() {
+            glove = Some(p.clone());
+        } else if base.contains("helm") && helm.is_none() {
+            helm = Some(p.clone());
+        }
+    }
+    let mut out = Vec::new();
+    let fallback_body = "media/wardrobe/human/body.png";
+    let chest_tex = chest
+        .or(chest_any)
+        .unwrap_or_else(|| fallback_body.to_string());
+    if vfs.exists(&chest_tex) {
+        out.push((
+            wardrobe_slot::CHEST,
+            ensure_wardrobe_material(world, &chest_tex, true, false, 0.0),
+        ));
+    }
+    let pant_tex = pant.unwrap_or_else(|| "media/wardrobe/human/base_pants.png".to_string());
+    if vfs.exists(&pant_tex) {
+        out.push((
+            wardrobe_slot::PANTS,
+            ensure_wardrobe_material(world, &pant_tex, true, false, 0.0),
+        ));
+    }
+    if let Some(bt) = boot {
+        out.push((
+            wardrobe_slot::BOOTS,
+            ensure_wardrobe_material(world, &bt, true, false, 0.0),
+        ));
+    }
+    if let Some(gt) = glove {
+        out.push((
+            wardrobe_slot::GLOVES,
+            ensure_wardrobe_material(world, &gt, true, false, 0.0),
+        ));
+    }
+    if let Some(ht) = helm {
+        out.push((
+            wardrobe_slot::HELM,
+            ensure_wardrobe_material(world, &ht, true, false, 0.0),
+        ));
+    }
+    out
+}
+
+fn load_modular_mesh(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    st: &mut LoaderState,
+    world: &mut GameWorld,
+    mesh_path: &str,
+) -> Option<String> {
+    let norm = normalize_path(mesh_path);
+    if !vfs.exists(&norm) {
+        return None;
+    }
+    if !world.meshes.contains_key(&norm) {
+        let mesh = load_mesh(vfs, pack, &norm).ok()?;
+        let dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        st.register_mesh_materials(vfs, world, dir, &mesh);
+        world.meshes.insert(norm.clone(), mesh);
+    }
+    Some(norm)
+}
+
+fn resolve_equipped_wardrobe_mesh(
+    vfs: &Vfs,
+    raw_wardrobe: &str,
+    prefix: &str,
+    slot: EquipSlot,
+    level: u32,
+    name_hash: usize,
+) -> Option<String> {
+    if !raw_wardrobe.is_empty() {
+        let mut norm = normalize_path(raw_wardrobe);
+        if prefix == "huf" {
+            let alt = norm.replace("/hum_", "/huf_");
+            if vfs.exists(&alt) {
+                norm = alt;
+            }
+        } else {
+            let alt = norm.replace("/huf_", "/hum_");
+            if vfs.exists(&alt) {
+                norm = alt;
+            }
+        }
+        if vfs.exists(&norm) {
+            return Some(norm);
+        }
+    }
+    // Map looted armor items without an explicit wardrobe mesh onto official `_lvls1_10` gear sets
+    // so every equipped Helm/Chest/Shoulders/Gloves/Belt/Boots visibly transforms the 3D hero!
+    const TIER_SETS: &[&str] = &[
+        "heavy_01",
+        "heavy_a",
+        "medium_01",
+        "medium_a",
+        "light_01",
+        "light_a",
+        "cloth_a",
+        "sturm_01",
     ];
-    entity.tint = STYLE_TINTS[(profile.style_id as usize) % STYLE_TINTS.len()];
-    entity.modular_parts.clear();
-    // Attach a compatible starter TL2 wardrobe armor overlay when the hero uses `hum_m`/`hum_f`
-    // (same skeleton bone layout; `null_01.*` placeholder submeshes are skipped by the renderer).
-    if entity.mesh_key.contains("models/pcs/hum_") {
-        let prefix = if profile.gender == 1 { "huf" } else { "hum" };
-        let set_dir = match profile.class_id {
-            0 => "engineer_01",
-            1 => "light_01",
-            2 => "caster_01",
-            _ => "berserker_01",
-        };
-        let path = format!("media/wardrobe/_lvls1_10/{set_dir}/{prefix}_{set_dir}.mesh");
-        attach_modular_part(vfs, pack, st, world, entity, &path);
+    let idx = if slot == EquipSlot::Helm {
+        // Prefer sets that have an explicit 3D `Helmet` submesh (`heavy_01`, `medium_01`, `sturm_01`).
+        [0usize, 2, 7][((level as usize) + name_hash) % 3]
+    } else {
+        ((level as usize) + name_hash) % TIER_SETS.len()
+    };
+    let set_name = TIER_SETS[idx];
+    let cand = format!("media/wardrobe/_lvls1_10/{set_name}/{prefix}_{set_name}.mesh");
+    if vfs.exists(&cand) {
+        Some(cand)
+    } else {
+        None
     }
 }
 
-/// Load and attach a skinned modular wardrobe mesh (e.g. equipped chest/armor set) onto `entity`.
-pub fn attach_modular_part(
+fn assemble_hero_wardrobe(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
     st: &mut LoaderState,
     world: &mut GameWorld,
     entity: &mut Entity,
-    mesh_path: &str,
+    profile: &PlayerProfile,
+    inventory: &PlayerInventory,
 ) {
-    let norm = normalize_path(mesh_path);
-    if !vfs.exists(&norm) || entity.modular_parts.contains(&norm) {
+    entity.tint = [1.0, 1.0, 1.0];
+    entity.modular_parts.clear();
+    if !entity.mesh_key.contains("models/pcs/hum_") {
+        entity.hide_base_mesh = false;
         return;
     }
-    if !world.meshes.contains_key(&norm) {
-        let Ok(mesh) = load_mesh(vfs, pack, &norm) else {
+
+    let prefix = if profile.gender == 1 { "huf" } else { "hum" };
+    let cls_code = match profile.class_id {
+        0 => "eng",
+        1 => "wan",
+        2 => "cas",
+        _ => "ber",
+    };
+    let starter_set = match profile.class_id {
+        0 => "engineer_01",
+        1 => "wanderer_01",
+        2 => "caster_01",
+        _ => "berserker_01",
+    };
+    let style_num = (profile.style_id as usize % 4) + 1;
+
+    // 1. Face & hair materials for authentic class + gender + style head.
+    let face_candidates = [
+        format!("media/wardrobe/human/{prefix}_face_{cls_code}0{style_num}.png"),
+        format!("media/wardrobe/human/{prefix}_face_{cls_code}01.png"),
+        format!("media/wardrobe/human/{prefix}_face_ber01.png"),
+    ];
+    let face_tex = face_candidates
+        .iter()
+        .find(|p| vfs.exists(p))
+        .cloned()
+        .unwrap_or_else(|| "media/wardrobe/human/body.png".to_string());
+    let face_mat = ensure_wardrobe_material(world, &face_tex, true, false, 0.0);
+
+    const HAIR_COLORS: &[&str] = &[
+        "media/wardrobe/human/hair01_brown.dds",
+        "media/wardrobe/human/hair01_black.dds",
+        "media/wardrobe/human/hair01_blonde.dds",
+        "media/wardrobe/human/hair01_red.dds",
+    ];
+    let hair_tex = HAIR_COLORS[(profile.style_id as usize) % HAIR_COLORS.len()];
+    let hair_mat = ensure_wardrobe_material(world, hair_tex, false, true, 0.35);
+
+    // 2. Check equipped armor slots (`Helm`, `Chest`, `Shoulders`, `Gloves`, `Belt`, `Boots`).
+    let mut starter_mask = wardrobe_slot::BODY_ARMOR;
+    let mut equipped_parts: Vec<ModularPart> = Vec::new();
+    let mut has_3d_helm = false;
+
+    for eslot in [
+        EquipSlot::Helm,
+        EquipSlot::Chest,
+        EquipSlot::Shoulders,
+        EquipSlot::Gloves,
+        EquipSlot::Belt,
+        EquipSlot::Boots,
+    ] {
+        let Some(item) = inventory.get_equipped(eslot) else {
+            continue;
+        };
+        let slot_bit = wardrobe_slot::from_equip_slot(eslot);
+        if slot_bit == 0 {
+            continue;
+        }
+        let nhash = item
+            .name
+            .bytes()
+            .fold(0usize, |a, b| a.wrapping_add(b as usize));
+        let Some(wpath) = resolve_equipped_wardrobe_mesh(
+            vfs,
+            &item.wardrobe_mesh,
+            prefix,
+            eslot,
+            item.level,
+            nhash,
+        ) else {
+            continue;
+        };
+        let Some(norm) = load_modular_mesh(vfs, pack, st, world, &wpath) else {
+            continue;
+        };
+        let has_slot_submesh = world.meshes.get(&norm).is_some_and(|m| {
+            m.submeshes
+                .iter()
+                .any(|sm| (wardrobe_slot::from_material_name(&sm.material) & slot_bit) != 0)
+        });
+        if !has_slot_submesh {
+            continue;
+        }
+        let slot_materials = collect_armor_slot_materials(vfs, world, &norm, prefix);
+        if eslot == EquipSlot::Helm {
+            has_3d_helm = true;
+        } else {
+            starter_mask &= !slot_bit;
+        }
+        equipped_parts.push(ModularPart {
+            mesh_key: norm,
+            slot_mask: slot_bit,
+            slot_materials,
+            force_override: false,
+        });
+    }
+
+    // 3. Sculpted class + style head (`Eyes`, `Jaw`, `Scalp`, `Ears`, `Hair`, `Beard`).
+    let head_candidates = [
+        format!("media/wardrobe/human/{prefix}_head_{cls_code}0{style_num}.mesh"),
+        format!("media/wardrobe/human/{prefix}_head_{cls_code}01.mesh"),
+    ];
+    let mut head_has_jaw = false;
+    let mut head_has_jawside = false;
+    if let Some(hpath) = head_candidates.iter().find(|p| vfs.exists(p)) {
+        if let Some(hnorm) = load_modular_mesh(vfs, pack, st, world, hpath) {
+            if let Some(hm) = world.meshes.get(&hnorm) {
+                for sm in &hm.submeshes {
+                    let s = sm
+                        .material
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if s == "jaw" {
+                        head_has_jaw = true;
+                    } else if s == "jawside" {
+                        head_has_jawside = true;
+                    }
+                }
+            }
+            let head_mask = if has_3d_helm {
+                wardrobe_slot::HEAD
+            } else {
+                wardrobe_slot::FULL_HEAD
+            };
+            entity.modular_parts.push(ModularPart {
+                mesh_key: hnorm,
+                slot_mask: head_mask,
+                slot_materials: vec![
+                    (wardrobe_slot::HEAD, face_mat.clone()),
+                    (wardrobe_slot::HAIR, hair_mat.clone()),
+                ],
+                force_override: true,
+            });
+        }
+    }
+
+    // 4. Class starter armor set for all armor slots not overridden by equipped gear.
+    let starter_path =
+        format!("media/wardrobe/_lvls1_10/{starter_set}/{prefix}_{starter_set}.mesh");
+    let mut starter_mats = Vec::new();
+    let mut starter_has_head = false;
+    if let Some(snorm) = load_modular_mesh(vfs, pack, st, world, &starter_path) {
+        starter_mats = collect_armor_slot_materials(vfs, world, &snorm, prefix);
+        if let Some(smesh) = world.meshes.get(&snorm) {
+            starter_has_head = smesh.submeshes.iter().any(|sm| {
+                let s = sm
+                    .material
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                s == "jaw"
+            });
+        }
+        let mut smask = starter_mask;
+        // If head mesh lacks `Jaw` (e.g. female Outlander), render `Jaw` from starter/base with face texture.
+        if !head_has_jaw && starter_has_head {
+            smask |= wardrobe_slot::HEAD;
+            starter_mats.push((wardrobe_slot::HEAD, face_mat.clone()));
+        }
+        entity.modular_parts.push(ModularPart {
+            mesh_key: snorm,
+            slot_mask: smask,
+            slot_materials: starter_mats.clone(),
+            force_override: false,
+        });
+    }
+
+    // 5. Equipped per-slot armor overrides (Helm, Chest, Shoulders, Gloves, Belt, Boots).
+    entity.modular_parts.extend(equipped_parts);
+
+    // 6. If the sculpted head mesh omitted lower-face geometry (or no head mesh loaded), add
+    // base `hum_m`/`hum_f` HEAD submeshes textured with the hero's authentic face PNG.
+    if (!head_has_jaw && !starter_has_head) || !head_has_jawside {
+        let mut fallback_mats = starter_mats;
+        fallback_mats.push((wardrobe_slot::HEAD, face_mat));
+        fallback_mats.push((wardrobe_slot::HAIR, hair_mat));
+        if entity.modular_parts.is_empty() {
+            entity.modular_parts.push(ModularPart {
+                mesh_key: entity.mesh_key.clone(),
+                slot_mask: wardrobe_slot::BODY_ARMOR | wardrobe_slot::HEAD,
+                slot_materials: fallback_mats,
+                force_override: false,
+            });
+        } else if !head_has_jaw && !starter_has_head {
+            entity.modular_parts.push(ModularPart {
+                mesh_key: entity.mesh_key.clone(),
+                slot_mask: wardrobe_slot::HEAD,
+                slot_materials: fallback_mats,
+                force_override: false,
+            });
+        }
+    }
+
+    entity.hide_base_mesh = !entity.modular_parts.is_empty();
+}
+
+/// Resolve and spawn official Torchlight II skill particle `.LAYOUT` emitter(s) on skill cast.
+pub fn spawn_skill_vfx(vfs: &Vfs, world: &mut GameWorld, skill_id: &str, pos: Vec3) {
+    let curated: &[&str] = match skill_id {
+        "flamehammer" => &[
+            "media/particles/playerskills/flamehammer/flamehammerfire.layout",
+            "media/particles/playerskills/flamehammer/impact.layout",
+        ],
+        "seismicslam" | "quake" => &[
+            "media/particles/playerskills/emberquake/impact.layout",
+            "media/particles/playerskills/engineer/emberquake/smash.layout",
+        ],
+        "onslaught" => &[
+            "media/particles/playerskills/railmanburst/proc.layout",
+            "media/particles/playerskills/engineer/emberquake/cracks.layout",
+        ],
+        "blastcannon" | "fusillade" => &["media/particles/playerskills/engineercannon/hit.layout"],
+        "shieldbash" => &["media/particles/playerskills/engineer/shieldbash/firebash.layout"],
+        "repairbot" | "forcefield" => &["media/particles/playerskills/railmanburst/charge.layout"],
+        "glaivethrow" | "shatterglaive" => &["media/particles/playerskills/glaive/fire.layout"],
+        "dash" => &["media/particles/playerskills/wanderer/backflip/detonate.layout"],
+        "venomoushail" => &["media/particles/playerskills/wanderer/poisonarrows/arrows.layout"],
+        "stonepact" | "sandstorm" => {
+            &["media/particles/playerskills/wanderer/pacts/stoneimpact.layout"]
+        }
+        "rapidfire" | "bladerush" => {
+            &["media/particles/playerskills/wanderer/curseddirk/impact.layout"]
+        }
+        "prismaticbolt" => &["media/particles/playerskills/arbiter/prismaticbolt/fire.layout"],
+        "magmaspear" | "pillaroffire" => {
+            &["media/particles/playerskills/arbiter/firebomb/detonate.layout"]
+        }
+        "arcbeam" | "shockingorb" | "thunderlocus" => {
+            &["media/particles/playerskills/arbiter/arcbeam/mainbeam_hit.layout"]
+        }
+        "frostwave" | "icyblast" | "hailstorm" => {
+            &["media/particles/playerskills/berserker/winterhowl/icewave.layout"]
+        }
+        "eviscerate" => &["media/particles/playerskills/berserker/eviscerate.layout"],
+        "raze" => &["media/particles/playerskills/berserker/bigstrike/strike.layout"],
+        "howl" => &["media/particles/playerskills/berserker/howl.layout"],
+        "frostbreath" | "northernrage" => &["media/particles/playerskills/berserker/breath.layout"],
+        "shadowburst" | "shadowleap" | "wolfstrike" => {
+            &["media/particles/playerskills/berserker/aoeslash/aoeslash.layout"]
+        }
+        _ => &[],
+    };
+
+    let mut spawned = false;
+    for &p in curated {
+        if let Ok(bytes) = vfs.read(p) {
+            let defs = particle::parse_particle_auto(&bytes);
+            if !defs.is_empty() {
+                world.spawn_timed_emitter(pos + Vec3::new(0.0, 0.35, 0.0), &defs, 1.15);
+                spawned = true;
+            }
+        }
+    }
+    if !spawned {
+        // Fallback: search `media/particles/playerskills/` for a `.layout` matching `skill_id`.
+        let needle = skill_id.to_ascii_lowercase();
+        if let Some(found) = vfs
+            .filter_suffixes(&[".layout"])
+            .into_iter()
+            .find(|p| p.starts_with("media/particles/playerskills/") && p.contains(&needle))
+        {
+            if let Ok(bytes) = vfs.read(&found) {
+                let defs = particle::parse_particle_auto(&bytes);
+                if !defs.is_empty() {
+                    world.spawn_timed_emitter(pos + Vec3::new(0.0, 0.35, 0.0), &defs, 1.15);
+                }
+            }
+        }
+    }
+}
+
+/// Summon an animated Engineer Healing Bot (`media/models/pets/healbot/healbot.mesh`) beside the
+/// player for 22 seconds; replaces any older bot summon cleanly.
+pub fn spawn_healing_bot(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    world: &mut GameWorld,
+    near_pos: Vec3,
+) {
+    world.entities.retain(|e| e.summon_ttl.is_none());
+    let mesh_path = "media/models/pets/healbot/healbot.mesh";
+    if !vfs.exists(mesh_path) {
+        return;
+    }
+    let mut st = LoaderState::new(vfs);
+    if !world.meshes.contains_key(mesh_path) {
+        let Ok(mesh) = load_mesh(vfs, pack, mesh_path) else {
             return;
         };
-        let dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        st.register_mesh_materials(vfs, world, dir, &mesh);
-        world.meshes.insert(norm.clone(), mesh);
+        st.register_mesh_materials(vfs, world, "media/models/pets/healbot", &mesh);
+        world.meshes.insert(mesh_path.to_string(), mesh);
     }
-    entity.modular_parts.push(norm);
+    let skel_ref = world
+        .meshes
+        .get(mesh_path)
+        .and_then(|m| m.skeleton_name.clone());
+    let skel_key = attach_entity_skeleton(
+        vfs,
+        world,
+        "media/models/pets/healbot",
+        skel_ref.as_deref(),
+        None,
+        false,
+    );
+    let raw = near_pos + Vec3::new(-1.1, 0.0, -0.9);
+    let pos = world.collision.move_and_slide(raw, [0.0, 0.0], 0.35);
+    let mut bot = Entity::new("Healing Bot", EntityKind::Pet, Faction::Player, pos);
+    bot.mesh_key = mesh_path.to_string();
+    bot.skeleton_key = skel_key.clone();
+    bot.invulnerable = true;
+    bot.radius = 0.35;
+    bot.shadow_radius = 0.55;
+    bot.move_speed = 7.4;
+    bot.summon_ttl = Some(22.0);
+    bot.heal_pulse_timer = 1.2;
+    if let Some(ref sk) = skel_key {
+        if let Some(skel) = world.skeletons.get(sk) {
+            if let Some(idx) = skel.find_animation("Idle") {
+                bot.anim.play(&skel.animations[idx].name, true, 0.0);
+            }
+        }
+    }
+    world.particles.spawn_burst(
+        pos + Vec3::new(0.0, 0.85, 0.0),
+        18,
+        [0.32, 0.98, 0.58, 1.0],
+        4.2,
+    );
+    world.spawn_entity(bot);
 }
 
 fn probe_anim_hit_time(vfs: &Vfs, mesh_dir: &str, clip: &str) -> Option<f32> {

@@ -58,6 +58,8 @@ pub struct ParticleEmitter {
     pub gravity: f32,
     pub additive: bool,
     pub enabled: bool,
+    /// Optional time-to-live in seconds; timed emitters (e.g. skill VFX) expire and are removed.
+    pub ttl: Option<f32>,
 }
 
 impl ParticleEmitter {
@@ -78,6 +80,7 @@ impl ParticleEmitter {
             gravity: -0.3,
             additive: true,
             enabled: true,
+            ttl: None,
         }
     }
 
@@ -98,6 +101,7 @@ impl ParticleEmitter {
             gravity: -0.1,
             additive: true,
             enabled: true,
+            ttl: None,
         }
     }
 
@@ -127,6 +131,7 @@ impl ParticleEmitter {
             gravity: def.gravity,
             additive: def.additive,
             enabled: true,
+            ttl: None,
         }
     }
 
@@ -147,6 +152,7 @@ impl ParticleEmitter {
             gravity: 0.0,
             additive: false,
             enabled: true,
+            ttl: None,
         }
     }
 
@@ -167,6 +173,7 @@ impl ParticleEmitter {
             gravity: -0.2,
             additive: true,
             enabled: true,
+            ttl: None,
         }
     }
 }
@@ -288,35 +295,43 @@ impl ParticleSystem {
             }
         }
 
-        // Emit new particles from active emitters.
+        // Emit new particles from active emitters and expire finished timed emitters
+        // (using `retain` so permanent emitter indices such as `weather_emitter` never shift).
         let mut pending = Vec::new();
+        let mut any_expired = false;
         for em in &mut self.emitters {
-            if !em.enabled || em.rate <= 0.0 {
-                continue;
-            }
-            if let Some(fp) = focus {
-                if em.position.distance_sq(fp) > max_d2 {
-                    continue;
+            if let Some(ref mut ttl) = em.ttl {
+                *ttl -= dt;
+                if *ttl <= 0.0 {
+                    any_expired = true;
                 }
             }
-            em.accum += em.rate * dt;
-            while em.accum >= 1.0 {
-                em.accum -= 1.0;
-                pending.push((
-                    em.position,
-                    em.spread,
-                    em.base_vel,
-                    em.vel_jitter,
-                    em.lifetime_min,
-                    em.lifetime_max,
-                    em.size_start,
-                    em.size_end,
-                    em.color_start,
-                    em.color_end,
-                    em.gravity,
-                    em.additive,
-                ));
+            if em.enabled && em.rate > 0.0 {
+                let in_range = focus.is_none_or(|fp| em.position.distance_sq(fp) <= max_d2);
+                if in_range {
+                    em.accum += em.rate * dt;
+                    while em.accum >= 1.0 {
+                        em.accum -= 1.0;
+                        pending.push((
+                            em.position,
+                            em.spread,
+                            em.base_vel,
+                            em.vel_jitter,
+                            em.lifetime_min,
+                            em.lifetime_max,
+                            em.size_start,
+                            em.size_end,
+                            em.color_start,
+                            em.color_end,
+                            em.gravity,
+                            em.additive,
+                        ));
+                    }
+                }
             }
+        }
+        if any_expired {
+            self.emitters.retain(|e| e.ttl.is_none_or(|t| t > 0.0));
         }
         for (pos, spread, bvel, vj, lmin, lmax, s0, s1, c0, c1, grav, add) in pending {
             let jitter_pos = Vec3::new(

@@ -23,12 +23,13 @@ use std::collections::HashMap;
 use openrunic_formats::math::Vec3;
 use openrunic_formats::ogre_mesh::OgreMesh;
 use openrunic_formats::ogre_skeleton::OgreSkeleton;
+use openrunic_formats::particle::ParticleEmitterDef;
 
 pub use camera::ArpgCamera;
 pub use collision::CollisionWorld;
 pub use entity::{
-    AnimController, BoneAttachment, Entity, EntityKind, EntityState, Faction, PetState,
-    WeaponAnimStyle,
+    wardrobe_slot, AnimController, BoneAttachment, Entity, EntityKind, EntityState, Faction,
+    ModularPart, PetState, WeaponAnimStyle,
 };
 pub use fog::FogOfWar;
 pub use gameplay::{InteractTarget, SimEvent, SimInput};
@@ -369,6 +370,31 @@ impl GameWorld {
         }
     }
 
+    /// Spawn temporary particle emitter(s) parsed from an official TL2 skill `.LAYOUT` that expire
+    /// automatically after `ttl` seconds (capped so rapid casts stay within handheld budgets).
+    pub fn spawn_timed_emitter(&mut self, pos: Vec3, defs: &[ParticleEmitterDef], ttl: f32) {
+        let ttl = ttl.clamp(0.15, 6.0);
+        // Keep active timed emitters bounded.
+        let timed_count = self
+            .particles
+            .emitters
+            .iter()
+            .filter(|e| e.ttl.is_some())
+            .count();
+        if timed_count >= 24 {
+            if let Some(i) = self.particles.emitters.iter().position(|e| e.ttl.is_some()) {
+                self.particles.emitters.swap_remove(i);
+            }
+        }
+        for def in defs.iter().take(4) {
+            let mut em = ParticleEmitter::from_def(pos, def, 1.0);
+            em.rate = em.rate.max(18.0);
+            em.accum = 3.0; // burst immediately on cast frame
+            em.ttl = Some(ttl);
+            self.particles.emitters.push(em);
+        }
+    }
+
     pub fn spawn_entity(&mut self, mut entity: Entity) -> u32 {
         let id = self.next_entity_id;
         self.next_entity_id += 1;
@@ -376,7 +402,7 @@ impl GameWorld {
         entity.ai_home = entity.transform.position;
         if entity.kind == EntityKind::Player {
             self.player_id = Some(id);
-        } else if entity.kind == EntityKind::Pet {
+        } else if entity.kind == EntityKind::Pet && entity.summon_ttl.is_none() {
             self.pet_id = Some(id);
         }
         self.entities.push(entity);
