@@ -60,7 +60,9 @@ const SFX_UI_CLICK: &str = "media/sounds/character/frontendsounds/outlander_sele
 const BGM_TITLE: &str = "music/TL2Title.ogg";
 const BGM_INTRO: &str = "music/Title.ogg";
 const VFS_FONT_EN: &str = "media/ui/brlnsdb.ttf";
-const VFS_FONT_ZH: &str = "media/translations/mandarin/ui/fzlbjw.ttf";
+// Prefer TL2's crisp bold sans-serif (方正黑体) for Chinese readability over decorative 隶书.
+const VFS_FONT_ZH: &str = "media/translations/mandarin/ui/fzhtk.ttf";
+const VFS_FONT_ZH_FALLBACK: &str = "media/translations/mandarin/ui/fzlbjw.ttf";
 
 fn main() {
     let cmd = match parse_args(std::env::args()) {
@@ -437,7 +439,11 @@ fn font_cache_dir(save_dir: Option<&Path>) -> PathBuf {
 fn extract_vfs_font(vfs: Option<&Vfs>, cache_dir: &Path, lang: Language) -> Option<PathBuf> {
     let v = vfs?;
     let candidates: &[(&str, &str)] = match lang {
-        Language::SimplifiedChinese => &[(VFS_FONT_ZH, "fzlbjw.ttf"), (VFS_FONT_EN, "brlnsdb.ttf")],
+        Language::SimplifiedChinese => &[
+            (VFS_FONT_ZH, "fzhtk.ttf"),
+            (VFS_FONT_ZH_FALLBACK, "fzlbjw.ttf"),
+            (VFS_FONT_EN, "brlnsdb.ttf"),
+        ],
         Language::English => &[(VFS_FONT_EN, "brlnsdb.ttf")],
     };
     for &(vpath, fname) in candidates {
@@ -458,14 +464,36 @@ fn extract_vfs_font(vfs: Option<&Vfs>, cache_dir: &Path, lang: Language) -> Opti
     None
 }
 
+/// Resolve the active HUD/UI font:
+/// 1. Explicit `--font <PATH>` override
+/// 2. Gizlet OS Runtime 1 font (`GizletSans-Bold.ttf`: Atkinson Hyperlegible + Noto Sans CJK SC)
+/// 3. TL2 VFS bundled font (`fzhtk.ttf` bold Chinese sans / `brlnsdb.ttf` English sans)
+fn resolve_font_path(
+    args: &RunArgs,
+    vfs: Option<&Vfs>,
+    cache_dir: &Path,
+    lang: Language,
+) -> Option<PathBuf> {
+    args.font_path
+        .clone()
+        .or_else(game_kit_host::font::discover_gizlet_font)
+        .or_else(|| extract_vfs_font(vfs, cache_dir, lang))
+}
+
+fn has_zh_font_support(args: &RunArgs, vfs: Option<&Vfs>) -> bool {
+    args.font_path.is_some()
+        || args.system_font
+        || game_kit_host::font::discover_gizlet_font().is_some()
+        || vfs.is_some_and(|v| v.exists(VFS_FONT_ZH) || v.exists(VFS_FONT_ZH_FALLBACK))
+}
+
 fn resolve_initial_language(
     args: &RunArgs,
     settings: &UserSettings,
     vfs: Option<&Vfs>,
     has_saved_settings: bool,
 ) -> Language {
-    let can_zh =
-        args.font_path.is_some() || args.system_font || vfs.is_some_and(|v| v.exists(VFS_FONT_ZH));
+    let can_zh = has_zh_font_support(args, vfs);
     let requested = match args.lang.as_deref() {
         Some("auto") | None => {
             if has_saved_settings {
@@ -1806,10 +1834,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     let mut base_showcase_yaw = world.camera.yaw;
 
     let fcache = font_cache_dir(save_dir.as_deref());
-    let resolved_font = args
-        .font_path
-        .clone()
-        .or_else(|| extract_vfs_font(vfs.as_ref(), &fcache, lang));
+    let resolved_font = resolve_font_path(&args, vfs.as_ref(), &fcache, lang);
 
     let t_gfx = Instant::now();
     let headless_vk = wants_headless_vulkan(&args);
@@ -4134,9 +4159,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
 
         if toggle_language {
             let candidate = lang.toggle();
-            let can_zh = args.font_path.is_some()
-                || args.system_font
-                || vfs.as_ref().is_some_and(|v| v.exists(VFS_FONT_ZH));
+            let can_zh = has_zh_font_support(&args, vfs.as_ref());
             if candidate == Language::English || can_zh {
                 lang = candidate;
                 zh = lang == Language::SimplifiedChinese;
@@ -4146,10 +4169,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     _ => StringTable::english(),
                 };
                 if let (Some(r), Some(g)) = (renderer.as_mut(), gpu.as_mut()) {
-                    let fp = args
-                        .font_path
-                        .clone()
-                        .or_else(|| extract_vfs_font(vfs.as_ref(), &fcache, lang));
+                    let fp = resolve_font_path(&args, vfs.as_ref(), &fcache, lang);
                     if let Err(e) = r.reload_font(g, fp) {
                         eprintln!("[font] reload failed: {e}");
                     }
@@ -5515,9 +5535,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         "No items to sell"
                     },
                     hint: if zh {
-                        "[上下] 选择   [L1/R1] 买/卖   [A] 交易   [B] 关闭"
+                        "[上下] 选择  [L1/R1] 买卖  [A] 交易  [B] 关闭"
                     } else {
-                        "[Up/Dn] Select   [L1/R1] Buy/Sell   [A] Trade   [B] Close"
+                        "[Up/Dn] Select  [L1/R1] Buy/Sell  [A] Trade  [B] Close"
                     },
                 },
                 AppScreen::Enchant { cursor } => UiScreen::ServiceList {
@@ -5534,9 +5554,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         "No identified gear to enchant"
                     },
                     hint: if zh {
-                        "[上下] 选装备   [A] 附魔随机词缀   [B] 关闭"
+                        "[上下] 选装备  [A] 随机附魔  [B] 关闭"
                     } else {
-                        "[Up/Dn] Gear   [A] Add Random Affix   [B] Close"
+                        "[Up/Dn] Gear  [A] Enchant  [B] Close"
                     },
                 },
                 AppScreen::Gamble { cursor, .. } => UiScreen::ServiceList {
@@ -5553,9 +5573,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     entries: &service_entries,
                     empty_msg: "",
                     hint: if zh {
-                        "[上下] 选槽位   [A] 抽取神秘装备   [B] 关闭"
+                        "[上下] 选槽位  [A] 抽取装备  [B] 关闭"
                     } else {
-                        "[Up/Dn] Slot   [A] Gamble Mystery Gear   [B] Close"
+                        "[Up/Dn] Slot  [A] Gamble Gear  [B] Close"
                     },
                 },
                 AppScreen::Transmute { cursor } => UiScreen::ServiceList {
@@ -5572,9 +5592,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     entries: &service_entries,
                     empty_msg: "",
                     hint: if zh {
-                        "[上下] 选配方   [A] 融合合成   [B] 关闭"
+                        "[上下] 选配方  [A] 融合合成  [B] 关闭"
                     } else {
-                        "[Up/Dn] Recipe   [A] Transmute   [B] Close"
+                        "[Up/Dn] Recipe  [A] Transmute  [B] Close"
                     },
                 },
                 AppScreen::Respec { cursor } => UiScreen::ServiceList {
@@ -5591,9 +5611,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     entries: &service_entries,
                     empty_msg: "",
                     hint: if zh {
-                        "[上下] 选择   [A] 确认重置   [B] 关闭"
+                        "[上下] 选择  [A] 确认重置  [B] 关闭"
                     } else {
-                        "[Up/Dn] Choose   [A] Confirm Respec   [B] Close"
+                        "[Up/Dn] Choose  [A] Respec  [B] Close"
                     },
                 },
                 AppScreen::SharedStash { tab, cursor } => UiScreen::ServiceList {
@@ -5620,7 +5640,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         "Pack is empty"
                     },
                     hint: if zh {
-                        "[上下] 选物品  [L1/R1] 切换  [A] 存取  [Y] ±50G  [B] 关闭"
+                        "[上下] 物品  [L1/R1] 切换  [A] 存取  [Y] ±50G  [B] 关闭"
                     } else {
                         "[Up/Dn] Item  [L1/R1] Tab  [A] Move  [Y] ±50G  [B] Close"
                     },

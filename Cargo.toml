@@ -18,9 +18,9 @@ repository = "https://github.com/gizlet/openrunic"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 lewton = "0.10.2"
 png = { version = "0.17", default-features = false }
-game-kit-pack = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1" }
-game-kit-host = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false, features = ["sdl", "input", "font", "audio"] }
-game-kit-gfx = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false, features = ["gl", "vk", "sdl", "font"] }
+game-kit-pack = { git = "https://github.com/gizlet/game-kit", tag = "v0.3.1" }
+game-kit-host = { git = "https://github.com/gizlet/game-kit", tag = "v0.3.1", default-features = false, features = ["sdl", "input", "font", "audio"] }
+game-kit-gfx = { git = "https://github.com/gizlet/game-kit", tag = "v0.3.1", default-features = false, features = ["gl", "vk", "sdl", "font"] }
 openrunic-formats = { path = "crates/openrunic-formats" }
 openrunic-pack = { path = "crates/openrunic-pack" }
 openrunic-world = { path = "crates/openrunic-world" }
