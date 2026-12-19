@@ -1469,6 +1469,9 @@ fn append_layout(
     let n_col = ingest.collision_meshes.len();
     let n_actors = ingest.mesh_actors.len() + ingest.unit_actors.len();
 
+    let pack_fp = pack.map_or(0u64, |pk| {
+        ((pk.meshes.len() as u64) << 32) ^ (pk.textures.len() as u64) ^ 1
+    });
     let cache_path = if n_static >= 16 {
         let cat_len = catalog.map(|c| c.pieces.len()).unwrap_or(0);
         let pack_hit = pack.and_then(|pk| {
@@ -1478,7 +1481,7 @@ fn append_layout(
                 n_static,
                 n_col,
                 cat_len,
-                true,
+                pack_fp,
                 world.scene.weld_static,
             );
             p.is_file().then_some(p)
@@ -1491,7 +1494,7 @@ fn append_layout(
                     n_static,
                     n_col,
                     cat_len,
-                    pack.is_some(),
+                    pack_fp,
                     world.scene.weld_static,
                 )
             })
@@ -1559,7 +1562,7 @@ fn append_layout(
                 n_static,
                 n_col,
                 cat_len,
-                pack.is_some(),
+                pack_fp,
                 world.scene.weld_static,
             );
             let ts = Instant::now();

@@ -296,7 +296,9 @@ fn cmd_pack(args: PackArgs) -> Result<(), String> {
     let vfs = Vfs::open_game_dir(&args.input).map_err(|e| e.to_string())?;
     let cfg = PackConfig {
         max_tex: args.max_tex,
+        terrain_max_tex: args.terrain_max_tex,
         lod_ratio: args.lod_ratio,
+        keep_hero_lod: true,
         max_textures: args.max_textures,
         max_meshes: args.max_meshes,
         filter: args.filter,

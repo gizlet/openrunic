@@ -689,7 +689,9 @@ impl Renderer {
         let resolved = vfs.resolve(&key)?;
         let raw = vfs.read(&resolved).ok()?;
         let (hdr_w, hdr_h) = peek_image_dims(&raw);
-        let max_dim = if self.handheld { 512 } else { 1024 };
+        // Keep official .imageset UI atlases at full 1024x1024 Rgba8 on both handheld and
+        // desktop so HP/MP orb bezels, skill icons, and 9-slice brass borders stay razor-sharp.
+        let max_dim = 1024;
         let decoded = texture::decode_texture(&raw, &resolved, max_dim).ok()?;
         let ow = if hdr_w > 0 { hdr_w } else { decoded.width };
         let oh = if hdr_h > 0 { hdr_h } else { decoded.height };
@@ -1228,8 +1230,18 @@ impl Renderer {
         if let Some(pk) = pack {
             if let Ok(etc2) = pk.read_texture(&resolved_key) {
                 let has_alpha = etc2.format.has_alpha();
+                // Hardware ETC2 is 4 bpp (1/8th RGBA8 bandwidth), so full trilinear mip filtering
+                // stays fast on Mali-G31 while eliminating oblique ground mip-band transitions.
+                let etc2_sampler = if gpu.caps().supports_etc2 {
+                    SamplerDesc {
+                        mip_filter: Some(Filter::Linear),
+                        ..sampler
+                    }
+                } else {
+                    sampler
+                };
                 if let Ok((id, bytes)) =
-                    upload_etc2_texture(gpu, &etc2, sampler, compact, &resolved_key)
+                    upload_etc2_texture(gpu, &etc2, etc2_sampler, compact, &resolved_key)
                 {
                     self.vram_bytes += bytes;
                     self.textures.insert(
