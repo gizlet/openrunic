@@ -15,8 +15,8 @@ use openrunic_formats::ogre_material::{AddressMode, BlendMode, CullHardware};
 use openrunic_world::collision::CollisionWorld;
 use openrunic_world::scene::{SceneMaterial, StaticBatch, StaticVertex, WorldScene};
 
-const MAGIC: &[u8; 8] = b"ORSCN01\0";
-const VERSION: u32 = 1;
+const MAGIC: &[u8; 8] = b"ORSCN02\0";
+const VERSION: u32 = 2;
 /// Skip writing gigantic caches so small handheld SD cards stay safe.
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Guard against corrupted cache files requesting unbounded allocations.
@@ -94,6 +94,10 @@ pub fn save(path: &Path, scene: &WorldScene, collision: &CollisionWorld) -> bool
             for f in m.diffuse {
                 w.write_all(&f.to_le_bytes())?;
             }
+            for f in m.specular {
+                w.write_all(&f.to_le_bytes())?;
+            }
+            w.write_all(&m.shininess.to_le_bytes())?;
             for f in m.emissive {
                 w.write_all(&f.to_le_bytes())?;
             }
@@ -229,6 +233,12 @@ pub fn load(path: &Path, scene: &mut WorldScene, collision: &mut CollisionWorld)
         let Some(diffuse) = r.f32x4() else {
             return false;
         };
+        let Some(specular) = r.f32x3() else {
+            return false;
+        };
+        let Some(shininess) = r.f32() else {
+            return false;
+        };
         let Some(emissive) = r.f32x3() else {
             return false;
         };
@@ -254,6 +264,8 @@ pub fn load(path: &Path, scene: &mut WorldScene, collision: &mut CollisionWorld)
             emissive_modulates_albedo: (flags & 8) != 0,
             vertex_colour: (flags & 16) != 0,
             diffuse,
+            specular,
+            shininess,
             emissive,
             rim_strength,
             scroll_anim: [scroll_u, scroll_v],
@@ -508,6 +520,8 @@ mod tests {
         let mat = SceneMaterial {
             name: "stone".into(),
             texture: Some("stone.dds".into()),
+            specular: [0.3, 0.3, 0.35],
+            shininess: 24.0,
             vertex_colour: false,
             ..Default::default()
         };
@@ -551,6 +565,7 @@ mod tests {
         assert_eq!(scene2.static_batches[0].indices, vec![0, 1, 2]);
         assert_eq!(scene2.static_batches[0].vertices[1].pos, [0.0, 1.0, 2.0]);
         assert!(!scene2.material("stone").unwrap().vertex_colour);
+        assert!((scene2.material("stone").unwrap().shininess - 24.0).abs() < 1e-4);
         assert_eq!(col2.walkable_cell_count(), col.walkable_cell_count());
         let _ = fs::remove_dir_all(&dir);
     }
