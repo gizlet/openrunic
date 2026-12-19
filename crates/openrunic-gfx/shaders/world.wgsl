@@ -49,6 +49,54 @@ struct VertexIn {
     @location(3) color: vec4<f32>,
 };
 
+// Fast handheld point lights (up to 2 nearest lights, zero `sqrt` / `div` via smooth
+// quartic falloff `(1 - d^2/r^2)^2`). When `use_normal` is false (foliage/alpha cards),
+// avoids `inverseSqrt` entirely using an isotropic wrap factor.
+fn eval_point_lights_handheld(n: vec3<f32>, rel: vec3<f32>, use_normal: bool) -> vec3<f32> {
+    let nlights = min(i32(u_frame.fog_params.z + 0.5), 2);
+    if (nlights <= 0) {
+        return vec3<f32>(0.0);
+    }
+    var pt_sum = vec3<f32>(0.0);
+    {
+        let lr = u_frame.light_rel_rad[0];
+        let lvec = lr.xyz - rel;
+        let rad = max(lr.w, 0.25);
+        let r2 = rad * rad;
+        let d2 = dot(lvec, lvec);
+        if (d2 < r2) {
+            let t = 1.0 - d2 / r2;
+            let att = t * t;
+            var wrap_ndl = 0.68;
+            if (use_normal) {
+                let ldir = lvec * inverseSqrt(max(d2, 1e-4));
+                wrap_ndl = max(dot(n, ldir), 0.0) * 0.78 + 0.22;
+            }
+            let lc = u_frame.light_col_int[0];
+            pt_sum = pt_sum + lc.rgb * (lc.w * att * wrap_ndl);
+        }
+    }
+    if (nlights > 1) {
+        let lr = u_frame.light_rel_rad[1];
+        let lvec = lr.xyz - rel;
+        let rad = max(lr.w, 0.25);
+        let r2 = rad * rad;
+        let d2 = dot(lvec, lvec);
+        if (d2 < r2) {
+            let t = 1.0 - d2 / r2;
+            let att = t * t;
+            var wrap_ndl = 0.68;
+            if (use_normal) {
+                let ldir = lvec * inverseSqrt(max(d2, 1e-4));
+                wrap_ndl = max(dot(n, ldir), 0.0) * 0.78 + 0.22;
+            }
+            let lc = u_frame.light_col_int[1];
+            pt_sum = pt_sum + lc.rgb * (lc.w * att * wrap_ndl);
+        }
+    }
+    return pt_sum;
+}
+
 fn eval_point_lights(n: vec3<f32>, rel: vec3<f32>, max_lights: i32) -> vec3<f32> {
     var pt_sum = vec3<f32>(0.0);
     let nlights = min(i32(u_frame.fog_params.z + 0.5), max_lights);
@@ -82,30 +130,6 @@ fn unpack_depth16(c: vec4<f32>) -> f32 {
 fn shadow_uv_from_ndc(ndc: vec2<f32>) -> vec2<f32> {
     let v = select(ndc.y * 0.5 + 0.5, 0.5 - ndc.y * 0.5, u_frame.shadow_params.w > 0.5);
     return vec2<f32>(ndc.x * 0.5 + 0.5, v);
-}
-
-fn sample_shadow_4tap(light_clip: vec3<f32>, raw_ndl: f32) -> f32 {
-    let strength = u_frame.shadow_params.z;
-    if (strength <= 0.001) {
-        return 1.0;
-    }
-    let edge = max(abs(light_clip.x), abs(light_clip.y));
-    if (edge >= 0.99 || light_clip.z <= 0.0 || light_clip.z >= 0.995) {
-        return 1.0;
-    }
-    let uv = shadow_uv_from_ndc(light_clip.xy);
-    let texel = u_frame.shadow_params.x;
-    let bias = u_frame.shadow_params.y * (1.0 + (1.0 - raw_ndl) * 1.6);
-    let cur = light_clip.z - bias;
-    let o = texel * 0.75;
-    var lit = 0.0;
-    lit = lit + select(0.0, 1.0, cur <= unpack_depth16(textureSample(u_shadow_tex, u_shadow_smp, uv + vec2<f32>(-o, -o))));
-    lit = lit + select(0.0, 1.0, cur <= unpack_depth16(textureSample(u_shadow_tex, u_shadow_smp, uv + vec2<f32>(o, -o))));
-    lit = lit + select(0.0, 1.0, cur <= unpack_depth16(textureSample(u_shadow_tex, u_shadow_smp, uv + vec2<f32>(-o, o))));
-    lit = lit + select(0.0, 1.0, cur <= unpack_depth16(textureSample(u_shadow_tex, u_shadow_smp, uv + vec2<f32>(o, o))));
-    let vis = lit * 0.25;
-    let fade = 1.0 - smoothstep(0.80, 0.98, edge);
-    return mix(1.0, mix(1.0 - strength, 1.0, vis), fade);
 }
 
 fn sample_shadow_5tap(light_clip: vec3<f32>, raw_ndl: f32) -> f32 {
@@ -282,108 +306,240 @@ fn fs_desktop_alpha(inp: DesktopOut, @builtin(front_facing) front_facing: bool) 
     return shade_desktop(inp, front_facing, tex);
 }
 
+fn tone_grade_handheld(col: vec3<f32>) -> vec3<f32> {
+    // Zero-SFU highlight soft-shoulder (pure FMA for Mali-G31 FP16) + painterly saturation.
+    let s = max(col, vec3<f32>(0.0)) * 1.08;
+    let over = max(s - vec3<f32>(0.76), vec3<f32>(0.0));
+    let mapped = s - over * 0.36;
+    let lum = dot(mapped, vec3<f32>(0.299, 0.587, 0.114));
+    return clamp(mix(vec3<f32>(lum), mapped, 1.08), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn apply_fog_handheld(lit: vec3<f32>, fog: f32) -> vec3<f32> {
+    if (u_draw.params.w > 1.5) {
+        return mix(lit, vec3<f32>(0.0), fog);
+    }
+    if (u_draw.params.w > 0.5) {
+        return mix(lit, vec3<f32>(1.0), fog);
+    }
+    return mix(tone_grade_handheld(lit), u_frame.fog_color.xyz, fog);
+}
+
 // ---------------------------------------------------------------------------
-// Handheld path (Mali-G31): per-vertex 4 point lights (zero fragment light loop)
-// + per-pixel stylized sun, hemi, 4-tap PCF shadow, Blinn-Phong specular, hero rim,
-// and soft-shoulder tone grading. Zero `discard` in opaque fragment entry for Early-Z.
+// Handheld path (Mali-G31 MC1): vertex-evaluated Torchlight stylized lighting
+// (hemi + wrap sun + 4 point lights + Blinn-Phong specular + hero rim) split
+// into shadowed/lit terms + 1-tap per-pixel directional shadow test + zero-SFU
+// FP16 tone grading. Separate opaque output drops `rel_pos` for minimal varyings.
 // ---------------------------------------------------------------------------
-struct HandheldOut {
+struct HandheldOpaqueOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) normal: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) pt_light: vec3<f32>,
-    @location(4) rel_pos: vec3<f32>,
-    @location(5) light_clip: vec3<f32>,
-    @location(6) fog: f32,
+    @location(0) uv_fog_a: vec4<f32>,
+    @location(1) lit_shadow: vec3<f32>,
+    @location(2) lit_delta: vec3<f32>,
+    @location(3) add_shadow: vec3<f32>,
+    @location(4) shadow_uvz_spec: vec4<f32>,
+};
+
+struct HandheldAlphaOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv_fog_a: vec4<f32>,
+    @location(1) lit_color: vec3<f32>,
+    @location(2) add_color: vec3<f32>,
+    @location(3) rel_pos: vec3<f32>,
 };
 
 @vertex
-fn vs_handheld(inp: VertexIn) -> HandheldOut {
+fn vs_handheld_opaque(inp: VertexIn) -> HandheldOpaqueOut {
     let is_id = u_draw.uv_scroll.w > 0.5;
     let world_p = select(u_draw.model * vec4<f32>(inp.pos, 1.0), vec4<f32>(inp.pos, 1.0), is_id);
     let rel = world_p.xyz - u_frame.cam_pos.xyz;
     let dist = length(rel);
     let col = inp.color * u_draw.tint;
+    let em_mod = u_draw.emissive.w > 0.5;
 
-    var n: vec3<f32>;
-    if (is_id) {
-        n = inp.normal;
-    } else {
-        let m3 = mat3x3<f32>(
-            u_draw.model[0].xyz,
-            u_draw.model[1].xyz,
-            u_draw.model[2].xyz,
-        );
-        let rn = m3 * inp.normal;
-        let len_n = length(rn);
-        n = select(vec3<f32>(0.0, 1.0, 0.0), rn / max(len_n, 1e-6), len_n > 1e-6);
-    }
+    var lit_shadow: vec3<f32>;
+    var lit_delta: vec3<f32>;
+    var add_shadow: vec3<f32>;
+    var shadow_uvz_spec: vec4<f32>;
 
-    let pt_light = select(eval_point_lights(n, rel, 4), vec3<f32>(0.0), u_draw.params.y > 0.5);
-    let lclip = u_frame.light_vp * world_p;
-
-    var out: HandheldOut;
-    out.clip_pos = u_frame.view_proj * world_p;
-    out.normal = n;
-    out.uv = inp.uv + u_draw.uv_scroll.xy;
-    out.color = col;
-    out.pt_light = pt_light;
-    out.rel_pos = rel;
-    out.light_clip = lclip.xyz / max(lclip.w, 1e-6);
-    out.fog = clamp(
-        (dist - u_frame.fog_params.x) / max(u_frame.fog_params.y - u_frame.fog_params.x, 1.0),
-        0.0,
-        1.0,
-    );
-    return out;
-}
-
-fn shade_handheld(inp: HandheldOut, tex: vec4<f32>) -> vec4<f32> {
-    let alpha = tex.a * inp.color.a;
-    let albedo = tex.rgb * inp.color.rgb;
-    let em = select(u_draw.emissive.rgb, albedo * u_draw.emissive.rgb, u_draw.emissive.w > 0.5);
-    var lit: vec3<f32>;
     if (u_draw.params.y > 0.5) {
-        lit = albedo + em;
+        lit_shadow = col.rgb + select(vec3<f32>(0.0), col.rgb * u_draw.emissive.rgb, em_mod);
+        lit_delta = vec3<f32>(0.0);
+        add_shadow = select(u_draw.emissive.rgb, vec3<f32>(0.0), em_mod);
+        shadow_uvz_spec = vec4<f32>(0.0, 0.0, -1.0, 0.0);
     } else {
-        let len_n = length(inp.normal);
-        let n = select(vec3<f32>(0.0, 1.0, 0.0), inp.normal / max(len_n, 1e-6), len_n > 1e-6);
+        var n: vec3<f32>;
+        if (is_id) {
+            n = inp.normal;
+        } else {
+            let m3 = mat3x3<f32>(
+                u_draw.model[0].xyz,
+                u_draw.model[1].xyz,
+                u_draw.model[2].xyz,
+            );
+            let rn = m3 * inp.normal;
+            let len_n = length(rn);
+            n = select(vec3<f32>(0.0, 1.0, 0.0), rn / max(len_n, 1e-6), len_n > 1e-6);
+        }
         let sun_dir = u_frame.sun_dir.xyz;
         let raw_ndl = max(dot(n, sun_dir), 0.0);
         let ndl = mix(raw_ndl, smoothstep(0.06, 0.62, raw_ndl), 0.38);
         let back_fill = max(-dot(n, sun_dir), 0.0) * 0.16;
         let hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
         let amb = mix(u_frame.ground_color.xyz, u_frame.sky_color.xyz, hemi) * u_frame.ambient_color.xyz;
-        let sh = sample_shadow_4tap(inp.light_clip, raw_ndl);
-        let light_sum = amb + u_frame.sun_color.xyz * (ndl * sh + back_fill) + inp.pt_light;
-        let light_bal = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
+        let pt_light = eval_point_lights_handheld(n, rel, true);
 
-        let view_dir = normalize(-inp.rel_pos);
-        let ndv = clamp(dot(n, view_dir), 0.0, 1.0);
-        let rim = pow(1.0 - ndv, 2.5) * u_draw.params.z;
-        let rim_col = mix(u_frame.sky_color.xyz, u_frame.sun_color.xyz, 0.55) * rim * (0.45 + 0.55 * sh);
-        let spec_col = eval_specular(n, view_dir, sun_dir, raw_ndl) * sh;
-        lit = albedo * light_bal + spec_col + em + rim_col;
+        let sh_min = 1.0 - u_frame.shadow_params.z;
+        let sum_sh = amb + u_frame.sun_color.xyz * (ndl * sh_min + back_fill) + pt_light;
+        let sum_hi = amb + u_frame.sun_color.xyz * (ndl + back_fill) + pt_light;
+        let bal_sh = sum_sh / (vec3<f32>(1.0) + sum_sh * 0.22);
+        let bal_hi = sum_hi / (vec3<f32>(1.0) + sum_hi * 0.22);
+
+        lit_shadow = col.rgb * (bal_sh + select(vec3<f32>(0.0), u_draw.emissive.rgb, em_mod));
+        lit_delta = col.rgb * (bal_hi - bal_sh);
+
+        var rim_col = vec3<f32>(0.0);
+        var spec_intensity = 0.0;
+        if (u_draw.params.z > 0.001 || u_draw.specular.w > 0.5) {
+            let view_dir = -rel / max(dist, 0.001);
+            if (u_draw.params.z > 0.001) {
+                let ndv = clamp(dot(n, view_dir), 0.0, 1.0);
+                let rim = pow(1.0 - ndv, 2.5) * u_draw.params.z;
+                rim_col = mix(u_frame.sky_color.xyz, u_frame.sun_color.xyz, 0.55) * rim;
+                spec_intensity = spec_intensity + rim * 0.45 * u_frame.shadow_params.z;
+            }
+            if (u_draw.specular.w > 0.5 && raw_ndl > 0.001) {
+                let half_v = normalize(sun_dir + view_dir);
+                let ndh = max(dot(n, half_v), 0.0);
+                let spec_s = pow(ndh, u_draw.specular.w) * smoothstep(0.0, 0.18, raw_ndl);
+                let spec_l = dot(u_draw.specular.rgb, vec3<f32>(0.333, 0.334, 0.333));
+                spec_intensity = spec_intensity + spec_s * spec_l;
+            }
+        }
+        let rim_sh = rim_col * (0.45 + 0.55 * sh_min);
+        add_shadow = rim_sh + select(u_draw.emissive.rgb, vec3<f32>(0.0), em_mod);
+
+        let lclip = u_frame.light_vp * world_p;
+        let lc = lclip.xyz / max(lclip.w, 1e-6);
+        let suv = shadow_uv_from_ndc(lc.xy);
+        let bias = u_frame.shadow_params.y * (1.0 + (1.0 - raw_ndl) * 1.6);
+        shadow_uvz_spec = vec4<f32>(suv.x, suv.y, lc.z - bias, spec_intensity);
     }
-    return vec4<f32>(apply_fog(lit, inp.fog), alpha);
+
+    let uv = inp.uv + u_draw.uv_scroll.xy;
+    let fog = clamp(
+        (dist - u_frame.fog_params.x) / max(u_frame.fog_params.y - u_frame.fog_params.x, 1.0),
+        0.0,
+        1.0,
+    );
+
+    var out: HandheldOpaqueOut;
+    out.clip_pos = u_frame.view_proj * world_p;
+    out.uv_fog_a = vec4<f32>(uv.x, uv.y, fog, col.a);
+    out.lit_shadow = lit_shadow;
+    out.lit_delta = lit_delta;
+    out.add_shadow = add_shadow;
+    out.shadow_uvz_spec = shadow_uvz_spec;
+    return out;
+}
+
+@vertex
+fn vs_handheld_alpha(inp: VertexIn) -> HandheldAlphaOut {
+    let is_id = u_draw.uv_scroll.w > 0.5;
+    let world_p = select(u_draw.model * vec4<f32>(inp.pos, 1.0), vec4<f32>(inp.pos, 1.0), is_id);
+    let rel = world_p.xyz - u_frame.cam_pos.xyz;
+    let dist = length(rel);
+    let col = inp.color * u_draw.tint;
+    let em_mod = u_draw.emissive.w > 0.5;
+
+    var lit_color: vec3<f32>;
+    var add_color: vec3<f32>;
+
+    if (u_draw.params.y > 0.5) {
+        lit_color = col.rgb + select(vec3<f32>(0.0), col.rgb * u_draw.emissive.rgb, em_mod);
+        add_color = select(u_draw.emissive.rgb, vec3<f32>(0.0), em_mod);
+    } else {
+        var n: vec3<f32>;
+        if (is_id) {
+            n = inp.normal;
+        } else {
+            let m3 = mat3x3<f32>(
+                u_draw.model[0].xyz,
+                u_draw.model[1].xyz,
+                u_draw.model[2].xyz,
+            );
+            let rn = m3 * inp.normal;
+            let len_n = length(rn);
+            n = select(vec3<f32>(0.0, 1.0, 0.0), rn / max(len_n, 1e-6), len_n > 1e-6);
+        }
+        let sun_dir = u_frame.sun_dir.xyz;
+        let raw_ndl = max(dot(n, sun_dir), 0.0);
+        let ndl = mix(raw_ndl, smoothstep(0.06, 0.62, raw_ndl), 0.38);
+        let back_fill = max(-dot(n, sun_dir), 0.0) * 0.16;
+        let hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+        let amb = mix(u_frame.ground_color.xyz, u_frame.sky_color.xyz, hemi) * u_frame.ambient_color.xyz;
+        let pt_light = eval_point_lights_handheld(n, rel, false);
+
+        let sum_hi = amb + u_frame.sun_color.xyz * (ndl + back_fill) + pt_light;
+        let bal_hi = sum_hi / (vec3<f32>(1.0) + sum_hi * 0.22);
+        lit_color = col.rgb * (bal_hi + select(vec3<f32>(0.0), u_draw.emissive.rgb, em_mod));
+
+        var rim_spec = vec3<f32>(0.0);
+        if (u_draw.params.z > 0.001 || u_draw.specular.w > 0.5) {
+            let view_dir = -rel / max(dist, 0.001);
+            if (u_draw.params.z > 0.001) {
+                let ndv = clamp(dot(n, view_dir), 0.0, 1.0);
+                let rim = pow(1.0 - ndv, 2.5) * u_draw.params.z;
+                rim_spec = rim_spec + mix(u_frame.sky_color.xyz, u_frame.sun_color.xyz, 0.55) * rim;
+            }
+            rim_spec = rim_spec + eval_specular(n, view_dir, sun_dir, raw_ndl);
+        }
+        add_color = rim_spec + select(u_draw.emissive.rgb, vec3<f32>(0.0), em_mod);
+    }
+
+    let uv = inp.uv + u_draw.uv_scroll.xy;
+    let fog = clamp(
+        (dist - u_frame.fog_params.x) / max(u_frame.fog_params.y - u_frame.fog_params.x, 1.0),
+        0.0,
+        1.0,
+    );
+
+    var out: HandheldAlphaOut;
+    out.clip_pos = u_frame.view_proj * world_p;
+    out.uv_fog_a = vec4<f32>(uv.x, uv.y, fog, col.a);
+    out.lit_color = lit_color;
+    out.add_color = add_color;
+    out.rel_pos = rel;
+    return out;
 }
 
 @fragment
-fn fs_handheld_opaque(inp: HandheldOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(u_tex, u_smp, inp.uv);
-    return shade_handheld(inp, tex);
+fn fs_handheld_opaque(inp: HandheldOpaqueOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(u_tex, u_smp, inp.uv_fog_a.xy);
+    var vis = 1.0;
+    if (u_frame.shadow_params.z > 0.001 && inp.shadow_uvz_spec.z > 0.0 && inp.shadow_uvz_spec.z < 0.99) {
+        let suv = inp.shadow_uvz_spec.xy;
+        if (suv.x > 0.01 && suv.x < 0.99 && suv.y > 0.01 && suv.y < 0.99) {
+            let d = unpack_depth16(textureSample(u_shadow_tex, u_shadow_smp, suv));
+            vis = select(0.0, 1.0, inp.shadow_uvz_spec.z <= d);
+        }
+    }
+    let lit = tex.rgb * (inp.lit_shadow + inp.lit_delta * vis)
+        + inp.add_shadow
+        + u_frame.sun_color.xyz * (inp.shadow_uvz_spec.w * vis);
+    return vec4<f32>(apply_fog_handheld(lit, inp.uv_fog_a.z), tex.a * inp.uv_fog_a.w);
 }
 
 @fragment
-fn fs_handheld_alpha(inp: HandheldOut) -> @location(0) vec4<f32> {
+fn fs_handheld_alpha(inp: HandheldAlphaOut) -> @location(0) vec4<f32> {
     if (should_dither_occluder(inp.rel_pos, inp.clip_pos.xy)) {
         discard;
     }
-    let tex = textureSample(u_tex, u_smp, inp.uv);
-    let alpha = tex.a * inp.color.a;
+    let tex = textureSample(u_tex, u_smp, inp.uv_fog_a.xy);
+    let alpha = tex.a * inp.uv_fog_a.w;
     if (u_draw.params.x > 0.0 && alpha < u_draw.params.x) {
         discard;
     }
-    return shade_handheld(inp, tex);
+    let lit = tex.rgb * inp.lit_color + inp.add_color;
+    return vec4<f32>(apply_fog_handheld(lit, inp.uv_fog_a.z), alpha);
 }

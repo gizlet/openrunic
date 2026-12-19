@@ -65,9 +65,9 @@ impl Default for RendererConfig {
             compact_textures: true,
             force_handheld: false,
             vram_budget_bytes: if cfg!(target_os = "linux") {
-                48 * 1024 * 1024
+                96 * 1024 * 1024
             } else {
-                128 * 1024 * 1024
+                160 * 1024 * 1024
             },
             font_path: None,
             use_system_font: false,
@@ -214,6 +214,7 @@ pub struct Renderer {
     pipe_blit: PipelineId,
     shadow_rt: RenderTargetId,
     shadow_res: u32,
+    shadow_cache: Option<(Mat4, Vec3, u64)>,
     white_tex: TextureId,
     particle_tex: TextureId,
     font_atlas: FontAtlas,
@@ -369,7 +370,7 @@ impl Renderer {
             label: "shadow_map_alpha",
             ..Default::default()
         })?;
-        let shadow_res = if handheld { 512u32 } else { 1024u32 };
+        let shadow_res = if handheld { 256u32 } else { 1024u32 };
         let shadow_rt = gpu.create_render_target(&RenderTargetDesc {
             width: shadow_res,
             height: shadow_res,
@@ -562,6 +563,7 @@ impl Renderer {
             pipe_blit,
             shadow_rt,
             shadow_res,
+            shadow_cache: None,
             white_tex,
             particle_tex,
             font_atlas,
@@ -1062,6 +1064,7 @@ impl Renderer {
     /// Release scene-specific GPU buffers/textures while preserving UI art & font atlas
     /// before swapping to a newly loaded layout/zone via a warp portal).
     pub fn clear_scene(&mut self, gpu: &mut GfxDevice) {
+        self.shadow_cache = None;
         for (_, m) in self.static_meshes.drain() {
             gpu.destroy_buffer(m.vbo);
             gpu.destroy_buffer(m.ibo);
@@ -1212,8 +1215,16 @@ impl Renderer {
         };
 
         // Try pre-packed ETC2 first, then VFS (DDS/PNG/TGA).
-        // Keep characters, armor, weapons, bosses, NPCs, pets, and UI in crisp 32-bit Rgba8.
-        let compact = self.cfg.compact_textures && !is_crisp_rgba8_texture(&resolved_key);
+        // Keep characters, armor, weapons, bosses, NPCs, pets, and UI in crisp 32-bit Rgba8 at
+        // full max_tex (512), while capping background terrain/foliage on handhelds to 256 so the
+        // working set fits Mali-G31's L2 cache cleanly.
+        let is_crisp = is_crisp_rgba8_texture(&resolved_key);
+        let compact = self.cfg.compact_textures && !is_crisp;
+        let tex_limit = if self.handheld && !is_crisp {
+            self.cfg.max_tex.min(256)
+        } else {
+            self.cfg.max_tex
+        };
         if let Some(pk) = pack {
             if let Ok(etc2) = pk.read_texture(&resolved_key) {
                 let has_alpha = etc2.format.has_alpha();
@@ -1237,8 +1248,7 @@ impl Renderer {
         }
         if let Some(v) = vfs {
             if let Ok(raw) = v.read(&resolved_key) {
-                if let Ok(decoded) = texture::decode_texture(&raw, &resolved_key, self.cfg.max_tex)
-                {
+                if let Ok(decoded) = texture::decode_texture(&raw, &resolved_key, tex_limit) {
                     let has_alpha = decoded.has_alpha
                         && decoded.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 248);
                     if let Ok((id, bytes)) =
@@ -1267,10 +1277,12 @@ impl Renderer {
 
     fn evict_textures_if_needed(&mut self, gpu: &mut GfxDevice) {
         while self.vram_bytes > self.cfg.vram_budget_bytes && self.textures.len() > 8 {
+            // Never evict textures used in the current or previous frame, preventing
+            // infinite disk/decode thrashing when a zone's active working set peaks.
             let oldest = self
                 .textures
                 .iter()
-                .filter(|(k, _)| !k.starts_with("demo://"))
+                .filter(|(k, v)| !k.starts_with("demo://") && v.last_used + 2 < self.frame_index)
                 .min_by_key(|(_, v)| v.last_used)
                 .map(|(k, _)| k.clone());
             let Some(k) = oldest else { break };
@@ -1733,10 +1745,40 @@ impl Renderer {
         }
         let env = &world.scene.env;
         let origin_top_left = if gpu.caps().origin_top_left { 1.0 } else { 0.0 };
-        let shadow_half_ext = if self.handheld { 15.0f32 } else { 22.0f32 };
+        let shadow_half_ext = if self.handheld { 11.5f32 } else { 22.0f32 };
         let shadow_focus = player_focus.unwrap_or(world.camera.target);
-        let light_vp =
-            compute_sun_light_vp(env.sun_dir, shadow_focus, shadow_half_ext, self.shadow_res);
+        let render_shadow_this_frame = if !self.handheld {
+            true
+        } else {
+            match self.shadow_cache {
+                None => true,
+                Some((_, last_focus, last_frame)) => {
+                    self.frame_index.saturating_sub(last_frame) >= 3
+                        || last_focus.distance_sq(shadow_focus) > 1.0
+                }
+            }
+        };
+        let light_vp = if render_shadow_this_frame {
+            let vp = compute_sun_light_vp(
+                env.sun_dir,
+                shadow_focus,
+                shadow_half_ext,
+                self.shadow_res,
+                self.handheld,
+            );
+            self.shadow_cache = Some((vp, shadow_focus, self.frame_index));
+            vp
+        } else {
+            self.shadow_cache.map(|(vp, _, _)| vp).unwrap_or_else(|| {
+                compute_sun_light_vp(
+                    env.sun_dir,
+                    shadow_focus,
+                    shadow_half_ext,
+                    self.shadow_res,
+                    self.handheld,
+                )
+            })
+        };
         let shadow_vp_u = ViewProjUniforms {
             view_proj: light_vp.to_cols_array(),
         };
@@ -1766,7 +1808,7 @@ impl Renderer {
             light_vp: light_vp.to_cols_array(),
             shadow_params: [
                 1.0 / self.shadow_res as f32,
-                if self.handheld { 0.0016 } else { 0.0012 },
+                if self.handheld { 0.0024 } else { 0.0012 },
                 0.62,
                 origin_top_left,
             ],
@@ -1790,13 +1832,14 @@ impl Renderer {
         self.scratch_shadow_draws.clear();
         let time = world.time;
         let mut culled_batches = 0usize;
-        let detail_dist = world.camera.distance + if self.handheld { 12.0 } else { 18.0 };
-        let shadow_decal_dist = world.camera.distance + 20.0;
-        let shadow_pad = shadow_half_ext + 4.0;
+        let detail_dist = world.camera.distance + if self.handheld { 6.0 } else { 18.0 };
+        let shadow_decal_dist = world.camera.distance + 16.0;
+        let shadow_pad = shadow_half_ext + 3.0;
 
         for batch in &world.scene.static_batches {
             let in_frustum = frustum.intersects_aabb(&batch.bounds);
-            let in_shadow_box = !batch.is_shadow_decal
+            let in_shadow_box = render_shadow_this_frame
+                && !batch.is_shadow_decal
                 && batch.bounds.min.x <= shadow_focus.x + shadow_pad
                 && batch.bounds.max.x >= shadow_focus.x - shadow_pad
                 && batch.bounds.min.z <= shadow_focus.z + shadow_pad
@@ -1809,12 +1852,12 @@ impl Renderer {
             let dist = bcenter.distance(cam_eye);
             let mut draw_main = in_frustum;
             if draw_main && self.handheld {
-                if batch.is_shadow_decal && dist > shadow_decal_dist - 10.0 {
+                if batch.is_shadow_decal && dist > shadow_decal_dist - 8.0 {
                     culled_batches += 1;
                     draw_main = false;
                 } else if dist > detail_dist {
                     let rad = batch.bounds.radius();
-                    if rad < dist * 0.032 {
+                    if rad < dist * 0.055 {
                         culled_batches += 1;
                         draw_main = false;
                     }
@@ -1859,12 +1902,15 @@ impl Renderer {
                 key.bucket = MaterialBucket::Opaque;
             }
             // Enqueue nearby solid static batches as real-time sun shadow casters.
-            if in_shadow_box
-                && matches!(
-                    key.bucket,
-                    MaterialBucket::Opaque | MaterialBucket::AlphaTest
-                )
-            {
+            // On handheld, restrict static casters to opaque geometry (buildings, trunks, walls,
+            // rocks) so thousands of alpha-tested foliage cards never stall the shadow pass.
+            let cast_static_shadow = in_shadow_box
+                && match key.bucket {
+                    MaterialBucket::Opaque => true,
+                    MaterialBucket::AlphaTest => !self.handheld,
+                    _ => false,
+                };
+            if cast_static_shadow {
                 self.scratch_shadow_draws.push(ShadowCasterDraw {
                     alpha_test: key.bucket == MaterialBucket::AlphaTest,
                     vbo,
@@ -1881,7 +1927,7 @@ impl Renderer {
             if self.handheld
                 && key.bucket == MaterialBucket::AlphaBlend
                 && !cached.depth_write
-                && dist > world.camera.distance + 14.0
+                && dist > world.camera.distance + 8.0
             {
                 culled_batches += 1;
                 continue;
@@ -1939,8 +1985,8 @@ impl Renderer {
             }
             let is_player = world.player_id == Some(ent.id);
             let ent_dist = ent.transform.position.distance(cam_eye);
-            let ent_casts_shadow =
-                ent.transform.position.distance(shadow_focus) <= shadow_half_ext + 4.0;
+            let ent_casts_shadow = render_shadow_this_frame
+                && ent.transform.position.distance(shadow_focus) <= shadow_half_ext + 4.0;
             let has_any_skinned = mesh.submeshes.iter().any(|s| s.has_skinning);
             let pose_hz: f32 = if is_player {
                 if self.handheld {
@@ -2556,8 +2602,8 @@ impl Renderer {
             screen: [w as f32, h as f32, 0.0, 0.0],
         };
 
-        // 3. Submit directional sun shadow pass first, then main scene pass.
-        {
+        // 3. Submit directional sun shadow pass (every frame on desktop, 2-frame cadence on handheld).
+        if render_shadow_this_frame {
             let mut pass = gpu.begin_pass(
                 Some(self.shadow_rt),
                 PassAction::clear([1.0, 1.0, 1.0, 1.0]),
@@ -2722,10 +2768,18 @@ impl Renderer {
                 active_pipe = Some(pid);
             }
             pass.set_uniform(1, &d.uniform);
+            let texs_both = [d.tex, shadow_tex];
+            let texs_one = [d.tex];
+            let textures: &[TextureId] = if self.handheld && d.key.bucket != MaterialBucket::Opaque
+            {
+                &texs_one
+            } else {
+                &texs_both
+            };
             pass.set_bindings(&Bindings {
                 vertex_buffers: &[d.vbo],
                 index_buffer: Some((d.ibo, d.index_type, 0)),
-                textures: &[d.tex, shadow_tex],
+                textures,
                 ..Default::default()
             });
             pass.draw_indexed(0, d.index_count, 1);
@@ -2885,7 +2939,13 @@ impl Renderer {
 }
 
 /// Build a texel-snapped directional sun orthographic view-projection matrix (`z ∈ [0, 1]`).
-fn compute_sun_light_vp(sun_dir: Vec3, focus: Vec3, half_ext: f32, shadow_res: u32) -> Mat4 {
+fn compute_sun_light_vp(
+    sun_dir: Vec3,
+    focus: Vec3,
+    half_ext: f32,
+    shadow_res: u32,
+    handheld: bool,
+) -> Mat4 {
     let mut ldir = sun_dir.normalize_or(Vec3::new(0.45, 0.78, 0.42).normalize_or(Vec3::Y));
     if ldir.y < 0.34 {
         ldir = Vec3::new(ldir.x, 0.56, ldir.z).normalize_or(Vec3::Y);
@@ -2895,12 +2955,14 @@ fn compute_sun_light_vp(sun_dir: Vec3, focus: Vec3, half_ext: f32, shadow_res: u
     } else {
         Vec3::Y
     };
-    let view = Mat4::look_at_rh(focus + ldir * 42.0, focus, up_hint);
+    let (cam_dist, far_plane) = if handheld { (24.0, 52.0) } else { (42.0, 90.0) };
+    let view = Mat4::look_at_rh(focus + ldir * cam_dist, focus, up_hint);
     let texel = (half_ext * 2.0) / (shadow_res.max(1) as f32);
     let origin_ls = view.transform_point(Vec3::ZERO);
     let snap_x = (origin_ls.x / texel).round() * texel - origin_ls.x;
     let snap_y = (origin_ls.y / texel).round() * texel - origin_ls.y;
-    let mut proj = Mat4::orthographic_rh_zo(-half_ext, half_ext, -half_ext, half_ext, 1.0, 90.0);
+    let mut proj =
+        Mat4::orthographic_rh_zo(-half_ext, half_ext, -half_ext, half_ext, 1.0, far_plane);
     proj.cols[3][0] += snap_x / half_ext;
     proj.cols[3][1] += snap_y / half_ext;
     proj.mul_mat4(&view)

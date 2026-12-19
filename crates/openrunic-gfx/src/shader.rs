@@ -9,8 +9,13 @@ pub const MAX_POINT_LIGHTS: usize = 8;
 #[allow(dead_code, clippy::all)]
 #[path = "shaders_gen.rs"]
 mod generated;
+#[rustfmt::skip]
+#[allow(dead_code, clippy::all)]
+#[path = "shaders_highp_gen.rs"]
+mod generated_highp;
 
 pub use generated::*;
+pub use generated_highp::*;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
