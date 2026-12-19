@@ -1,5 +1,7 @@
 //! Lightweight quest tracker and one-time contextual tutorial tip system for the Act 1 opening.
 
+use std::collections::HashMap;
+
 use openrunic_formats::math::Vec3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +140,43 @@ pub fn make_quest(id: &str) -> Option<QuestState> {
             reward_xp: 140,
             reward_gold: 180,
         }),
+        "q_temple_steppes" => Some(QuestState {
+            id: "q_temple_steppes".into(),
+            title_en: "Into the Temple Steppes".into(),
+            title_zh: "深入神殿阶地".into(),
+            objectives: vec![
+                QuestObjective {
+                    id: "slay_foes".into(),
+                    label_en: "Clear raiders in the Steppes".into(),
+                    label_zh: "清除阶地的劫掠者".into(),
+                    current: 0,
+                    target: 3,
+                },
+                QuestObjective {
+                    id: "visit_pass3".into(),
+                    label_en: "Advance to Crows' Pass".into(),
+                    label_zh: "前往乌鸦隘口".into(),
+                    current: 0,
+                    target: 1,
+                },
+            ],
+            reward_xp: 220,
+            reward_gold: 260,
+        }),
+        "q_defeat_boss" => Some(QuestState {
+            id: "q_defeat_boss".into(),
+            title_en: "Protect the Guardian!".into(),
+            title_zh: "守护水之守护者".into(),
+            objectives: vec![QuestObjective {
+                id: "defeat_boss".into(),
+                label_en: "Defeat General Grell".into(),
+                label_zh: "击败格雷尔将军".into(),
+                current: 0,
+                target: 1,
+            }],
+            reward_xp: 400,
+            reward_gold: 450,
+        }),
         _ => None,
     }
 }
@@ -149,12 +188,42 @@ pub struct QuestLog {
     pub seen_tutorials: Vec<String>,
     pub pending_tutorial: Option<TutorialTip>,
     pub objective_marker: Option<Vec3>,
+    /// Optional real TL2 `.DAT` story dialog lines hydrated by quest id (`q_echo_pass`, etc.).
+    pub dat_dialogs: HashMap<String, String>,
+    /// Optional real TL2 `.DAT` title/reward overrides keyed by quest id.
+    pub dat_titles: HashMap<String, (String, u32, u32)>,
 }
 
 impl QuestLog {
+    pub fn hydrate_from_dat(&mut self, qid: &str, title: &str, dialog: &str, xp: u32, gold: u32) {
+        if !title.is_empty() {
+            self.dat_titles
+                .insert(qid.to_string(), (title.to_string(), xp, gold));
+            for q in &mut self.active {
+                if q.id == qid {
+                    q.title_en = title.to_string();
+                    q.reward_xp = xp.max(q.reward_xp);
+                    q.reward_gold = gold.max(q.reward_gold);
+                }
+            }
+        }
+        if !dialog.is_empty() {
+            self.dat_dialogs.insert(qid.to_string(), dialog.to_string());
+        }
+    }
+
+    fn apply_dat_override(&self, q: &mut QuestState) {
+        if let Some((t, xp, gold)) = self.dat_titles.get(&q.id) {
+            q.title_en = t.clone();
+            q.reward_xp = (*xp).max(q.reward_xp);
+            q.reward_gold = (*gold).max(q.reward_gold);
+        }
+    }
+
     pub fn ensure_starter_quest(&mut self) {
         if self.active.is_empty() && self.completed.is_empty() {
-            if let Some(q) = make_quest("q_echo_pass") {
+            if let Some(mut q) = make_quest("q_echo_pass") {
+                self.apply_dat_override(&mut q);
                 self.active.push(q);
             }
         }
@@ -190,16 +259,18 @@ impl QuestLog {
         while i < self.active.len() {
             if self.active[i].is_complete() {
                 let q = self.active.remove(i);
-                let next_id = if q.id == "q_echo_pass" {
-                    Some("q_grand_regent")
-                } else {
-                    None
+                let next_id = match q.id.as_str() {
+                    "q_echo_pass" => Some("q_grand_regent"),
+                    "q_grand_regent" => Some("q_temple_steppes"),
+                    "q_temple_steppes" => Some("q_defeat_boss"),
+                    _ => None,
                 };
                 self.completed.push(q.id.clone());
                 finished.push((q.id, q.title_en, q.title_zh, q.reward_xp, q.reward_gold));
                 if let Some(nid) = next_id {
                     if !self.completed.iter().any(|c| c == nid) {
-                        if let Some(nq) = make_quest(nid) {
+                        if let Some(mut nq) = make_quest(nid) {
+                            self.apply_dat_override(&mut nq);
                             self.active.push(nq);
                         }
                     }
@@ -266,5 +337,19 @@ mod tests {
         log2.restore_active(&ser);
         assert_eq!(log2.active.len(), 1);
         assert_eq!(log2.active[0].id, "q_grand_regent");
+        assert!(log2.record_progress("talk_regent", 1).is_empty());
+        assert_eq!(
+            log2.record_progress("visit_pass2", 1)[0].0,
+            "q_grand_regent"
+        );
+        assert_eq!(log2.active[0].id, "q_temple_steppes");
+        assert!(log2.record_progress("slay_foes", 3).is_empty());
+        assert_eq!(
+            log2.record_progress("visit_pass3", 1)[0].0,
+            "q_temple_steppes"
+        );
+        assert_eq!(log2.active[0].id, "q_defeat_boss");
+        assert_eq!(log2.record_progress("defeat_boss", 1)[0].0, "q_defeat_boss");
+        assert!(log2.active.is_empty());
     }
 }

@@ -15,6 +15,7 @@ use openrunic_formats::ogre_material::MaterialLibrary;
 use openrunic_formats::ogre_mesh::{self, OgreMesh, OgreVertex};
 use openrunic_formats::ogre_skeleton::{self, OgreSkeleton};
 use openrunic_formats::particle::{self, ParticleEmitterDef};
+use openrunic_formats::rpg_data::QuestDef;
 use openrunic_formats::skills as skill_fmt;
 use openrunic_formats::units::UnitTemplate;
 use openrunic_formats::vfs::Vfs;
@@ -23,7 +24,7 @@ use openrunic_world::entity::{BoneAttachment, Entity, EntityKind, Faction, Weapo
 use openrunic_world::logic::{LogicGroup, LogicOp, LogicWire, TriggerBox};
 use openrunic_world::particles::{ParticleEmitter, ParticleSystem};
 use openrunic_world::scene::{EnvironmentState, Interactable, PointLight, SceneMaterial};
-use openrunic_world::{EquipSlot, FogOfWar, GameWorld, PlayerProfile};
+use openrunic_world::{EquipSlot, FogOfWar, GameWorld, MonsterTier, PlayerProfile};
 
 use crate::cli::RunArgs;
 use crate::scene_cache;
@@ -1434,10 +1435,17 @@ fn is_hidden_marker_mesh(path: &str) -> bool {
         "invisible",
         "collider",
         "scale_dummy",
+        "scale_man",
+        "scaleman",
+        "human_scale",
+        "ref_man",
+        "refmesh",
         "placeholder",
         "editor_marker",
         "collision.mesh",
         "blocker",
+        "est_m/est_m.mesh",
+        "est_f/est_f.mesh",
     ]
     .iter()
     .any(|k| lower.contains(k))
@@ -1998,6 +2006,9 @@ fn append_layout(
             };
             let wx = offset.mul_transform(&xform);
             let mut ent = Entity::from_template(tpl, ek, fac, wx.position);
+            if is_hidden_marker_mesh(&ent.mesh_key) {
+                continue;
+            }
             if !ent.mesh_key.is_empty() && !world.meshes.contains_key(&ent.mesh_key) {
                 if let Ok(m) = load_mesh(vfs, pack, &ent.mesh_key) {
                     let dir = ent
@@ -2141,6 +2152,233 @@ fn finalize_world_spawn(
                     em.rate *= 0.6;
                 }
                 world.particles.emitters.push(em);
+            }
+        }
+        // Promote ~1 in 6 monsters in pass2/pass3 to Champion tier for loot & combat variety.
+        if lp.contains("pass2") || lp.contains("pass3") {
+            let mut seen_m = 0usize;
+            for e in &mut world.entities {
+                if e.kind == EntityKind::Monster && e.is_alive() && e.damage > 0.0 {
+                    seen_m += 1;
+                    if seen_m == 3 || (seen_m > 3 && seen_m.is_multiple_of(6)) {
+                        e.promote_tier(MonsterTier::Champion);
+                        if !e.name.starts_with("Champion ") {
+                            e.name = format!("Champion {}", e.name);
+                        }
+                    }
+                }
+            }
+        }
+        // Ensure Act 1 town has reachable Quartermaster (Shop/Stash) & Enchanter NPCs near spawn.
+        if lp.contains("act1_town") {
+            spawn_town_service_npc_if_missing(
+                vfs,
+                pack,
+                st,
+                world,
+                grounded,
+                &["merchant", "vendor", "quartermaster", "trader", "smith"],
+                "Enclave Quartermaster",
+                "media/models/npcs/destroyer/destroyer.mesh",
+                Vec3::new(3.6, 0.0, 1.8),
+            );
+            spawn_town_service_npc_if_missing(
+                vfs,
+                pack,
+                st,
+                world,
+                grounded,
+                &["enchanter", "borris"],
+                "Borris the Enchanter",
+                "media/models/npcs/est_m/grand_regent/grand_regent.mesh",
+                Vec3::new(-3.4, 0.0, 2.2),
+            );
+        }
+        // Ensure Act 1 finale Boss (General Grell) spawns in Crows' Pass (`act1_pass3`).
+        if (lp.contains("pass3") || lp.contains("crow"))
+            && !world.entities.iter().any(|e| e.tier == MonsterTier::Boss)
+        {
+            spawn_act1_boss(vfs, pack, st, world, grounded, profile);
+        }
+        hydrate_world_quests(vfs, world);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_town_service_npc_if_missing(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    st: &mut LoaderState,
+    world: &mut GameWorld,
+    origin: Vec3,
+    keywords: &[&str],
+    name: &str,
+    mesh_path: &str,
+    offset: Vec3,
+) {
+    let exists = world.entities.iter().any(|e| {
+        e.kind == EntityKind::Npc
+            && e.can_talk
+            && e.transform.position.distance(origin) <= 14.0
+            && keywords
+                .iter()
+                .any(|k| e.name.to_ascii_lowercase().contains(k))
+    });
+    if exists || !vfs.exists(mesh_path) {
+        return;
+    }
+    let cand = origin + offset;
+    let gy = world
+        .collision
+        .try_sample_walkable(cand.x, cand.z, origin.y, 1.5, 1.5)
+        .unwrap_or_else(|| {
+            world
+                .collision
+                .sample_ground_y_near(cand.x, cand.z, origin.y)
+        });
+    let pos = Vec3::new(cand.x, gy, cand.z);
+    let dir = mesh_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    if !world.meshes.contains_key(mesh_path) {
+        if let Ok(m) = load_mesh(vfs, pack, mesh_path) {
+            st.register_mesh_materials(vfs, world, dir, &m);
+            world.meshes.insert(mesh_path.to_string(), m);
+        } else {
+            return;
+        }
+    }
+    let skel_ref = world
+        .meshes
+        .get(mesh_path)
+        .and_then(|m| m.skeleton_name.clone());
+    let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None, false);
+    let mut npc = Entity::new(name, EntityKind::Npc, Faction::Neutral, pos);
+    npc.mesh_key = mesh_path.to_string();
+    npc.skeleton_key = skel_key.clone();
+    npc.can_talk = true;
+    npc.shadow_radius = 0.72;
+    let to_player = origin - pos;
+    npc.facing_yaw = to_player.x.atan2(to_player.z);
+    npc.sync_rotation_from_yaw();
+    if let Some(ref sk) = skel_key {
+        if let Some(skel) = world.skeletons.get(sk) {
+            if let Some(idx) = skel.find_animation("Idle") {
+                npc.anim.play(&skel.animations[idx].name, true, 0.0);
+            }
+        }
+    }
+    world.spawn_entity(npc);
+}
+
+fn spawn_act1_boss(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    st: &mut LoaderState,
+    world: &mut GameWorld,
+    origin: Vec3,
+    profile: &PlayerProfile,
+) {
+    let mesh_path = [
+        "media/models/bosses/boss_sturm/boss_sturm.mesh",
+        "media/models/bosses/troll_king/troll_king.mesh",
+        "media/models/bosses/bloatfang/bloatfang.mesh",
+    ]
+    .into_iter()
+    .find(|p| vfs.exists(p));
+    let Some(mesh_path) = mesh_path else {
+        return;
+    };
+    let mut pos = origin + Vec3::new(0.0, 0.0, -10.5);
+    let mut found = false;
+    for r in [9.5f32, 11.5, 13.5, 15.5, 7.5] {
+        for step in 0..12 {
+            let ang = (step as f32 / 12.0) * std::f32::consts::TAU;
+            let cx = origin.x + ang.cos() * r;
+            let cz = origin.z + ang.sin() * r;
+            if let Some(gy) = world
+                .collision
+                .try_sample_walkable(cx, cz, origin.y, 1.8, 1.8)
+            {
+                pos = Vec3::new(cx, gy, cz);
+                found = true;
+                break;
+            }
+        }
+        if found {
+            break;
+        }
+    }
+    if !found {
+        pos.y = world.collision.sample_ground_y_near(pos.x, pos.z, origin.y);
+    }
+    let dir = mesh_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    if !world.meshes.contains_key(mesh_path) {
+        if let Ok(m) = load_mesh(vfs, pack, mesh_path) {
+            st.register_mesh_materials(vfs, world, dir, &m);
+            world.meshes.insert(mesh_path.to_string(), m);
+        } else {
+            return;
+        }
+    }
+    let skel_ref = world
+        .meshes
+        .get(mesh_path)
+        .and_then(|m| m.skeleton_name.clone());
+    let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None, false);
+    let (hp_mult, dmg_mult) = profile.difficulty_multipliers();
+    let mut boss = Entity::new("General Grell", EntityKind::Monster, Faction::Hostile, pos);
+    boss.mesh_key = mesh_path.to_string();
+    boss.skeleton_key = skel_key.clone();
+    boss.hp = 72.0 * hp_mult;
+    boss.max_hp = 72.0 * hp_mult;
+    boss.damage = 11.0 * dmg_mult;
+    boss.move_speed = 4.2;
+    boss.promote_tier(MonsterTier::Boss);
+    let to_p = origin - pos;
+    boss.facing_yaw = to_p.x.atan2(to_p.z);
+    boss.sync_rotation_from_yaw();
+    if let Some(ref sk) = skel_key {
+        if let Some(skel) = world.skeletons.get(sk) {
+            if let Some(idx) = skel.find_animation("Idle") {
+                boss.anim.play(&skel.animations[idx].name, true, 0.0);
+            }
+        }
+    }
+    world.spawn_entity(boss);
+}
+
+pub fn hydrate_world_quests(vfs: &Vfs, world: &mut GameWorld) {
+    const MAP: &[(&str, &str)] = &[
+        (
+            "q_echo_pass",
+            "media/quests/tl2mainquest/act1/a1-startofgame.dat",
+        ),
+        (
+            "q_grand_regent",
+            "media/quests/tl2mainquest/act1/a1-gototown_talktoregent.dat",
+        ),
+        (
+            "q_temple_steppes",
+            "media/quests/tl2mainquest/act1/a1-talktowaterguardian.dat",
+        ),
+        (
+            "q_defeat_boss",
+            "media/quests/tl2mainquest/act1/a1-defeatgrell.dat",
+        ),
+    ];
+    for &(qid, path) in MAP {
+        if world.quests.dat_titles.contains_key(qid) {
+            continue;
+        }
+        if let Ok(raw) = vfs.read(path) {
+            if let Some(qd) = QuestDef::parse_bytes(&raw) {
+                let dlg = if !qd.dialog_text.is_empty() {
+                    qd.dialog_text.as_str()
+                } else {
+                    qd.summary.as_str()
+                };
+                world
+                    .quests
+                    .hydrate_from_dat(qid, &qd.title, dlg, qd.reward_xp, qd.reward_gold);
             }
         }
     }

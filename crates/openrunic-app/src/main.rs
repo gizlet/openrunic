@@ -34,15 +34,17 @@ use openrunic_formats::texture;
 use openrunic_formats::vfs::{resolve_game_root, Vfs};
 use openrunic_gfx::audio::AudioEngine;
 use openrunic_gfx::renderer::{Renderer, RendererConfig};
-use openrunic_gfx::ui::{CharCreateView, ClassCard, SaveSlotCard, UiArt, UiOverlay, UiScreen};
+use openrunic_gfx::ui::{
+    CharCreateView, ClassCard, SaveSlotCard, ServiceEntry, UiArt, UiOverlay, UiScreen,
+};
 use openrunic_pack::{pack_dataset, PackConfig, PackedDataset};
 use openrunic_world::demo_scene::{build_demo_textures, build_demo_world, TEX_RUNE_DAIS};
-use openrunic_world::entity::{EntityKind, EntityState, Faction};
+use openrunic_world::entity::{EntityKind, EntityState, Faction, PetState};
 use openrunic_world::gameplay::{SimEvent, SimInput};
 use openrunic_world::quest::{TUT_COMBAT, TUT_INTERACT, TUT_MENU, TUT_MOVE};
 use openrunic_world::{
-    pick_loot_slot_tag, roll_loot_item, GameWorld, ItemKind, MonsterTier, PlayerInventory,
-    PlayerProfile, SkillBook, MAX_BAG_SLOTS,
+    pick_loot_slot_tag, roll_loot_item, roll_random_affix, GameWorld, ItemInstance, ItemKind,
+    MonsterTier, PlayerInventory, PlayerProfile, Rarity, SkillBook, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
 };
 
 use crate::cli::{parse_args, Command, InspectArgs, PackArgs, RunArgs, USAGE};
@@ -785,6 +787,7 @@ fn apply_save_to_world(
     );
     if let Some(v) = vfs {
         loader::hydrate_world_skills(v, world);
+        loader::hydrate_world_quests(v, world);
     }
     loader::recompute_world_stats(world);
     if let Some(v) = vfs {
@@ -1058,6 +1061,14 @@ fn update_objective_marker(world: &mut GameWorld) {
         Some("visit_pass2") => {
             nearest_exit(world, Some("steppe")).or_else(|| nearest_exit(world, Some("pass2")))
         }
+        Some("visit_pass3") => {
+            nearest_exit(world, Some("crow")).or_else(|| nearest_exit(world, Some("pass3")))
+        }
+        Some("defeat_boss") => world
+            .entities
+            .iter()
+            .find(|e| e.tier == MonsterTier::Boss && e.is_alive())
+            .map(|e| e.transform.position),
         _ => None,
     };
 }
@@ -1071,6 +1082,80 @@ fn loading_art_for(layout_path: &str) -> usize {
     } else {
         0
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialogAction {
+    Shop,
+    Enchant,
+    Stash,
+    Close,
+}
+
+fn generate_shop_stock(
+    world: &mut GameWorld,
+    item_db: &mut Option<ItemDatabase>,
+    vfs: Option<&Vfs>,
+) -> Vec<ItemInstance> {
+    let mut stock = Vec::with_capacity(6);
+    let lv = world.profile.level.max(1);
+    let base_seed = world.profile.world_seed ^ (lv as u64).wrapping_mul(0x9e37_79b9);
+    for i in 0..6u64 {
+        let seed = base_seed ^ i.wrapping_mul(0x517c_c1b7_2722_0a95).wrapping_add(17);
+        let tag = pick_loot_slot_tag(seed);
+        let tpl = match (item_db.as_mut(), vfs) {
+            (Some(db), Some(v)) => db.pick_slot(v, tag, seed),
+            _ => None,
+        };
+        let mut it = roll_loot_item(lv, seed ^ 0xbeef, 35, tag, tpl.as_ref());
+        it.identified = true;
+        it.uid = world.inventory.alloc_uid();
+        stock.push(it);
+    }
+    stock
+}
+
+fn enchant_cost(it: &ItemInstance) -> u32 {
+    40 + it.enchants as u32 * 45 + it.level * 15
+}
+
+fn build_dialog_options(speaker: &str, in_town: bool, zh: bool) -> Vec<(DialogAction, String)> {
+    let lc = speaker.to_ascii_lowercase();
+    let mut opts = Vec::new();
+    let is_shop = lc.contains("merchant")
+        || lc.contains("vendor")
+        || lc.contains("quartermaster")
+        || lc.contains("trader")
+        || lc.contains("smith");
+    let is_ench = lc.contains("enchanter") || lc.contains("borris") || lc.contains("alchemist");
+    if is_shop || (in_town && !is_ench) {
+        opts.push((
+            DialogAction::Shop,
+            if zh { "交易商店" } else { "Shop" }.into(),
+        ));
+    }
+    if is_ench || in_town {
+        opts.push((
+            DialogAction::Enchant,
+            if zh { "装备附魔" } else { "Enchant" }.into(),
+        ));
+    }
+    if in_town {
+        opts.push((
+            DialogAction::Stash,
+            if zh {
+                "共享储物箱"
+            } else {
+                "Shared Stash"
+            }
+            .into(),
+        ));
+    }
+    opts.push((
+        DialogAction::Close,
+        if zh { "离开" } else { "Close" }.into(),
+    ));
+    opts
 }
 
 #[derive(Clone, Debug)]
@@ -1135,6 +1220,20 @@ enum AppScreen {
     NpcDialog {
         speaker: String,
         body: String,
+        options: Vec<(DialogAction, String)>,
+        cursor: usize,
+    },
+    Shop {
+        tab: usize,
+        cursor: usize,
+        stock: Vec<ItemInstance>,
+    },
+    Enchant {
+        cursor: usize,
+    },
+    SharedStash {
+        tab: usize,
+        cursor: usize,
     },
     Death {
         cursor: usize,
@@ -1159,6 +1258,9 @@ impl AppScreen {
             Self::Inventory { .. } => "inventory",
             Self::SkillTree { .. } => "skills",
             Self::NpcDialog { .. } => "dialog",
+            Self::Shop { .. } => "shop",
+            Self::Enchant { .. } => "enchant",
+            Self::SharedStash { .. } => "stash",
             Self::Death { .. } => "death",
         }
     }
@@ -1189,6 +1291,7 @@ enum PauseAction {
     Save,
     Bag,
     Skills,
+    SendPet,
     Zones,
     Options,
     Controls,
@@ -1304,7 +1407,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     let loaded_settings = save_dir.as_deref().and_then(UserSettings::load);
     let has_saved_settings = loaded_settings.is_some();
     let mut settings = loaded_settings.unwrap_or_default();
-    let stash = save_dir
+    let mut stash = save_dir
         .as_deref()
         .map(SharedStash::load)
         .unwrap_or_default();
@@ -1430,9 +1533,18 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             cursor: 0,
         },
         Some("dialog") => AppScreen::NpcDialog {
-            speaker: "Commander Vale".into(),
-            body: npc_greeting("Commander Vale", zh),
+            speaker: "Enclave Quartermaster".into(),
+            body: npc_greeting("merchant", zh),
+            options: build_dialog_options("merchant", true, zh),
+            cursor: 0,
         },
+        Some("shop") => AppScreen::Shop {
+            tab: 0,
+            cursor: 0,
+            stock: Vec::new(),
+        },
+        Some("enchant") => AppScreen::Enchant { cursor: 0 },
+        Some("stash") => AppScreen::SharedStash { tab: 0, cursor: 0 },
         Some("death") => AppScreen::Death {
             cursor: 0,
             hardcore: false,
@@ -2051,6 +2163,22 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             PauseAction::Skills,
             strings.tr("Skill Tree", "技能树").to_string(),
         ));
+        let junk_count = world
+            .inventory
+            .bag
+            .iter()
+            .filter(|it| matches!(it.kind, ItemKind::Equipment(_)) && it.rarity <= Rarity::Magic)
+            .count();
+        if junk_count > 0 && world.pet().is_some_and(|p| p.pet_state == PetState::Follow) {
+            pause_actions.push((
+                PauseAction::SendPet,
+                if zh {
+                    format!("派宠物回城出售 ({junk_count}件)")
+                } else {
+                    format!("Send Pet to Sell ({junk_count})")
+                },
+            ));
+        }
         if !available_zones.is_empty() {
             pause_actions.push((
                 PauseAction::Zones,
@@ -2662,6 +2790,49 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     cursor: 0,
                                 });
                             }
+                            PauseAction::SendPet => {
+                                let mut kept = Vec::new();
+                                let mut sold_gold = 0u32;
+                                let mut sold_cnt = 0u32;
+                                for it in world.inventory.bag.drain(..) {
+                                    if matches!(it.kind, ItemKind::Equipment(_))
+                                        && it.rarity <= Rarity::Magic
+                                    {
+                                        sold_gold += (it.value / 2).max(1);
+                                        sold_cnt += 1;
+                                    } else {
+                                        kept.push(it);
+                                    }
+                                }
+                                world.inventory.bag = kept;
+                                if sold_cnt > 0 {
+                                    world.pet_sell_gold += sold_gold;
+                                    world.pet_sell_count += sold_cnt;
+                                    if let Some(pid) = world.pet_id {
+                                        if let Some(pet) =
+                                            world.entities.iter_mut().find(|e| e.id == pid)
+                                        {
+                                            pet.pet_state =
+                                                PetState::ReturningToTown { remaining: 15.0 };
+                                        }
+                                    }
+                                    toast = Some((
+                                        if zh {
+                                            format!(
+                                                "{} 带着 {sold_cnt} 件装备回城出售中…",
+                                                world.profile.pet_name
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} heading to town to sell {sold_cnt} item(s)...",
+                                                world.profile.pet_name
+                                            )
+                                        },
+                                        2.4,
+                                    ));
+                                }
+                                next_screen = Some(AppScreen::Playing);
+                            }
                             PauseAction::Zones => {
                                 next_screen = Some(AppScreen::ZoneSelect {
                                     cursor: 0,
@@ -2941,8 +3112,387 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     next_screen = Some(AppScreen::Playing);
                 }
             }
-            AppScreen::NpcDialog { .. } => {
-                if nav.confirm || nav.cancel || nav.pause {
+            AppScreen::NpcDialog {
+                options, cursor, ..
+            } => {
+                let n = options.len().max(1);
+                if nav.left || nav.up {
+                    *cursor = (*cursor + n - 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.right || nav.down {
+                    *cursor = (*cursor + 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                } else if nav.confirm {
+                    play_click(&mut audio, vfs.as_ref());
+                    let act = options
+                        .get(*cursor % n)
+                        .map(|(a, _)| *a)
+                        .unwrap_or(DialogAction::Close);
+                    next_screen = Some(match act {
+                        DialogAction::Shop => AppScreen::Shop {
+                            tab: 0,
+                            cursor: 0,
+                            stock: generate_shop_stock(&mut world, &mut item_db, vfs.as_ref()),
+                        },
+                        DialogAction::Enchant => AppScreen::Enchant { cursor: 0 },
+                        DialogAction::Stash => AppScreen::SharedStash { tab: 0, cursor: 0 },
+                        DialogAction::Close => AppScreen::Playing,
+                    });
+                }
+            }
+            AppScreen::Shop { tab, cursor, stock } => {
+                if stock.is_empty() && *tab == 0 {
+                    *stock = generate_shop_stock(&mut world, &mut item_db, vfs.as_ref());
+                }
+                if nav.tab_l || nav.tab_r || nav.left || nav.right {
+                    *tab = (*tab + 1) % 2;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                let count = if *tab == 0 {
+                    4 + stock.len()
+                } else {
+                    world.inventory.bag.len()
+                };
+                if count > 0 {
+                    if *cursor >= count {
+                        *cursor = count - 1;
+                    }
+                    if nav.up {
+                        *cursor = (*cursor + count - 1) % count;
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.down {
+                        *cursor = (*cursor + 1) % count;
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.confirm {
+                        if *tab == 0 {
+                            let idx = *cursor;
+                            let (ok, msg) = match idx {
+                                0 if world.profile.gold >= 25 => {
+                                    world.profile.gold -= 25;
+                                    world.profile.potions_hp += 1;
+                                    (
+                                        true,
+                                        if zh {
+                                            "购买：生命药水"
+                                        } else {
+                                            "Bought Health Potion"
+                                        }
+                                        .into(),
+                                    )
+                                }
+                                1 if world.profile.gold >= 25 => {
+                                    world.profile.gold -= 25;
+                                    world.profile.potions_mp += 1;
+                                    (
+                                        true,
+                                        if zh {
+                                            "购买：法力药水"
+                                        } else {
+                                            "Bought Mana Potion"
+                                        }
+                                        .into(),
+                                    )
+                                }
+                                2 if world.profile.gold >= 20 => {
+                                    world.profile.gold -= 20;
+                                    world.inventory.id_scrolls += 1;
+                                    (
+                                        true,
+                                        if zh {
+                                            "购买：鉴定卷轴"
+                                        } else {
+                                            "Bought Identify Scroll"
+                                        }
+                                        .into(),
+                                    )
+                                }
+                                3 if world.profile.gold >= 35 => {
+                                    world.profile.gold -= 35;
+                                    world.inventory.tp_scrolls += 1;
+                                    (
+                                        true,
+                                        if zh {
+                                            "购买：回城卷轴"
+                                        } else {
+                                            "Bought Portal Scroll"
+                                        }
+                                        .into(),
+                                    )
+                                }
+                                0..=3 => (
+                                    false,
+                                    if zh {
+                                        "金币不足"
+                                    } else {
+                                        "Not enough gold"
+                                    }
+                                    .into(),
+                                ),
+                                i => {
+                                    let si = i - 4;
+                                    let price = stock[si].value.max(10);
+                                    if world.profile.gold < price {
+                                        (
+                                            false,
+                                            if zh {
+                                                "金币不足"
+                                            } else {
+                                                "Not enough gold"
+                                            }
+                                            .into(),
+                                        )
+                                    } else if world.inventory.bag.len() >= MAX_BAG_SLOTS {
+                                        (false, if zh { "背包已满" } else { "Bag is full" }.into())
+                                    } else {
+                                        world.profile.gold -= price;
+                                        let bought = stock.remove(si);
+                                        let nm = bought.name.clone();
+                                        world.inventory.add_to_bag(bought);
+                                        (
+                                            true,
+                                            if zh {
+                                                format!("购买：{nm}")
+                                            } else {
+                                                format!("Bought {nm}")
+                                            },
+                                        )
+                                    }
+                                }
+                            };
+                            if ok {
+                                play_click(&mut audio, vfs.as_ref());
+                            }
+                            toast = Some((msg, 1.8));
+                        } else {
+                            let sold = world.inventory.bag.remove(*cursor);
+                            let gain = (sold.value / 2).max(1);
+                            world.profile.gold += gain;
+                            play_click(&mut audio, vfs.as_ref());
+                            toast = Some((
+                                if zh {
+                                    format!("出售 {} (+{gain}G)", sold.display_name(true))
+                                } else {
+                                    format!("Sold {} (+{gain}G)", sold.display_name(false))
+                                },
+                                1.8,
+                            ));
+                        }
+                    }
+                }
+                if nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
+            AppScreen::Enchant { cursor } => {
+                // Collect `(is_equipped, index)` of enchantable identified equipment items.
+                let mut targets: Vec<(bool, usize)> = Vec::new();
+                for (i, slot) in world.inventory.equipped.iter().enumerate() {
+                    if slot.is_some() {
+                        targets.push((true, i));
+                    }
+                }
+                for (i, it) in world.inventory.bag.iter().enumerate() {
+                    if matches!(it.kind, ItemKind::Equipment(_))
+                        && (it.identified || it.rarity == Rarity::Normal)
+                    {
+                        targets.push((false, i));
+                    }
+                }
+                if !targets.is_empty() {
+                    if *cursor >= targets.len() {
+                        *cursor = targets.len() - 1;
+                    }
+                    if nav.up {
+                        *cursor = (*cursor + targets.len() - 1) % targets.len();
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.down {
+                        *cursor = (*cursor + 1) % targets.len();
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.confirm {
+                        let (is_eq, idx) = targets[*cursor];
+                        let it_ref = if is_eq {
+                            world.inventory.equipped[idx].as_mut()
+                        } else {
+                            world.inventory.bag.get_mut(idx)
+                        };
+                        if let Some(it) = it_ref {
+                            if it.enchants >= 3 {
+                                toast = Some((
+                                    if zh {
+                                        "已达最大附魔次数 (3/3)".into()
+                                    } else {
+                                        "Max enchants reached (3/3)".into()
+                                    },
+                                    1.8,
+                                ));
+                            } else {
+                                let cost = enchant_cost(it);
+                                if world.profile.gold < cost {
+                                    toast = Some((
+                                        if zh {
+                                            "金币不足".into()
+                                        } else {
+                                            "Not enough gold".into()
+                                        },
+                                        1.8,
+                                    ));
+                                } else {
+                                    world.profile.gold -= cost;
+                                    let seed = world.profile.world_seed
+                                        ^ it.uid.wrapping_mul(0x9e37_79b9)
+                                        ^ ((it.enchants as u64 + 1) * 1337);
+                                    let (_, aff, _) =
+                                        roll_random_affix(it.level.max(world.profile.level), seed);
+                                    let bonus_str = aff.stat.format_bonus(aff.value, zh);
+                                    it.affixes.push(aff);
+                                    it.enchants += 1;
+                                    if it.rarity == Rarity::Normal {
+                                        it.rarity = Rarity::Magic;
+                                    }
+                                    it.value = it.value.saturating_add(cost / 2);
+                                    let nm = it.name.clone();
+                                    loader::recompute_world_stats(&mut world);
+                                    play_click(&mut audio, vfs.as_ref());
+                                    toast = Some((
+                                        if zh {
+                                            format!("附魔成功：{nm} ({bonus_str})")
+                                        } else {
+                                            format!("Enchanted {nm} ({bonus_str})")
+                                        },
+                                        2.2,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
+            AppScreen::SharedStash { tab, cursor } => {
+                if nav.tab_l || nav.tab_r || nav.left || nav.right {
+                    *tab = (*tab + 1) % 2;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                let mut stash_dirty = false;
+                if nav.delete {
+                    let moved = if *tab == 0 {
+                        stash.withdraw_gold(50, &mut world.profile.gold)
+                    } else {
+                        stash.deposit_gold(50, &mut world.profile.gold)
+                    };
+                    if moved > 0 {
+                        stash_dirty = true;
+                        play_click(&mut audio, vfs.as_ref());
+                        toast = Some((
+                            if *tab == 0 {
+                                if zh {
+                                    format!("取出 {moved}G")
+                                } else {
+                                    format!("Withdrew {moved}G")
+                                }
+                            } else if zh {
+                                format!("存入 {moved}G")
+                            } else {
+                                format!("Deposited {moved}G")
+                            },
+                            1.6,
+                        ));
+                    }
+                }
+                let count = if *tab == 0 {
+                    stash.items.len()
+                } else {
+                    world.inventory.bag.len()
+                };
+                if count > 0 {
+                    if *cursor >= count {
+                        *cursor = count - 1;
+                    }
+                    if nav.up {
+                        *cursor = (*cursor + count - 1) % count;
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.down {
+                        *cursor = (*cursor + 1) % count;
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.confirm {
+                        if *tab == 0 {
+                            if world.inventory.bag.len() >= MAX_BAG_SLOTS {
+                                toast = Some((
+                                    if zh {
+                                        "背包已满".into()
+                                    } else {
+                                        "Bag is full".into()
+                                    },
+                                    1.6,
+                                ));
+                            } else if let Some(raw) = stash.withdraw_item(*cursor) {
+                                let uid = world.inventory.alloc_uid();
+                                if let Some(it) = ItemInstance::decode_compact(&raw, uid) {
+                                    let nm = it.display_name(zh);
+                                    world.inventory.add_to_bag(it);
+                                    stash_dirty = true;
+                                    play_click(&mut audio, vfs.as_ref());
+                                    toast = Some((
+                                        if zh {
+                                            format!("取出：{nm}")
+                                        } else {
+                                            format!("Withdrew {nm}")
+                                        },
+                                        1.6,
+                                    ));
+                                } else {
+                                    stash.deposit_item(raw);
+                                }
+                            }
+                        } else if stash.items.len() >= SharedStash::MAX_ITEMS {
+                            toast = Some((
+                                if zh {
+                                    "共享箱已满".into()
+                                } else {
+                                    "Shared stash is full".into()
+                                },
+                                1.6,
+                            ));
+                        } else {
+                            let it = world.inventory.bag.remove(*cursor);
+                            let nm = it.display_name(zh);
+                            stash.deposit_item(it.encode_compact());
+                            stash_dirty = true;
+                            play_click(&mut audio, vfs.as_ref());
+                            toast = Some((
+                                if zh {
+                                    format!("存入：{nm}")
+                                } else {
+                                    format!("Stored {nm}")
+                                },
+                                1.6,
+                            ));
+                        }
+                    }
+                }
+                if stash_dirty {
+                    if let Some(ref sd) = save_dir {
+                        let _ = stash.save(sd);
+                    }
+                }
+                if nav.cancel || nav.pause {
                     play_click(&mut audio, vfs.as_ref());
                     next_screen = Some(AppScreen::Playing);
                 }
@@ -3208,6 +3758,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         advance_quest(&mut world, "enter_town", 1, zh, &mut toast);
                     } else if lower.contains("pass2") {
                         advance_quest(&mut world, "visit_pass2", 1, zh, &mut toast);
+                    } else if lower.contains("pass3") || lower.contains("crow") {
+                        advance_quest(&mut world, "visit_pass3", 1, zh, &mut toast);
                     }
                     if preserve_player {
                         let _ = save_current_slot(
@@ -3264,6 +3816,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             | AppScreen::Paused { .. }
             | AppScreen::Inventory { .. }
             | AppScreen::SkillTree { .. }
+            | AppScreen::Shop { .. }
+            | AppScreen::Enchant { .. }
+            | AppScreen::SharedStash { .. }
             | AppScreen::ZoneSelect { .. }
             | AppScreen::Death { .. } => Vec::new(),
         };
@@ -3434,14 +3989,44 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     player_died_now = true;
                 }
                 SimEvent::PetReturned => {
-                    toast = Some((
-                        if zh {
-                            format!("{} 已从城镇归来", world.profile.pet_name)
-                        } else {
-                            format!("{} returned from town", world.profile.pet_name)
-                        },
-                        2.5,
-                    ));
+                    let gold = world.pet_sell_gold;
+                    let cnt = world.pet_sell_count;
+                    world.pet_sell_gold = 0;
+                    world.pet_sell_count = 0;
+                    if gold > 0 {
+                        world.profile.gold += gold;
+                        if let Some(p) = world.player() {
+                            let pos = p.transform.position + Vec3::new(0.0, 2.2, 0.0);
+                            world.push_floating_text(
+                                pos,
+                                format!("+{gold}G"),
+                                [1.0, 0.86, 0.28, 1.0],
+                            );
+                        }
+                        toast = Some((
+                            if zh {
+                                format!(
+                                    "{} 归来！售出 {cnt} 件装备获得 +{gold}G",
+                                    world.profile.pet_name
+                                )
+                            } else {
+                                format!(
+                                    "{} returned! Sold {cnt} item(s) for +{gold}G",
+                                    world.profile.pet_name
+                                )
+                            },
+                            3.0,
+                        ));
+                    } else {
+                        toast = Some((
+                            if zh {
+                                format!("{} 已从城镇归来", world.profile.pet_name)
+                            } else {
+                                format!("{} returned from town", world.profile.pet_name)
+                            },
+                            2.5,
+                        ));
+                    }
                 }
                 SimEvent::PotionUsed { is_hp } => {
                     if let Some(p) = world.player() {
@@ -3467,9 +4052,30 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     {
                         quest_autosave = true;
                     }
-                    let body = npc_greeting(&name, zh);
+                    let in_town = world
+                        .scene
+                        .source_path
+                        .to_ascii_lowercase()
+                        .contains("town");
+                    let body = if !zh && (lower.contains("regent") || lower.contains("eldrayn")) {
+                        world
+                            .quests
+                            .dat_dialogs
+                            .get("q_defeat_boss")
+                            .or_else(|| world.quests.dat_dialogs.get("q_grand_regent"))
+                            .map(|s| s.lines().next().unwrap_or(s).to_string())
+                            .unwrap_or_else(|| npc_greeting(&name, false))
+                    } else {
+                        npc_greeting(&name, zh)
+                    };
                     let speaker = strings.tr_or_self(&name);
-                    screen = AppScreen::NpcDialog { speaker, body };
+                    let options = build_dialog_options(&name, in_town, zh);
+                    screen = AppScreen::NpcDialog {
+                        speaker,
+                        body,
+                        options,
+                        cursor: 0,
+                    };
                 }
                 SimEvent::InteractProp {
                     id, action, target, ..
@@ -3663,7 +4269,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         rend.ensure_ui_icon(dev, v, icat, &mut ui_art, &def.icon);
                     }
                 }
-            } else if matches!(screen, AppScreen::Playing) {
+            }
+            if !screen.is_showcase_screen() {
                 if let (Some(ref v), Some(ref icat)) = (&vfs, &icon_catalog) {
                     for sid in &world.skills.hotbar {
                         if let Some(def) = world.skills.get_def(sid) {
@@ -3697,6 +4304,194 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 .map(|p| localize_interact_prompt(p, &strings, zh));
             let (tip_en, tip_zh) = loader::LOADING_TIPS[tip_counter % loader::LOADING_TIPS.len()];
             let tip_str = if zh { tip_zh } else { tip_en };
+
+            let mut service_entries: Vec<ServiceEntry> = Vec::new();
+            let mut dialog_opt_refs: Vec<&str> = Vec::new();
+            match &screen {
+                AppScreen::NpcDialog { options, .. } => {
+                    dialog_opt_refs = options.iter().map(|(_, s)| s.as_str()).collect();
+                }
+                AppScreen::Shop { tab, stock, .. } => {
+                    if *tab == 0 {
+                        service_entries.push(ServiceEntry {
+                            name: if zh { "生命药水" } else { "Health Potion" }.into(),
+                            sub: format!(
+                                "+45% HP ({}: {})",
+                                if zh { "已有" } else { "Owned" },
+                                world.profile.potions_hp
+                            ),
+                            price_label: "25G".into(),
+                            color: [0.98, 0.42, 0.42, 1.0],
+                            icon: "hp".into(),
+                            is_gem: false,
+                        });
+                        service_entries.push(ServiceEntry {
+                            name: if zh { "法力药水" } else { "Mana Potion" }.into(),
+                            sub: format!(
+                                "+55% MP ({}: {})",
+                                if zh { "已有" } else { "Owned" },
+                                world.profile.potions_mp
+                            ),
+                            price_label: "25G".into(),
+                            color: [0.42, 0.72, 1.0, 1.0],
+                            icon: "mp".into(),
+                            is_gem: false,
+                        });
+                        service_entries.push(ServiceEntry {
+                            name: if zh {
+                                "鉴定卷轴"
+                            } else {
+                                "Identify Scroll"
+                            }
+                            .into(),
+                            sub: format!(
+                                "{}: {}",
+                                if zh { "已有" } else { "Owned" },
+                                world.inventory.id_scrolls
+                            ),
+                            price_label: "20G".into(),
+                            color: [0.98, 0.84, 0.42, 1.0],
+                            icon: "id".into(),
+                            is_gem: false,
+                        });
+                        service_entries.push(ServiceEntry {
+                            name: if zh {
+                                "回城卷轴"
+                            } else {
+                                "Town Portal Scroll"
+                            }
+                            .into(),
+                            sub: format!(
+                                "{}: {}",
+                                if zh { "已有" } else { "Owned" },
+                                world.inventory.tp_scrolls
+                            ),
+                            price_label: "35G".into(),
+                            color: [0.42, 0.92, 1.0, 1.0],
+                            icon: "tp".into(),
+                            is_gem: false,
+                        });
+                        for it in stock {
+                            service_entries.push(ServiceEntry {
+                                name: it.name.clone(),
+                                sub: it.summary_line(zh),
+                                price_label: format!("{}G", it.value.max(10)),
+                                color: it.rarity.color(),
+                                icon: it.icon.clone(),
+                                is_gem: matches!(it.kind, ItemKind::Gem { .. }),
+                            });
+                        }
+                    } else {
+                        for it in &world.inventory.bag {
+                            service_entries.push(ServiceEntry {
+                                name: it.display_name(zh),
+                                sub: it.summary_line(zh),
+                                price_label: format!("+{}G", (it.value / 2).max(1)),
+                                color: it.rarity.color(),
+                                icon: it.icon.clone(),
+                                is_gem: matches!(it.kind, ItemKind::Gem { .. }),
+                            });
+                        }
+                    }
+                }
+                AppScreen::Enchant { .. } => {
+                    for &es in &ALL_EQUIP_SLOTS {
+                        if let Some(it) = world.inventory.get_equipped(es) {
+                            service_entries.push(ServiceEntry {
+                                name: format!("[E] {} ({}/3)", it.name, it.enchants),
+                                sub: it.summary_line(zh),
+                                price_label: if it.enchants >= 3 {
+                                    "MAX".into()
+                                } else {
+                                    format!("{}G", enchant_cost(it))
+                                },
+                                color: it.rarity.color(),
+                                icon: it.icon.clone(),
+                                is_gem: false,
+                            });
+                        }
+                    }
+                    for it in &world.inventory.bag {
+                        if matches!(it.kind, ItemKind::Equipment(_))
+                            && (it.identified || it.rarity == Rarity::Normal)
+                        {
+                            service_entries.push(ServiceEntry {
+                                name: format!("{} ({}/3)", it.name, it.enchants),
+                                sub: it.summary_line(zh),
+                                price_label: if it.enchants >= 3 {
+                                    "MAX".into()
+                                } else {
+                                    format!("{}G", enchant_cost(it))
+                                },
+                                color: it.rarity.color(),
+                                icon: it.icon.clone(),
+                                is_gem: false,
+                            });
+                        }
+                    }
+                }
+                AppScreen::SharedStash { tab, .. } => {
+                    if *tab == 0 {
+                        for (i, raw) in stash.items.iter().enumerate() {
+                            if let Some(it) = ItemInstance::decode_compact(raw, i as u64 + 1) {
+                                service_entries.push(ServiceEntry {
+                                    name: it.display_name(zh),
+                                    sub: it.summary_line(zh),
+                                    price_label: if zh { "取出" } else { "Take" }.into(),
+                                    color: it.rarity.color(),
+                                    icon: it.icon.clone(),
+                                    is_gem: matches!(it.kind, ItemKind::Gem { .. }),
+                                });
+                            } else {
+                                service_entries.push(ServiceEntry {
+                                    name: raw.clone(),
+                                    sub: if zh {
+                                        "旧版存档物品"
+                                    } else {
+                                        "Legacy stash item"
+                                    }
+                                    .into(),
+                                    price_label: "--".into(),
+                                    color: [0.7, 0.74, 0.8, 1.0],
+                                    icon: String::new(),
+                                    is_gem: false,
+                                });
+                            }
+                        }
+                    } else {
+                        for it in &world.inventory.bag {
+                            service_entries.push(ServiceEntry {
+                                name: it.display_name(zh),
+                                sub: it.summary_line(zh),
+                                price_label: if zh { "存入" } else { "Store" }.into(),
+                                color: it.rarity.color(),
+                                icon: it.icon.clone(),
+                                is_gem: matches!(it.kind, ItemKind::Gem { .. }),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !service_entries.is_empty() {
+                if let (Some(ref v), Some(ref icat)) = (&vfs, &icon_catalog) {
+                    for se in &service_entries {
+                        if !matches!(se.icon.as_str(), "" | "hp" | "mp" | "id" | "tp") {
+                            rend.ensure_ui_icon(dev, v, icat, &mut ui_art, &se.icon);
+                        }
+                    }
+                }
+            }
+            let shop_tabs = if zh {
+                ["购买", "出售"]
+            } else {
+                ["Buy", "Sell"]
+            };
+            let stash_tabs = if zh {
+                ["储物箱", "行囊"]
+            } else {
+                ["Stash", "Pack"]
+            };
 
             let ui_screen = match &screen {
                 AppScreen::BootSplash { elapsed } => {
@@ -3806,7 +4601,88 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     tree_idx: *tree_idx,
                     cursor: *cursor,
                 },
-                AppScreen::NpcDialog { speaker, body } => UiScreen::NpcDialog { speaker, body },
+                AppScreen::NpcDialog {
+                    speaker,
+                    body,
+                    cursor,
+                    ..
+                } => UiScreen::NpcDialog {
+                    speaker,
+                    body,
+                    options: &dialog_opt_refs,
+                    cursor: *cursor,
+                },
+                AppScreen::Shop { tab, cursor, .. } => UiScreen::ServiceList {
+                    title: if zh {
+                        "埃斯特里亚商店"
+                    } else {
+                        "MERCHANT"
+                    },
+                    tabs: &shop_tabs,
+                    tab: *tab,
+                    cursor: *cursor,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: if zh {
+                        "行囊内无可出售物品"
+                    } else {
+                        "No items to sell"
+                    },
+                    hint: if zh {
+                        "[上下] 选择   [L1/R1] 买/卖   [A] 交易   [B] 关闭"
+                    } else {
+                        "[Up/Dn] Select   [L1/R1] Buy/Sell   [A] Trade   [B] Close"
+                    },
+                },
+                AppScreen::Enchant { cursor } => UiScreen::ServiceList {
+                    title: if zh { "装备附魔师" } else { "ENCHANTER" },
+                    tabs: &[],
+                    tab: 0,
+                    cursor: *cursor,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: if zh {
+                        "无已鉴定装备可附魔"
+                    } else {
+                        "No identified gear to enchant"
+                    },
+                    hint: if zh {
+                        "[上下] 选装备   [A] 附魔随机词缀   [B] 关闭"
+                    } else {
+                        "[Up/Dn] Gear   [A] Add Random Affix   [B] Close"
+                    },
+                },
+                AppScreen::SharedStash { tab, cursor } => UiScreen::ServiceList {
+                    title: if zh {
+                        "共享储物箱"
+                    } else {
+                        "SHARED STASH"
+                    },
+                    tabs: &stash_tabs,
+                    tab: *tab,
+                    cursor: *cursor,
+                    gold: world.profile.gold,
+                    stash_gold: Some(stash.gold),
+                    entries: &service_entries,
+                    empty_msg: if *tab == 0 {
+                        if zh {
+                            "共享储物箱为空"
+                        } else {
+                            "Shared stash is empty"
+                        }
+                    } else if zh {
+                        "行囊为空"
+                    } else {
+                        "Pack is empty"
+                    },
+                    hint: if zh {
+                        "[上下] 选物品  [L1/R1] 切换  [A] 存取  [Y] ±50G  [B] 关闭"
+                    } else {
+                        "[Up/Dn] Item  [L1/R1] Tab  [A] Move  [Y] ±50G  [B] Close"
+                    },
+                },
                 AppScreen::Death {
                     cursor,
                     hardcore,
