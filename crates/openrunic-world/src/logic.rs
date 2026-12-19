@@ -93,15 +93,77 @@ pub struct Affix {
     pub duration: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogicWire {
+    pub source_id: u64,
+    pub output_event: String,
+    pub target_id: u64,
+    pub input_event: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LogicRuntime {
     pub triggers: Vec<TriggerBox>,
     pub groups: Vec<LogicGroup>,
     pub timelines: Vec<Timeline>,
+    pub wires: Vec<LogicWire>,
+    /// Queued `(target_guid, input_event)` commands dispatched by fired wires for the host loop.
+    pub pending_actions: Vec<(u64, String)>,
     pub fired_events: Vec<String>,
 }
 
 impl LogicRuntime {
+    /// Propagate a named output event from `source_id` across all matching [`LogicWire`]s
+    /// (cycle-guarded to depth 16).
+    pub fn emit_event(&mut self, source_id: u64, output_event: &str) {
+        self.emit_event_depth(source_id, output_event, 0);
+    }
+
+    fn emit_event_depth(&mut self, source_id: u64, output_event: &str, depth: usize) {
+        if depth >= 16 || source_id == 0 || output_event.is_empty() {
+            return;
+        }
+        let matches: Vec<(u64, String)> = self
+            .wires
+            .iter()
+            .filter(|w| {
+                w.source_id == source_id && w.output_event.eq_ignore_ascii_case(output_event)
+            })
+            .map(|w| (w.target_id, w.input_event.clone()))
+            .collect();
+        for (target_id, input_event) in matches {
+            let is_group = self.groups.iter().any(|g| g.id == target_id);
+            let is_tl = self.timelines.iter().any(|t| t.id == target_id);
+            if is_group
+                && (input_event.eq_ignore_ascii_case("Add")
+                    || input_event.eq_ignore_ascii_case("Activate")
+                    || input_event.eq_ignore_ascii_case("Enable")
+                    || input_event.eq_ignore_ascii_case("Trigger"))
+            {
+                let prev_fired = self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == target_id)
+                    .is_some_and(|g| g.fired);
+                self.trigger_logic(target_id);
+                let now_fired = self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == target_id)
+                    .is_some_and(|g| g.fired);
+                if now_fired && !prev_fired {
+                    self.emit_event_depth(target_id, "Activated", depth + 1);
+                }
+            } else if is_tl && input_event.eq_ignore_ascii_case("Play") {
+                if let Some(tl) = self.timelines.iter_mut().find(|t| t.id == target_id) {
+                    tl.playing = true;
+                    tl.elapsed = 0.0;
+                }
+            } else {
+                self.pending_actions.push((target_id, input_event));
+            }
+        }
+    }
     pub fn trigger_logic(&mut self, logic_id: u64) {
         let mut start_timelines = Vec::new();
         for g in &mut self.groups {
@@ -134,6 +196,7 @@ impl LogicRuntime {
 
     pub fn step(&mut self, dt: f32, actor_pos: Vec3) {
         let mut triggered = Vec::new();
+        let mut entered_boxes: Vec<(u64, bool)> = Vec::new();
         for tb in &mut self.triggers {
             let now_in = actor_pos.x >= tb.bounds.min.x
                 && actor_pos.x <= tb.bounds.max.x
@@ -142,13 +205,21 @@ impl LogicRuntime {
                 && actor_pos.z >= tb.bounds.min.z
                 && actor_pos.z <= tb.bounds.max.z;
             if now_in && !tb.inside && (!tb.once || !tb.fired) {
+                let first = !tb.fired;
                 tb.fired = true;
                 triggered.push(tb.target_logic_id);
+                entered_boxes.push((tb.id, first));
             }
             tb.inside = now_in;
         }
         for lid in triggered {
             self.trigger_logic(lid);
+        }
+        for (bid, first) in entered_boxes {
+            if first {
+                self.emit_event(bid, "Triggered First Time");
+            }
+            self.emit_event(bid, "Triggered");
         }
 
         for tl in &mut self.timelines {
@@ -226,5 +297,14 @@ mod tests {
         rt.step(0.45, Vec3::ZERO);
         assert!(rt.fired_events.contains(&"gate_half".to_string()));
         assert!((rt.timelines[0].sample() - 2.0).abs() < 1e-4);
+
+        rt.wires.push(LogicWire {
+            source_id: 100,
+            output_event: "Triggered First Time".into(),
+            target_id: 200,
+            input_event: "Open".into(),
+        });
+        rt.emit_event(100, "Triggered First Time");
+        assert_eq!(rt.pending_actions, vec![(200, "Open".into())]);
     }
 }

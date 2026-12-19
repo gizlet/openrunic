@@ -40,11 +40,22 @@ pub struct FloorPatch {
     pub y: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicCollider {
+    pub id: u64,
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_z: f32,
+    pub max_z: f32,
+    pub enabled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct CollisionWorld {
     cell_size: f32,
     aabbs: Vec<ColliderAabb>,
     circles: Vec<ColliderCircle>,
+    dynamic_aabbs: Vec<DynamicCollider>,
     floors: Vec<FloorPatch>,
     aabb_grid: HashMap<(i32, i32), Vec<usize>>,
     circle_grid: HashMap<(i32, i32), Vec<usize>>,
@@ -62,6 +73,7 @@ impl CollisionWorld {
             cell_size: cell_size.max(0.5),
             aabbs: Vec::new(),
             circles: Vec::new(),
+            dynamic_aabbs: Vec::new(),
             floors: Vec::new(),
             aabb_grid: HashMap::new(),
             circle_grid: HashMap::new(),
@@ -128,6 +140,57 @@ impl CollisionWorld {
             max_z: min_z.max(max_z),
             y,
         });
+    }
+
+    /// Add a toggleable AABB obstacle (door, gate, barrier) identified by layout GUID `id`.
+    pub fn add_dynamic_aabb(&mut self, id: u64, min_x: f32, max_x: f32, min_z: f32, max_z: f32) {
+        self.dynamic_aabbs.push(DynamicCollider {
+            id,
+            min_x: min_x.min(max_x),
+            max_x: min_x.max(max_x),
+            min_z: min_z.min(max_z),
+            max_z: min_z.max(max_z),
+            enabled: true,
+        });
+    }
+
+    /// Enable or disable all dynamic colliders with layout GUID `id`.
+    pub fn set_dynamic_enabled(&mut self, id: u64, enabled: bool) -> bool {
+        let mut changed = false;
+        for d in &mut self.dynamic_aabbs {
+            if d.id == id {
+                d.enabled = enabled;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Returns `true` if a projectile/ray point `(x, y, z)` hits a solid collider or vertical wall.
+    pub fn is_point_blocked(&self, x: f32, y: f32, z: f32) -> bool {
+        for d in &self.dynamic_aabbs {
+            if d.enabled && x >= d.min_x && x <= d.max_x && z >= d.min_z && z <= d.max_z {
+                return true;
+            }
+        }
+        let cx = self.cell(x);
+        let cz = self.cell(z);
+        if let Some(list) = self.aabb_grid.get(&(cx, cz)) {
+            for &idx in list {
+                let b = self.aabbs[idx];
+                if x >= b.min_x && x <= b.max_x && z >= b.min_z && z <= b.max_z {
+                    return true;
+                }
+            }
+        }
+        let gx = Self::hcell(x);
+        let gz = Self::hcell(z);
+        if let Some(spans) = self.wall_grid.get(&(gx, gz)) {
+            if spans.iter().any(|&(lo, hi)| y >= lo && y <= hi) {
+                return true;
+            }
+        }
+        false
     }
 
     fn insert_wall_interval(&mut self, gx: i32, gz: i32, lo: f32, hi: f32) {
@@ -261,6 +324,30 @@ impl CollisionWorld {
 
     fn push_out_solids(&self, mut x: f32, mut z: f32, r: f32) -> (f32, f32) {
         for _ in 0..3 {
+            for d in &self.dynamic_aabbs {
+                if !d.enabled {
+                    continue;
+                }
+                let qx = x.clamp(d.min_x, d.max_x);
+                let qz = z.clamp(d.min_z, d.max_z);
+                let dx = x - qx;
+                let dz = z - qz;
+                let d2 = dx * dx + dz * dz;
+                if d2 < r * r {
+                    if d2 > 1e-8 {
+                        let dist = d2.sqrt();
+                        let push = r - dist;
+                        x += (dx / dist) * push;
+                        z += (dz / dist) * push;
+                    } else {
+                        x = if (x - d.min_x).abs() < (d.max_x - x).abs() {
+                            d.min_x - r
+                        } else {
+                            d.max_x + r
+                        };
+                    }
+                }
+            }
             let cx0 = self.cell(x - r);
             let cx1 = self.cell(x + r);
             let cz0 = self.cell(z - r);
@@ -938,5 +1025,14 @@ mod tests {
             "hero walked through tall vertical wall: {:?}",
             pos
         );
+    }
+
+    #[test]
+    fn dynamic_collider_toggles_and_blocks_projectiles() {
+        let mut cw = CollisionWorld::new(4.0);
+        cw.add_dynamic_aabb(42, 1.0, 2.0, -1.0, 1.0);
+        assert!(cw.is_point_blocked(1.5, 0.5, 0.0));
+        assert!(cw.set_dynamic_enabled(42, false));
+        assert!(!cw.is_point_blocked(1.5, 0.5, 0.0));
     }
 }

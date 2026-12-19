@@ -126,6 +126,15 @@ pub struct TimeOfDayEntry {
     pub shadow_color: Option<[f32; 3]>,
 }
 
+/// Directed event wire parsed from a binary `0x24 LogicGroup` `extra` payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutWire {
+    pub source_guid: u64,
+    pub output_event: String,
+    pub target_guid: u64,
+    pub input_event: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LayoutScene {
     pub source_path: String,
@@ -135,6 +144,7 @@ pub struct LayoutScene {
     pub fog_far: Option<f32>,
     pub time_of_day: Vec<TimeOfDayEntry>,
     pub objects: Vec<LayoutObject>,
+    pub wires: Vec<LayoutWire>,
     pub link_cycles_skipped: usize,
 }
 
@@ -216,6 +226,7 @@ fn load_recursive(
         vfs,
         &mut scene.objects,
         &mut scene.time_of_day,
+        &mut scene.wires,
         dict,
         visited,
         depth + 1,
@@ -225,10 +236,12 @@ fn load_recursive(
     Ok(scene)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_links(
     vfs: &Vfs,
     objects: &mut [LayoutObject],
     time_of_day: &mut Vec<TimeOfDayEntry>,
+    wires: &mut Vec<LayoutWire>,
     dict: Option<&HashDict>,
     visited: &mut HashSet<String>,
     depth: usize,
@@ -243,6 +256,7 @@ fn expand_links(
                 } else if let Ok(linked) = load_recursive(vfs, &norm, dict, visited, depth) {
                     *cycles += linked.link_cycles_skipped;
                     time_of_day.extend(linked.time_of_day);
+                    wires.extend(linked.wires);
                     obj.children.extend(linked.objects);
                 }
             }
@@ -252,6 +266,7 @@ fn expand_links(
                 vfs,
                 &mut obj.children,
                 time_of_day,
+                wires,
                 dict,
                 visited,
                 depth,
@@ -448,16 +463,24 @@ pub fn parse_layout_binary(bytes: &[u8], source_path: &str) -> Result<LayoutScen
     }
     let mut objects = Vec::with_capacity(root_count.min(4096));
     let mut time_of_day = Vec::new();
+    let mut wires = Vec::new();
     for _ in 0..root_count {
         if r.pos >= limit {
             break;
         }
-        objects.push(parse_bin_object(&mut r, limit, 0, &mut time_of_day)?);
+        objects.push(parse_bin_object(
+            &mut r,
+            limit,
+            0,
+            &mut time_of_day,
+            &mut wires,
+        )?);
     }
     Ok(LayoutScene {
         source_path: source_path.to_string(),
         time_of_day,
         objects,
+        wires,
         ..Default::default()
     })
 }
@@ -467,6 +490,7 @@ fn parse_bin_object(
     limit: usize,
     depth: usize,
     time_of_day: &mut Vec<TimeOfDayEntry>,
+    wires: &mut Vec<LayoutWire>,
 ) -> Result<LayoutObject> {
     if depth > 64 {
         return Err(FormatError::InvalidData(
@@ -862,7 +886,10 @@ fn parse_bin_object(
 
     if r.pos + 4 <= obj_end {
         let extra_size = r.u32(obj_end)? as usize;
-        let _ = r.slice(extra_size.min(obj_end - r.pos), obj_end)?;
+        let extra = r.slice(extra_size.min(obj_end - r.pos), obj_end)?;
+        if obj_type == 0x24 && !extra.is_empty() {
+            parse_logic_group_extra(extra, wires);
+        }
     }
     if r.pos + 2 <= obj_end {
         let child_count = r.u16(obj_end)? as usize;
@@ -872,11 +899,55 @@ fn parse_bin_object(
                 break;
             }
             obj.children
-                .push(parse_bin_object(r, obj_end, depth + 1, time_of_day)?);
+                .push(parse_bin_object(r, obj_end, depth + 1, time_of_day, wires)?);
         }
     }
     r.pos = obj_end;
     Ok(obj)
+}
+
+/// Decode a TL2 `0x24 LogicGroup` `extra` payload into directed `(source_guid, out, target_guid, in)`
+/// wires: `u8 node_count`, then per node `[u8 idx, i64 guid, f32 x, f32 y, u32 nid, u8 wc, wc * (u8 tgt_idx, utf16 out, utf16 in)]`.
+pub fn parse_logic_group_extra(extra: &[u8], out: &mut Vec<LayoutWire>) {
+    if extra.is_empty() {
+        return;
+    }
+    let node_count = extra[0] as usize;
+    let mut r = LayoutBin {
+        data: extra,
+        pos: 1,
+    };
+    let end = extra.len();
+    let mut guids: HashMap<u8, u64> = HashMap::with_capacity(node_count);
+    let mut raw_wires: Vec<(u64, u8, String, String)> = Vec::new();
+    for _ in 0..node_count {
+        let Ok(idx) = r.u8(end) else { return };
+        let Ok(guid) = r.i64(end) else { return };
+        let Ok(_) = r.slice(12, end) else { return }; // x, y, nid
+        let Ok(wc) = r.u8(end) else { return };
+        let src = guid as u64;
+        guids.insert(idx, src);
+        for _ in 0..wc {
+            let Ok(tgt_idx) = r.u8(end) else { return };
+            let Ok(output_event) = r.utf16le_u16len(end) else {
+                return;
+            };
+            let Ok(input_event) = r.utf16le_u16len(end) else {
+                return;
+            };
+            raw_wires.push((src, tgt_idx, output_event, input_event));
+        }
+    }
+    for (source_guid, tgt_idx, output_event, input_event) in raw_wires {
+        if let Some(&target_guid) = guids.get(&tgt_idx) {
+            out.push(LayoutWire {
+                source_guid,
+                output_event,
+                target_guid,
+                input_event,
+            });
+        }
+    }
 }
 
 /// Convert a parsed `.LAYOUT` [`DatNode`] into a [`LayoutScene`].
@@ -1388,5 +1459,39 @@ mod tests {
         assert_eq!(env.name, "Day");
         assert_eq!(env.fog_far, Some(48.0));
         assert!(env.sun_dir.unwrap().y > 0.8);
+    }
+
+    #[test]
+    fn parse_logic_group_extra_decodes_wires() {
+        let mut ex = vec![2u8]; // 2 nodes
+                                // Node 0: idx=0, guid=100, x/y/nid=0, wc=1 -> tgt=1, "Activated" -> "Open"
+        ex.push(0);
+        ex.extend_from_slice(&100i64.to_le_bytes());
+        ex.extend_from_slice(&[0u8; 12]);
+        ex.push(1);
+        ex.push(1);
+        let out_s = "Activated";
+        ex.extend_from_slice(&(out_s.len() as u16).to_le_bytes());
+        for u in out_s.encode_utf16() {
+            ex.extend_from_slice(&u.to_le_bytes());
+        }
+        let in_s = "Open";
+        ex.extend_from_slice(&(in_s.len() as u16).to_le_bytes());
+        for u in in_s.encode_utf16() {
+            ex.extend_from_slice(&u.to_le_bytes());
+        }
+        // Node 1: idx=1, guid=200, wc=0
+        ex.push(1);
+        ex.extend_from_slice(&200i64.to_le_bytes());
+        ex.extend_from_slice(&[0u8; 12]);
+        ex.push(0);
+
+        let mut wires = Vec::new();
+        parse_logic_group_extra(&ex, &mut wires);
+        assert_eq!(wires.len(), 1);
+        assert_eq!(wires[0].source_guid, 100);
+        assert_eq!(wires[0].target_guid, 200);
+        assert_eq!(wires[0].output_event, "Activated");
+        assert_eq!(wires[0].input_event, "Open");
     }
 }

@@ -248,20 +248,40 @@ impl PcmSource for OggStreamSource {
     }
 }
 
+enum BgmFade {
+    None,
+    FadeOut {
+        pending_path: String,
+        looping: bool,
+        elapsed: f32,
+        duration: f32,
+    },
+    FadeIn {
+        elapsed: f32,
+        duration: f32,
+    },
+}
+
 pub struct AudioEngine {
     mixer: AudioMixer,
+    target_music_volume: f32,
+    fade: BgmFade,
 }
 
 impl AudioEngine {
     pub fn disabled() -> Self {
         Self {
             mixer: AudioMixer::disabled(),
+            target_music_volume: 0.35,
+            fade: BgmFade::None,
         }
     }
 
     pub fn try_open(window: &SdlWindow) -> Self {
         Self {
             mixer: AudioMixer::try_open(window),
+            target_music_volume: 0.35,
+            fade: BgmFade::None,
         }
     }
 
@@ -274,15 +294,102 @@ impl AudioEngine {
     }
 
     pub fn set_music_volume(&mut self, vol: f32) {
-        self.mixer.set_music_volume(vol);
+        self.target_music_volume = vol.clamp(0.0, 1.0);
+        if matches!(self.fade, BgmFade::None) {
+            self.mixer.set_music_volume(self.target_music_volume);
+        }
     }
 
     pub fn play_sfx_vfs(&mut self, vfs: &Vfs, path: &str, gain: f32) {
-        if !self.mixer.is_active() {
+        if !self.mixer.is_active() || gain <= 0.005 {
             return;
         }
         self.mixer
-            .play_cached_with(path, gain, || decode_vfs_clip(vfs, path));
+            .play_cached_with(path, gain.clamp(0.0, 1.5), || decode_vfs_clip(vfs, path));
+    }
+
+    /// Play a sound effect attenuated quadratically by 3D world distance from the listener.
+    pub fn play_sfx_3d(&mut self, vfs: &Vfs, path: &str, base_gain: f32, dist: f32, max_dist: f32) {
+        let md = max_dist.max(1.0);
+        if dist >= md {
+            return;
+        }
+        let att = (1.0 - dist / md).clamp(0.0, 1.0);
+        self.play_sfx_vfs(vfs, path, base_gain * att * att);
+    }
+
+    /// Smoothly fade out the current BGM, swap to `path`, and fade back in over `duration` seconds.
+    pub fn crossfade_bgm_vfs(
+        &mut self,
+        vfs: &Vfs,
+        path: &str,
+        looping: bool,
+        duration: f32,
+    ) -> bool {
+        if !self.mixer.is_active() {
+            return false;
+        }
+        if duration <= 0.05 || !vfs.exists(path) {
+            return self.play_bgm_vfs(vfs, path, 1.0, looping);
+        }
+        let half = (duration * 0.5).max(0.08);
+        self.fade = BgmFade::FadeOut {
+            pending_path: path.to_string(),
+            looping,
+            elapsed: 0.0,
+            duration: half,
+        };
+        true
+    }
+
+    /// Advance active BGM crossfade envelope (call once per frame before `pump`).
+    pub fn update(&mut self, dt: f32, vfs: Option<&Vfs>) {
+        if !self.mixer.is_active() {
+            return;
+        }
+        let dt = dt.clamp(0.0, 0.1);
+        let mut next: Option<BgmFade> = None;
+        let mut start_track: Option<(String, bool, f32)> = None;
+        match &mut self.fade {
+            BgmFade::None => return,
+            BgmFade::FadeOut {
+                pending_path,
+                looping,
+                elapsed,
+                duration,
+            } => {
+                *elapsed += dt;
+                let t = (*elapsed / *duration).clamp(0.0, 1.0);
+                self.mixer
+                    .set_music_volume(self.target_music_volume * (1.0 - t));
+                if t >= 1.0 {
+                    start_track = Some((pending_path.clone(), *looping, *duration));
+                }
+            }
+            BgmFade::FadeIn { elapsed, duration } => {
+                *elapsed += dt;
+                let t = (*elapsed / *duration).clamp(0.0, 1.0);
+                self.mixer.set_music_volume(self.target_music_volume * t);
+                if t >= 1.0 {
+                    next = Some(BgmFade::None);
+                }
+            }
+        }
+        if let Some((path, looping, dur)) = start_track {
+            let started = vfs.is_some_and(|v| self.play_bgm_vfs(v, &path, 1.0, looping));
+            if started {
+                self.mixer.set_music_volume(0.0);
+                self.fade = BgmFade::FadeIn {
+                    elapsed: 0.0,
+                    duration: dur,
+                };
+            } else {
+                self.mixer.set_music_volume(self.target_music_volume);
+                self.fade = BgmFade::None;
+            }
+        } else if let Some(n) = next {
+            self.fade = n;
+        }
     }
 
     pub fn play_bgm_vfs(&mut self, vfs: &Vfs, path: &str, gain: f32, looping: bool) -> bool {

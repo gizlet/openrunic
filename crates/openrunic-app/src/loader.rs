@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use openrunic_formats::animation::AnimationEventTable;
 use openrunic_formats::dat::{self, HashDict};
 use openrunic_formats::layout::{LayoutObjectKind, LayoutScene};
 use openrunic_formats::levelset::{LevelSet, RoomPieceCatalog};
@@ -17,8 +18,8 @@ use openrunic_formats::particle::{self, ParticleEmitterDef};
 use openrunic_formats::units::UnitTemplate;
 use openrunic_formats::vfs::Vfs;
 use openrunic_pack::PackedDataset;
-use openrunic_world::entity::{BoneAttachment, Entity, EntityKind, Faction};
-use openrunic_world::logic::{LogicGroup, LogicOp, TriggerBox};
+use openrunic_world::entity::{BoneAttachment, Entity, EntityKind, Faction, WeaponAnimStyle};
+use openrunic_world::logic::{LogicGroup, LogicOp, LogicWire, TriggerBox};
 use openrunic_world::particles::{ParticleEmitter, ParticleSystem};
 use openrunic_world::scene::{EnvironmentState, Interactable, PointLight, SceneMaterial};
 use openrunic_world::{FogOfWar, GameWorld, PlayerProfile};
@@ -585,6 +586,7 @@ pub fn resolve_dungeon_target(vfs: &Vfs, target: &str) -> Option<(String, Option
                     return Some((tp, None));
                 }
                 let mut bgm = None;
+                let mut is_multi_room_levelset = false;
                 if let Ok(traw) = vfs.read(&tp) {
                     if let Ok(tnode) = dat::parse_auto(&traw, Some(HashDict::builtin())) {
                         if let Some(m) = tnode.prop_str("MUSIC") {
@@ -596,7 +598,23 @@ pub fn resolve_dungeon_target(vfs: &Vfs, target: &str) -> Option<(String, Option
                                 .to_string();
                             bgm = Some(normalize_path(&cleaned));
                         }
+                        let ls = LevelSet::from_dat(&tnode);
+                        is_multi_room_levelset = ls.pieces.len() >= 2;
                     }
+                }
+                let is_handcrafted = [
+                    "town",
+                    "city",
+                    "enclave",
+                    "zeryphesh",
+                    "pass1",
+                    "pass2",
+                    "pass3",
+                ]
+                .iter()
+                .any(|k| tp.contains(k));
+                if is_multi_room_levelset && !is_handcrafted {
+                    return Some((tp, bgm));
                 }
                 if let Some((parent, _)) = tp.rsplit_once('/') {
                     let prefix = format!("{parent}/");
@@ -739,6 +757,7 @@ pub fn load_world_with_options(
         world.scene.name = format!("{} (seed={}, {} pcs)", ls.name, args.seed, placed.len());
         apply_default_environment(&mut world, ls_path);
         let diff_mult = profile.difficulty_multipliers();
+        let mut loaded_any = false;
         for p in placed {
             if let Ok(layout) = LayoutScene::load(vfs, &p.layout, Some(dict)) {
                 append_layout(
@@ -753,8 +772,35 @@ pub fn load_world_with_options(
                     showcase,
                     None,
                 );
+                loaded_any = true;
             }
         }
+        if !loaded_any {
+            if let Some((parent, _)) = ls_path.rsplit_once('/') {
+                let prefix = format!("{parent}/");
+                if let Some(fallback) = vfs
+                    .filter_suffixes(&[".layout"])
+                    .into_iter()
+                    .find(|p| p.starts_with(&prefix) && !p.contains("environment"))
+                {
+                    if let Ok(layout) = LayoutScene::load(vfs, &fallback, Some(dict)) {
+                        append_layout(
+                            vfs,
+                            pack,
+                            &mut st,
+                            Some(catalog),
+                            &mut world,
+                            &layout,
+                            Transform::IDENTITY,
+                            diff_mult,
+                            showcase,
+                            cache_dir,
+                        );
+                    }
+                }
+            }
+        }
+        world.scene.source_path = ls_path.clone();
         world.scene.shrink_static_batches();
         finalize_world_spawn(vfs, pack, &mut st, &mut world, profile, showcase);
         if !world.particles.emitters.is_empty() {
@@ -1175,6 +1221,16 @@ fn ensure_humanoid_core_anims(vfs: &Vfs, skel: &mut OgreSkeleton) {
                 ("Walk", "walk.skeleton"),
                 ("Attack", "attack1.skeleton"),
                 ("Attack", "staff1.skeleton"),
+                ("2HAxe1", "2haxe1.skeleton"),
+                ("2HSword1", "2hsword1.skeleton"),
+                ("Dag_DW1", "dag_dw1.skeleton"),
+                ("Staff1", "staff1.skeleton"),
+                ("Pistol1", "pistol1.skeleton"),
+                ("Bow1", "bow1.skeleton"),
+                ("Crossbow1", "crossbow1.skeleton"),
+                ("Cannon1", "cannon1.skeleton"),
+                ("Hit", "gethit1.skeleton"),
+                ("Hit", "hit1.skeleton"),
                 ("Die", "die1.skeleton"),
             ] {
                 if skel.find_animation(clip_need).is_some() {
@@ -1546,6 +1602,14 @@ fn append_layout(
             target_logic_id: 0,
         });
     }
+    for w in &layout.wires {
+        world.logic.wires.push(LogicWire {
+            source_id: w.source_guid,
+            output_event: w.output_event.clone(),
+            target_id: w.target_guid,
+            input_event: w.input_event.clone(),
+        });
+    }
     for (id, name) in ingest.logic_groups {
         world.logic.groups.push(LogicGroup {
             id,
@@ -1659,6 +1723,7 @@ fn append_layout(
             );
             foe.mesh_key = mpath.to_string();
             foe.skeleton_key = skel_key.clone();
+            foe.layout_guid = sp.id;
             foe.hp = 60.0 * hp_mult;
             foe.max_hp = 60.0 * hp_mult;
             foe.damage = 12.0 * dmg_mult;
@@ -2196,6 +2261,10 @@ fn spawn_or_replace_player_and_pet_inner(
             cls.weapon_mesh,
             &["tag_righthand", "Bip01 R Hand", "R_Hand", "RightHand"],
         );
+        player.weapon_style = WeaponAnimStyle::from_weapon_path(cls.weapon_mesh);
+        if let Some(ht) = probe_anim_hit_time(vfs, dir, player.weapon_style.attack_clip()) {
+            player.attack_hit_time = ht.clamp(0.08, 0.34);
+        }
         apply_hero_style_visuals(vfs, pack, st, world, &mut player, profile);
         break;
     }
@@ -2360,6 +2429,24 @@ pub fn attach_modular_part(
         world.meshes.insert(norm.clone(), mesh);
     }
     entity.modular_parts.push(norm);
+}
+
+fn probe_anim_hit_time(vfs: &Vfs, mesh_dir: &str, clip: &str) -> Option<f32> {
+    for dir in [mesh_dir, "media/models/pcs/hum_m", "media/models/pcs/hum_f"] {
+        if dir.is_empty() {
+            continue;
+        }
+        for path in vfs.files_in_dir(dir, ".animation") {
+            if let Ok(bytes) = vfs.read(&path) {
+                if let Some(tbl) = AnimationEventTable::parse_bytes(&bytes) {
+                    if let Some(t) = tbl.hit_time(clip).or_else(|| tbl.hit_time("attack1")) {
+                        return Some(t);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
