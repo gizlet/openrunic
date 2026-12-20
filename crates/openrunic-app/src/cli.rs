@@ -253,10 +253,52 @@ fn parse_runner_or_run(args: &[String]) -> Result<RunArgs, String> {
         ..RunArgs::default()
     };
     apply_run_flags(&mut out, tail)?;
+    apply_bench_flag(&mut out)?;
     if !out.demo_scene && out.data.is_none() {
         return Err("specify either --demo-scene or --data <DIR>".into());
     }
     Ok(out)
+}
+
+/// Name of the one-shot benchmark request file inside the save directory.
+pub const BENCH_FLAG_FILE: &str = "bench.flag";
+
+/// Flags a `bench.flag` may not set: they point the engine at other files or directories.
+const BENCH_FLAG_DENIED: &[&str] = &[
+    "--data",
+    "--save-dir",
+    "--screenshot",
+    "--replay",
+    "--font",
+    "--demo-scene",
+];
+
+/// One-shot on-device benchmark hook for the Gizlet runner: when `<save>/bench.flag` exists,
+/// it is consumed (deleted) and its whitespace-separated run flags are applied with `--bench`
+/// enabled and the title screen skipped. Path-taking flags are rejected so the file cannot
+/// redirect reads or writes outside the app's own data.
+fn apply_bench_flag(out: &mut RunArgs) -> Result<(), String> {
+    let Some(save) = out.save_dir.clone() else {
+        return Ok(());
+    };
+    let path = save.join(BENCH_FLAG_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    // Consume first so a crashing benchmark never traps the player in a benchmark loop.
+    std::fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+    let flags: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    if let Some(bad) = flags
+        .iter()
+        .find(|f| BENCH_FLAG_DENIED.contains(&f.as_str()))
+    {
+        return Err(format!("{BENCH_FLAG_FILE}: {bad} is not allowed"));
+    }
+    apply_run_flags(out, &flags)?;
+    out.bench = true;
+    out.title_screen = false;
+    eprintln!("[bench] {BENCH_FLAG_FILE}: {}", flags.join(" "));
+    Ok(())
 }
 
 fn is_safe_relative_entry(rel: &str) -> bool {
@@ -594,6 +636,35 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+
+        // A one-shot bench.flag in the save dir is consumed and applied.
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let flag = save_dir.join(BENCH_FLAG_FILE);
+        std::fs::write(&flag, "--layout town.layout --frames 30\n").unwrap();
+        let runner_args = s(&[
+            "openrunic",
+            "run",
+            &format!("--dir={}", tmp.display()),
+            "--entry=Data/.openrunic/pack.json",
+            &format!("--save={}", save_dir.display()),
+        ]);
+        match parse_args(runner_args.clone()).unwrap() {
+            Command::Run(r) => {
+                assert!(r.bench && !r.title_screen);
+                assert_eq!(r.layout.as_deref(), Some("town.layout"));
+                assert_eq!(r.frames, Some(30));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(!flag.exists(), "bench.flag must be consumed");
+        match parse_args(runner_args.clone()).unwrap() {
+            Command::Run(r) => assert!(!r.bench && r.title_screen),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Path-taking flags are rejected (and the file is still consumed).
+        std::fs::write(&flag, "--screenshot /tmp/x.ppm").unwrap();
+        assert!(parse_args(runner_args).is_err());
+        assert!(!flag.exists());
 
         // Rejects path traversal outside --dir.
         let bad = parse_args(s(&[

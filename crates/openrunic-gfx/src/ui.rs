@@ -848,7 +848,7 @@ fn draw_main_menu(
     }
 
     // Subtle version badge at bottom-right above hint bar.
-    let ver = "OpenRunic v0.7.1";
+    let ver = "OpenRunic v0.7.2";
     let vw = atlas.measure_text(ver, ty.small);
     batch.text(
         atlas,
