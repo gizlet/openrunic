@@ -1872,6 +1872,42 @@ fn execute_boss_skill(
     }
 }
 
+/// Validate and ground a monster blink destination so Teleporter champions and Assassins
+/// never teleport inside solid walls or off ledges.
+fn validated_blink_pos(
+    collision: &crate::collision::CollisionWorld,
+    origin: Vec3,
+    ppos: Vec3,
+    to_player: Vec3,
+    behind_dist: f32,
+    radius: f32,
+) -> Option<Vec3> {
+    let perp = Vec3::new(-to_player.z, 0.0, to_player.x);
+    let candidates = [
+        ppos - to_player * behind_dist,
+        ppos + perp * behind_dist,
+        ppos - perp * behind_dist,
+        ppos + to_player * behind_dist,
+    ];
+    for cand in candidates {
+        let Some(gy) = collision.try_sample_walkable(cand.x, cand.z, ppos.y, 1.4, 1.4) else {
+            continue;
+        };
+        if collision.is_point_blocked(cand.x, gy + 0.5, cand.z) {
+            continue;
+        }
+        // Step lightly from a tiny offset so circle-vs-AABB/wall pushes clear of edges.
+        let grounded = Vec3::new(cand.x, gy, cand.z);
+        let settled = collision.move_and_slide(grounded, [0.001, 0.0], radius);
+        if !collision.is_point_blocked(settled.x, settled.y + 0.5, settled.z)
+            && settled.distance(origin) > 1.0
+        {
+            return Some(settled);
+        }
+    }
+    None
+}
+
 /// Execute specialized AI role & Champion EliteAffix abilities for regular/Champion monsters.
 #[allow(clippy::too_many_arguments)]
 fn execute_monster_role_skill(
@@ -1889,13 +1925,14 @@ fn execute_monster_role_skill(
     let origin = e.transform.position;
     let dmg = e.damage.max(8.0);
 
-    // Teleporter champion affix: blinks behind hero periodically!
+    // Teleporter champion affix: blinks to a validated walkable tile beside/behind hero!
     if e.elite_affix == Some(crate::EliteAffix::Teleporter) && d > 3.2 && d < 11.0 {
-        let dest = ppos - to_player * 2.1;
-        e.transform.position = collision.move_and_slide(dest, [0.0, 0.0], e.radius);
-        callouts.push((e.transform.position, "BLINK!", [0.68, 0.46, 1.0, 1.0]));
-        e.ai_skill_cooldown = 5.2;
-        return true;
+        if let Some(safe) = validated_blink_pos(collision, origin, ppos, to_player, 2.1, e.radius) {
+            e.transform.position = safe;
+            callouts.push((safe, "BLINK!", [0.68, 0.46, 1.0, 1.0]));
+            e.ai_skill_cooldown = 5.2;
+            return true;
+        }
     }
 
     match e.ai_role {
@@ -1974,11 +2011,14 @@ fn execute_monster_role_skill(
         }
         crate::MonsterAiRole::Assassin => {
             if d > 3.4 && d < 9.5 {
-                let dest = ppos - to_player * 1.65;
-                e.transform.position = collision.move_and_slide(dest, [0.0, 0.0], e.radius);
-                callouts.push((e.transform.position, "AMBUSH!", [0.92, 0.34, 0.96, 1.0]));
-                e.ai_skill_cooldown = 5.0;
-                return true;
+                if let Some(safe) =
+                    validated_blink_pos(collision, origin, ppos, to_player, 1.65, e.radius)
+                {
+                    e.transform.position = safe;
+                    callouts.push((safe, "AMBUSH!", [0.92, 0.34, 0.96, 1.0]));
+                    e.ai_skill_cooldown = 5.0;
+                    return true;
+                }
             }
         }
         crate::MonsterAiRole::Healer => {
@@ -3498,6 +3538,7 @@ fn try_cast_player_skill(
         SkillKind::MultiShot => {
             let is_prismatic = sid == "prismaticbolt";
             let is_wolfpack = sid == "wolfpack";
+            let is_boomerang = sid == "shadowshot";
             let is_bouncing = matches!(
                 sid.as_str(),
                 "shockbolts" | "arcbeam" | "glaivethrow" | "ricochet"
@@ -3515,6 +3556,7 @@ fn try_cast_player_skill(
                 crate::Element::Poison,
                 crate::Element::Physical,
             ];
+            let life = (def.range / 16.5).clamp(0.55, 1.45);
             for i in 0..n {
                 let a = yaw + (i - n / 2) as f32 * spread;
                 let dir = Vec3::new(a.sin(), 0.0, a.cos());
@@ -3540,8 +3582,9 @@ fn try_cast_player_skill(
                     radius: 0.34,
                     damage: dmg,
                     knockback: 2.5,
-                    lifetime: (def.range / 16.5).clamp(0.55, 1.45),
+                    lifetime: life,
                     piercing: def.aoe_is_piercing(rank)
+                        || is_boomerang
                         || (eff_rad <= 0.05 && pelem == crate::Element::Ice),
                     aoe_radius: eff_rad,
                     debuff: pdeb,
@@ -3549,6 +3592,7 @@ fn try_cast_player_skill(
                     element: pelem,
                     homing: is_prismatic || is_wolfpack,
                     bounces: if is_bouncing { 2 + tier } else { 0 },
+                    boomerang_return_at: if is_boomerang { life * 0.52 } else { 0.0 },
                     ..Default::default()
                 });
             }
@@ -4729,6 +4773,45 @@ mod tests {
         assert!(
             (pet_hp - 150.0).abs() < 1.5,
             "Pet with 50% ArmorUp should only take 50 of 100 damage, hp={pet_hp}"
+        );
+
+        // 5. Casting Outlander Shadowshot configures boomerang return arc (`boomerang_return_at > 0`)!
+        let mut w3 = GameWorld::new();
+        w3.skills.ensure_class(1); // Outlander
+        w3.skills.skill_points = 5;
+        assert!(w3.skills.learn("shadowshot"));
+        assert!(w3.skills.bind_hotbar(0, "shadowshot"));
+        let mut h3 = Entity::new("Outlander", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        h3.mp = 100.0;
+        h3.max_mp = 100.0;
+        w3.spawn_entity(h3);
+        step_gameplay(
+            &mut w3,
+            0.016,
+            &SimInput {
+                cast_skill: Some(0),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !w3.projectiles.is_empty()
+                && w3.projectiles.iter().all(|p| p.boomerang_return_at > 0.0),
+            "Shadowshot projectiles must configure boomerang_return_at > 0"
+        );
+
+        // 6. Monster blink is rejected when destination is blocked by a solid AABB!
+        w3.collision.add_aabb(-10.0, 10.0, -10.0, 10.0);
+        assert!(
+            validated_blink_pos(
+                &w3.collision,
+                Vec3::new(0.0, 0.0, 5.0),
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.0, -1.0),
+                2.0,
+                0.45
+            )
+            .is_none(),
+            "monster blink must refuse destinations inside blocked geometry"
         );
     }
 }

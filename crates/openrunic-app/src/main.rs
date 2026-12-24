@@ -6061,8 +6061,23 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             it.used = true;
                         }
                         let unlocked = world.logic.activate_lever(id);
-                        for (_, cid) in &unlocked {
+                        for (did, cid) in &unlocked {
                             world.collision.set_dynamic_enabled(*cid, false);
+                            let mut gate_pos = None;
+                            for e in &mut world.entities {
+                                if e.layout_guid == *did {
+                                    e.hidden = true;
+                                    gate_pos = Some(e.transform.position);
+                                }
+                            }
+                            if let Some(gp) = gate_pos {
+                                world.particles.spawn_burst(
+                                    gp + Vec3::new(0.0, 1.2, 0.0),
+                                    24,
+                                    [1.0, 0.86, 0.30, 1.0],
+                                    5.4,
+                                );
+                            }
                         }
                         if let Some(ppos) = world.player().map(|p| p.transform.position) {
                             world.particles.spawn_burst(
@@ -6231,6 +6246,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     world.logic.step_wave_rooms(ppos, living_hostiles);
                 for (cid, locked) in door_updates {
                     world.collision.set_dynamic_enabled(cid, locked);
+                    for e in &mut world.entities {
+                        if e.layout_guid == cid {
+                            e.hidden = !locked;
+                        }
+                    }
                 }
                 if !wave_spawns.is_empty() {
                     if let Some(ref v) = vfs {

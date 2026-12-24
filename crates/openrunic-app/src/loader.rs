@@ -3472,46 +3472,105 @@ fn populate_zone_encounters(
                     used: false,
                 });
         }
-        // Dungeon Logic VM: Lever-operated locked gate in regular dungeons!
+        // Dungeon Logic VM: Visible 3D Lever + Visible 3D Gate locked collider in regular dungeons!
+        // Only installs the gate collider when an actual visible gate mesh is present in VFS.
         if is_dungeon && !is_boss_room && world.logic.doors.is_empty() {
-            let lever_id = 0x1E7E_0001u64;
-            let door_id = 0xD00D_0010u64;
-            let lp_pos = origin + Vec3::new(-3.2, 0.0, 3.0);
-            let lgy = world
-                .collision
-                .sample_ground_y_near(lp_pos.x, lp_pos.z, origin.y);
-            let dp_pos = origin + Vec3::new(0.0, 0.0, 6.2);
-            let dgy = world
-                .collision
-                .sample_ground_y_near(dp_pos.x, dp_pos.z, origin.y);
-            world.collision.add_dynamic_aabb(
-                door_id,
-                dp_pos.x - 1.1,
-                dp_pos.x + 1.1,
-                dp_pos.z - 0.5,
-                dp_pos.z + 0.5,
-            );
-            world.logic.doors.push(openrunic_world::LockedDoor {
-                id: door_id,
-                label: "Dungeon Vault Gate".into(),
-                pos: Vec3::new(dp_pos.x, dgy, dp_pos.z),
-                collider_id: door_id,
-                locked: true,
-                lever_id: Some(lever_id),
-                unlock_on_wave_clear: false,
-            });
-            world
-                .scene
-                .interactables
-                .push(openrunic_world::scene::Interactable {
-                    id: lever_id,
-                    position: Vec3::new(lp_pos.x, lgy, lp_pos.z),
-                    radius: 2.5,
-                    label: "Dungeon Gate Lever".into(),
-                    action: "PullLever".into(),
-                    target: String::new(),
-                    used: false,
-                });
+            let gate_mesh = [
+                "media/levelsets/catacomb/catacomb_wall_gate_01.mesh",
+                "media/levelsets/dragon/dragon_door_01.mesh",
+            ]
+            .into_iter()
+            .find(|p| vfs.exists(p));
+            let lever_mesh = [
+                "media/levelsets/props/catacomb_props/catacomb_lever_01.mesh",
+                "media/levelsets/dragon/dragon_floor_lever_01.mesh",
+            ]
+            .into_iter()
+            .find(|p| vfs.exists(p));
+            if let Some(gm_path) = gate_mesh {
+                let lever_id = 0x1E7E_0001u64;
+                let door_id = 0xD00D_0010u64;
+                let lp_pos = origin + Vec3::new(-3.2, 0.0, 3.0);
+                let lgy = world
+                    .collision
+                    .sample_ground_y_near(lp_pos.x, lp_pos.z, origin.y);
+                let dp_pos = origin + Vec3::new(0.0, 0.0, 6.2);
+                let dgy = world
+                    .collision
+                    .sample_ground_y_near(dp_pos.x, dp_pos.z, origin.y);
+                let gdir = gm_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if !world.meshes.contains_key(gm_path) {
+                    if let Ok(m) = load_mesh(vfs, pack, gm_path) {
+                        st.register_mesh_materials(vfs, world, gdir, &m);
+                        world.meshes.insert(gm_path.to_string(), m);
+                    }
+                }
+                if world.meshes.contains_key(gm_path) {
+                    let mut gate_ent = Entity::new(
+                        "Dungeon Vault Gate",
+                        EntityKind::Prop,
+                        Faction::Neutral,
+                        Vec3::new(dp_pos.x, dgy, dp_pos.z),
+                    );
+                    gate_ent.mesh_key = gm_path.to_string();
+                    gate_ent.layout_guid = door_id;
+                    gate_ent.invulnerable = true;
+                    gate_ent.shadow_radius = 1.2;
+                    world.spawn_entity(gate_ent);
+
+                    if let Some(lm_path) = lever_mesh {
+                        let ldir = lm_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                        if !world.meshes.contains_key(lm_path) {
+                            if let Ok(m) = load_mesh(vfs, pack, lm_path) {
+                                st.register_mesh_materials(vfs, world, ldir, &m);
+                                world.meshes.insert(lm_path.to_string(), m);
+                            }
+                        }
+                        if world.meshes.contains_key(lm_path) {
+                            let mut lev_ent = Entity::new(
+                                "Dungeon Gate Lever",
+                                EntityKind::Prop,
+                                Faction::Neutral,
+                                Vec3::new(lp_pos.x, lgy, lp_pos.z),
+                            );
+                            lev_ent.mesh_key = lm_path.to_string();
+                            lev_ent.layout_guid = lever_id;
+                            lev_ent.invulnerable = true;
+                            lev_ent.shadow_radius = 0.55;
+                            world.spawn_entity(lev_ent);
+                        }
+                    }
+
+                    world.collision.add_dynamic_aabb(
+                        door_id,
+                        dp_pos.x - 1.1,
+                        dp_pos.x + 1.1,
+                        dp_pos.z - 0.5,
+                        dp_pos.z + 0.5,
+                    );
+                    world.logic.doors.push(openrunic_world::LockedDoor {
+                        id: door_id,
+                        label: "Dungeon Vault Gate".into(),
+                        pos: Vec3::new(dp_pos.x, dgy, dp_pos.z),
+                        collider_id: door_id,
+                        locked: true,
+                        lever_id: Some(lever_id),
+                        unlock_on_wave_clear: false,
+                    });
+                    world
+                        .scene
+                        .interactables
+                        .push(openrunic_world::scene::Interactable {
+                            id: lever_id,
+                            position: Vec3::new(lp_pos.x, lgy, lp_pos.z),
+                            radius: 2.5,
+                            label: "Dungeon Gate Lever".into(),
+                            action: "PullLever".into(),
+                            target: String::new(),
+                            used: false,
+                        });
+                }
+            }
         }
         // Phase Beast challenge rooms: 2-wave WaveRoom arena + 45s timed survival trial!
         if (lp.contains("phasebeast") || lp.contains("phase_beast"))
@@ -5168,12 +5227,71 @@ pub fn roll_caught_fish(
                     15
                 }
             } else {
-                // Map monster transform fish onto our 12 authentic monster forms!
-                let mut h = 0usize;
-                for b in name_lc.bytes() {
-                    h = h.wrapping_mul(31).wrapping_add(b as usize);
+                // Map parsed `transform_unit` onto the exact matching runtime monster form (`0..=11`),
+                // falling back to hash only for species not yet in the 12-form roster.
+                let unit_lc = fdef
+                    .transform_unit
+                    .as_deref()
+                    .unwrap_or(&name_lc)
+                    .to_ascii_lowercase();
+                if unit_lc.contains("crab") {
+                    2
+                } else if unit_lc.contains("spider") || unit_lc.contains("widow") {
+                    6
+                } else if unit_lc.contains("basilisk")
+                    || unit_lc.contains("lizard")
+                    || unit_lc.contains("vark")
+                {
+                    1
+                } else if unit_lc.contains("sturm")
+                    || unit_lc.contains("beorn")
+                    || unit_lc.contains("troll")
+                    || unit_lc.contains("warsnout")
+                {
+                    0
+                } else if unit_lc.contains("fire") && unit_lc.contains("bat")
+                    || unit_lc.contains("ember")
+                {
+                    3
+                } else if unit_lc.contains("bat")
+                    || unit_lc.contains("wraith")
+                    || unit_lc.contains("ghost")
+                {
+                    7
+                } else if unit_lc.contains("golem")
+                    || unit_lc.contains("bone")
+                    || unit_lc.contains("mimic")
+                {
+                    4
+                } else if unit_lc.contains("automaton")
+                    || unit_lc.contains("robot")
+                    || unit_lc.contains("clockwork")
+                {
+                    5
+                } else if unit_lc.contains("slug")
+                    || unit_lc.contains("blight")
+                    || unit_lc.contains("gel")
+                {
+                    8
+                } else if unit_lc.contains("assassin")
+                    || unit_lc.contains("shadow")
+                    || unit_lc.contains("stalker")
+                {
+                    10
+                } else if unit_lc.contains("brute") || unit_lc.contains("cultist") {
+                    9
+                } else if unit_lc.contains("chakawary")
+                    || unit_lc.contains("bird")
+                    || unit_lc.contains("strider")
+                {
+                    11
+                } else {
+                    let mut h = 0usize;
+                    for b in unit_lc.bytes() {
+                        h = h.wrapping_mul(31).wrapping_add(b as usize);
+                    }
+                    (h % 12) as u8
                 }
-                (h % 12) as u8
             };
             let is_perm = fdef.permanent || (!fdef.is_return_fish && seed.is_multiple_of(7));
             item.kind = openrunic_world::ItemKind::Fish {
