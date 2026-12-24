@@ -4412,12 +4412,29 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     uid,
                                 );
                                 let sname = scroll.name.clone();
-                                world.inventory.add_to_bag(scroll);
+                                let dropped_floor = !world.inventory.add_to_bag(scroll.clone());
+                                if dropped_floor {
+                                    let dpos = world
+                                        .player()
+                                        .map(|p| p.transform.position + Vec3::new(0.4, 0.0, 0.4))
+                                        .unwrap_or(Vec3::ZERO);
+                                    world.spawn_ground_loot(dpos, Some(scroll), 0);
+                                }
                                 need_save = true;
                                 play_click(&mut audio, vfs.as_ref());
                                 toast = Some((
                                     if zh {
-                                        format!("提炼成功：+2 回城/鉴定卷轴 + {sname}！")
+                                        if dropped_floor {
+                                            format!(
+                                                "提炼成功：+2 回城/鉴定卷轴，背包已满，{sname} 已掉落脚边！"
+                                            )
+                                        } else {
+                                            format!("提炼成功：+2 回城/鉴定卷轴 + {sname}！")
+                                        }
+                                    } else if dropped_floor {
+                                        format!(
+                                            "Distilled +2 TP/ID Scrolls ({sname} dropped on ground — bag full)!"
+                                        )
                                     } else {
                                         format!("Distilled +2 TP/ID Scrolls + {sname}!")
                                     },

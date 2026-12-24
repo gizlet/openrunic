@@ -481,6 +481,28 @@ impl ItemInstance {
         Some((parts.join(" "), score >= 0.0))
     }
 
+    pub fn is_two_handed(&self) -> bool {
+        let m = self.mesh.to_ascii_lowercase();
+        let n = self.name.to_ascii_lowercase();
+        const TWO_HANDED_HINTS: &[&str] = &[
+            "greathammer",
+            "greatsword",
+            "greataxe",
+            "staff",
+            "staves",
+            "cannon",
+            "bow",
+            "crossbow",
+            "shotgonne",
+            "polearm",
+            "poleaxe",
+            "2h",
+        ];
+        TWO_HANDED_HINTS
+            .iter()
+            .any(|h| m.contains(h) || n.contains(h))
+    }
+
     pub fn display_name(&self, zh: bool) -> String {
         if self.identified || self.rarity == Rarity::Normal {
             self.name.clone()
@@ -945,23 +967,37 @@ impl PlayerInventory {
         {
             slot = EquipSlot::Ring2;
         }
-        // Allow dual-wielding a 1H MainHand weapon into OffHand when MainHand is already occupied!
+        // Only dual-wield a 1H MainHand weapon into OffHand when BOTH the equipped MainHand
+        // AND the incoming weapon are one-handed and OffHand is empty.
         if slot == EquipSlot::MainHand
-            && self.equipped[EquipSlot::MainHand as usize].is_some()
             && self.equipped[EquipSlot::OffHand as usize].is_none()
-            && !item.mesh.to_ascii_lowercase().contains("greathammer")
-            && !item.mesh.to_ascii_lowercase().contains("greatsword")
-            && !item.mesh.to_ascii_lowercase().contains("greataxe")
-            && !item.mesh.to_ascii_lowercase().contains("staff")
-            && !item.mesh.to_ascii_lowercase().contains("cannon")
+            && self.equipped[EquipSlot::MainHand as usize]
+                .as_ref()
+                .is_some_and(|mh| !mh.is_two_handed())
+            && !item.is_two_handed()
         {
             slot = EquipSlot::OffHand;
+        }
+        let incoming_two_handed = slot == EquipSlot::MainHand && item.is_two_handed();
+        // If equipping a 2H weapon while both MainHand and OffHand are occupied and bag is full,
+        // refuse rather than losing the OffHand item.
+        if incoming_two_handed
+            && self.equipped[EquipSlot::MainHand as usize].is_some()
+            && self.equipped[EquipSlot::OffHand as usize].is_some()
+            && self.bag.len() >= MAX_BAG_SLOTS
+        {
+            return None;
         }
         // Keep the item's intrinsic `kind` intact (never rewrite a 1H MainHand weapon to OffHand)
         // so displacing it back to the bag with a shield preserves its MainHand eligibility!
         let new_item = self.bag.remove(idx);
         if let Some(old) = self.equipped[slot as usize].replace(new_item) {
             self.bag.insert(idx.min(self.bag.len()), old);
+        }
+        if incoming_two_handed {
+            if let Some(old_off) = self.equipped[EquipSlot::OffHand as usize].take() {
+                self.bag.push(old_off);
+            }
         }
         Some(slot)
     }
@@ -1073,10 +1109,13 @@ impl PlayerInventory {
             }
         }
         // Detect dual-wielding vs shield equipped.
+        let mh_two_handed = self.equipped[EquipSlot::MainHand as usize]
+            .as_ref()
+            .is_some_and(ItemInstance::is_two_handed);
         if let Some(oh) = self.equipped[EquipSlot::OffHand as usize].as_ref() {
-            if oh.max_dmg > 0.5 && oh.armor < 1.0 {
+            if !mh_two_handed && oh.max_dmg > 0.5 && oh.armor < 1.0 {
                 s.dual_wielding = true;
-            } else {
+            } else if oh.armor >= 1.0 {
                 s.has_shield = true;
             }
         }
@@ -1982,6 +2021,53 @@ mod tests {
         assert_eq!(
             dw2.get_equipped(EquipSlot::MainHand).unwrap().name,
             "Razor Claw"
+        );
+
+        // Two-handed MainHand (Engineer Greathammer) must NOT dual-wield an incoming 1H pistol into OffHand;
+        // and a Bow must NOT dual-wield into OffHand when holding a 1H weapon.
+        let mut eng = PlayerInventory::default();
+        eng.ensure_starter_gear(0); // MainHand = Iron Greathammer (2H)
+        eng.bag.clear();
+        let pistol = ItemInstance {
+            uid: 910,
+            template_id: "pistol_1h".into(),
+            name: "Flintlock Pistol".into(),
+            kind: ItemKind::Equipment(EquipSlot::MainHand),
+            rarity: Rarity::Normal,
+            level: 2,
+            icon: "icon_weapon_pistol01".into(),
+            mesh: "media/models/weapons/_pistols/pistol01.mesh".into(),
+            wardrobe_mesh: String::new(),
+            min_dmg: 12.0,
+            max_dmg: 18.0,
+            armor: 0.0,
+            sockets: 0,
+            socketed_gems: Vec::new(),
+            affixes: Vec::new(),
+            enchants: 0,
+            identified: true,
+            value: 20,
+            set_id: None,
+        };
+        let mut bow = pistol.clone();
+        bow.uid = 911;
+        bow.name = "Hunting Bow".into();
+        bow.mesh = "media/models/weapons/_bows/bow01.mesh".into();
+        eng.add_to_bag(pistol);
+        assert_eq!(eng.equip_from_bag(0), Some(EquipSlot::MainHand));
+        assert!(eng.get_equipped(EquipSlot::OffHand).is_none());
+        assert_eq!(
+            eng.get_equipped(EquipSlot::MainHand).unwrap().name,
+            "Flintlock Pistol"
+        );
+        // Now holding 1H pistol, equipping 2H Hunting Bow replaces MainHand instead of OffHand!
+        eng.bag.clear();
+        eng.add_to_bag(bow);
+        assert_eq!(eng.equip_from_bag(0), Some(EquipSlot::MainHand));
+        assert!(eng.get_equipped(EquipSlot::OffHand).is_none());
+        assert_eq!(
+            eng.get_equipped(EquipSlot::MainHand).unwrap().name,
+            "Hunting Bow"
         );
     }
 }

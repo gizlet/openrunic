@@ -2759,6 +2759,20 @@ fn finalize_world_spawn(
     }
 }
 
+/// Apply zone-level HP and damage scaling uniformly to layout-spawned hostile monsters.
+fn scale_existing_zone_monsters(world: &mut GameWorld, hp_scale: f32, dmg_scale: f32) {
+    if (hp_scale - 1.0).abs() <= 1e-3 && (dmg_scale - 1.0).abs() <= 1e-3 {
+        return;
+    }
+    for e in &mut world.entities {
+        if e.kind == EntityKind::Monster && e.faction == Faction::Hostile {
+            e.max_hp = (e.max_hp * hp_scale).max(10.0);
+            e.hp = e.max_hp;
+            e.damage = (e.damage * dmg_scale).max(2.0);
+        }
+    }
+}
+
 /// Populate Act 1–4 dungeons, overworlds, boss arenas, Phase Beast rooms, and Mapworks maps
 /// with authentic Act monsters, Champions, Bosses, traps, destructibles, chests, and portals.
 fn populate_zone_encounters(
@@ -2863,6 +2877,10 @@ fn populate_zone_encounters(
     let act_hp_scale = 1.0 + (zone_lvl.saturating_sub(1) as f32) * 0.14;
     let act_dmg_scale = 1.0 + (zone_lvl.saturating_sub(1) as f32) * 0.10;
     let (hp_mult, dmg_mult) = profile.difficulty_multipliers();
+
+    // Scale monsters already spawned from `.layout` spawners consistently with zone level & NG+
+    // so later Acts, NG+, and Mapworks modifier ratios apply uniformly across all encounters.
+    scale_existing_zone_monsters(world, act_hp_scale, act_dmg_scale);
 
     let existing_hostiles = world
         .entities
@@ -4750,5 +4768,24 @@ mod tests {
         );
         assert!(scaled.damage > 25.0);
         assert_eq!(world.active_map.as_ref().unwrap().level, 65);
+
+        // Layout-spawned monsters receive baseline zone-level scaling uniformly.
+        let mut world2 = GameWorld::new();
+        let mut lm = Entity::new(
+            "LayoutMob",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::ZERO,
+        );
+        lm.hp = 60.0;
+        lm.max_hp = 60.0;
+        lm.damage = 12.0;
+        let lmid = world2.spawn_entity(lm);
+        let lv = zone_recommended_level("media/layouts/act3_bogs/blightbogs.layout", 1); // Act 3 NG+
+        let hp_s = 1.0 + (lv.saturating_sub(1) as f32) * 0.14;
+        let dmg_s = 1.0 + (lv.saturating_sub(1) as f32) * 0.10;
+        scale_existing_zone_monsters(&mut world2, hp_s, dmg_s);
+        let lm_after = world2.entities.iter().find(|e| e.id == lmid).unwrap();
+        assert!(lm_after.max_hp > 300.0 && lm_after.damage > 45.0);
     }
 }

@@ -1375,7 +1375,7 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
         {
             world.particles.spawn_burst(pr.pos, 8, pr.color, 3.6);
             if pr.aoe_radius > 0.1 {
-                apply_aoe_damage(
+                apply_aoe_damage_filtered(
                     world,
                     pr.owner,
                     pr.faction,
@@ -1383,6 +1383,8 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
                     pr.aoe_radius,
                     pr.damage,
                     pr.knockback,
+                    pr.debuff,
+                    &mut pr.hit_ids,
                     events,
                 );
             }
@@ -1414,7 +1416,7 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
         }
         if hit_any {
             if pr.aoe_radius > 0.1 {
-                apply_aoe_damage(
+                apply_aoe_damage_filtered(
                     world,
                     pr.owner,
                     pr.faction,
@@ -1422,8 +1424,15 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
                     pr.aoe_radius,
                     pr.damage,
                     pr.knockback,
+                    pr.debuff,
+                    &mut pr.hit_ids,
                     events,
                 );
+                for tid in hit_targets {
+                    if !pr.hit_ids.contains(&tid) {
+                        pr.hit_ids.push(tid);
+                    }
+                }
                 world.particles.spawn_burst(pr.pos, 14, pr.color, 4.8);
                 if !pr.piercing {
                     continue;
@@ -1460,6 +1469,62 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
         keep.push(pr);
     }
     world.projectiles = keep;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_aoe_damage_filtered(
+    world: &mut GameWorld,
+    attacker: u32,
+    attacker_faction: Faction,
+    center: Vec3,
+    radius: f32,
+    damage: f32,
+    knockback: f32,
+    debuff: Option<(BuffKind, f32, f32)>,
+    seen_ids: &mut Vec<u32>,
+    events: &mut Vec<SimEvent>,
+) {
+    let targets: Vec<(u32, Vec3)> = world
+        .entities
+        .iter()
+        .filter_map(|e| {
+            if e.id == attacker
+                || !e.is_alive()
+                || e.hidden
+                || e.invulnerable
+                || e.faction == attacker_faction
+                || e.faction == Faction::Neutral
+                || seen_ids.contains(&e.id)
+            {
+                return None;
+            }
+            let to = Vec3::new(
+                e.transform.position.x - center.x,
+                0.0,
+                e.transform.position.z - center.z,
+            );
+            let d = to.length();
+            if d <= radius + e.radius {
+                let dir = if d > 1e-4 { to / d } else { Vec3::Z };
+                Some((e.id, dir * knockback))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (tid, kb) in targets {
+        seen_ids.push(tid);
+        apply_direct_damage(world, attacker, tid, damage, kb, false, events);
+        if let Some((bk, dur, mag)) = debuff {
+            if let Some(te) = world
+                .entities
+                .iter_mut()
+                .find(|e| e.id == tid && e.is_alive())
+            {
+                te.apply_buff(bk, dur, mag);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2924,5 +2989,51 @@ mod tests {
         assert!(evs.iter().any(
             |e| matches!(e, SimEvent::SkillCast { skill_id, .. } if skill_id == "spell:skeleton")
         ));
+    }
+
+    #[test]
+    fn piercing_explosive_projectile_hits_same_target_only_once() {
+        let mut world = GameWorld::new();
+        let hero = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        let pid = world.spawn_entity(hero);
+        let mut mob = Entity::new(
+            "Target",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        mob.hp = 500.0;
+        mob.max_hp = 500.0;
+        let mid = world.spawn_entity(mob);
+
+        world.spawn_projectile(Projectile {
+            id: 0,
+            owner: pid,
+            faction: Faction::Player,
+            pos: Vec3::new(0.0, 0.9, 0.7),
+            vel: Vec3::new(0.0, 0.0, 2.0),
+            radius: 0.45,
+            damage: 25.0,
+            knockback: 0.0,
+            lifetime: 1.5,
+            piercing: true,
+            aoe_radius: 1.5,
+            debuff: None,
+            color: [1.0, 0.5, 0.1, 1.0],
+            hit_ids: Vec::new(),
+        });
+
+        let mut hit_count = 0usize;
+        for _ in 0..20 {
+            let evs = step_gameplay(&mut world, 0.03, &SimInput::default());
+            hit_count += evs
+                .iter()
+                .filter(|e| matches!(e, SimEvent::EntityHit { target, .. } if *target == mid))
+                .count();
+        }
+        assert_eq!(
+            hit_count, 1,
+            "piercing explosive projectile must only hit a target once across overlapping frames"
+        );
     }
 }
