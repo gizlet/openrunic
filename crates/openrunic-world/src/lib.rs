@@ -50,8 +50,8 @@ pub use scene::{
     WorldScene,
 };
 pub use skills::{
-    tree_names as skill_tree_names, ActiveBuff, BuffKind, Element, MonsterTier, PassiveBonuses,
-    SkillBook, SkillDef, SkillKind,
+    migrate_legacy_skill_id, shared_spell_id, tree_names as skill_tree_names, ActiveBuff, BuffKind,
+    Element, MonsterTier, PassiveBonuses, SkillBook, SkillDef, SkillKind, SHARED_SPELL_PREFIX,
 };
 
 /// Persistent ground elemental hazard or allied pact zone (`SkillKind::Hazard`).
@@ -87,6 +87,23 @@ pub struct Projectile {
 }
 
 /// World-space floating combat/reward text projected onto the HUD each frame.
+/// Active Mapworks endgame scroll modifier governing encounter level, monster stats & rewards.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveMapModifier {
+    pub title_en: String,
+    pub title_zh: String,
+    pub level: u32,
+    pub enemy_hp_mult: f32,
+    pub enemy_dmg_mult: f32,
+    pub enemy_spd_mult: f32,
+    pub xp_mult: f32,
+    pub gold_mult: f32,
+    pub mf_bonus: u32,
+    pub extra_champions: bool,
+    pub summary_en: String,
+    pub summary_zh: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct FloatingText {
     pub pos: Vec3,
@@ -286,6 +303,8 @@ pub struct GameWorld {
     pub quests: QuestLog,
     pub pet_sell_gold: u32,
     pub pet_sell_count: u32,
+    /// Active Mapworks dungeon scroll modifiers when running a purchased endgame map.
+    pub active_map: Option<ActiveMapModifier>,
     pub showcase_mode: bool,
     pub time: f32,
     pub warp_cooldown: f32,
@@ -334,6 +353,7 @@ impl GameWorld {
             quests: QuestLog::default(),
             pet_sell_gold: 0,
             pet_sell_count: 0,
+            active_map: None,
             showcase_mode: false,
             time: 0.0,
             warp_cooldown: 2.0,
@@ -417,13 +437,12 @@ impl GameWorld {
             base_spd,
         );
         let pb = self.skills.all_passive_bonuses();
-        let (out_spd, out_crit, out_dodge) = self.skills.outlander_charge_bonuses();
         d.min_dmg *= 1.0 + pb.dmg_pct;
         d.max_dmg *= 1.0 + pb.dmg_pct;
         d.armor *= 1.0 + pb.armor_pct;
-        d.crit_chance = (d.crit_chance + pb.crit_pct + out_crit).clamp(5.0, 80.0);
+        d.crit_chance = (d.crit_chance + pb.crit_pct).clamp(5.0, 80.0);
         d.crit_mult = (d.crit_mult + pb.crit_dmg_pct).clamp(1.5, 4.5);
-        d.dodge_chance = (d.dodge_chance + pb.dodge_pct + out_dodge).clamp(0.0, 75.0);
+        d.dodge_chance = (d.dodge_chance + pb.dodge_pct).clamp(0.0, 75.0);
         if d.has_shield {
             d.block_chance = (d.block_chance + pb.block_pct).clamp(0.0, 75.0);
         }
@@ -432,7 +451,7 @@ impl GameWorld {
         }
         d.elem_bonus += pb.elem_dmg_pct * 100.0;
         d.life_steal = (d.life_steal + pb.life_on_crit_pct).clamp(0.0, 0.25);
-        d.move_speed *= 1.0 + pb.move_speed_pct + out_spd;
+        d.move_speed *= 1.0 + pb.move_speed_pct;
         if let Some(mh) = self.inventory.get_equipped(EquipSlot::MainHand) {
             self.profile.weapon_name = mh.name.clone();
         }
@@ -515,6 +534,23 @@ impl GameWorld {
     pub fn player_mut(&mut self) -> Option<&mut Entity> {
         let pid = self.player_id?;
         self.entities.iter_mut().find(|e| e.id == pid)
+    }
+
+    /// Live hero critical chance including dynamic Outlander Charge scaling.
+    pub fn effective_crit_chance(&self) -> f32 {
+        let (_, out_crit, _) = self.skills.outlander_charge_bonuses();
+        (self.derived.crit_chance + out_crit).clamp(5.0, 80.0)
+    }
+
+    /// Live hero dodge chance including dynamic Outlander Charge scaling.
+    pub fn effective_dodge_chance(&self) -> f32 {
+        let (_, _, out_dodge) = self.skills.outlander_charge_bonuses();
+        (self.derived.dodge_chance + out_dodge).clamp(0.0, 75.0)
+    }
+
+    /// Live hero movement & attack speed bonus fraction from dynamic Outlander Charge scaling.
+    pub fn effective_charge_speed_bonus(&self) -> f32 {
+        self.skills.outlander_charge_bonuses().0
     }
 
     /// Advance world simulation by `dt` seconds and return discrete simulation events.

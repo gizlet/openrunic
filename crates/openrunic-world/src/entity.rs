@@ -148,6 +148,9 @@ pub struct PetTransform {
     pub form_name_en: String,
     pub form_name_zh: String,
     pub mesh_key: String,
+    /// Original pet mesh/skeleton captured before the first fish transformation so timed transforms restore cleanly.
+    pub orig_mesh_key: String,
+    pub orig_skeleton_key: Option<String>,
     pub dmg_mult: f32,
     pub speed_mult: f32,
     /// `None` = permanent transformation (Giant/Permanent fish), `Some(secs)` = timed.

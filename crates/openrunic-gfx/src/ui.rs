@@ -1976,7 +1976,7 @@ fn draw_playing_widgets(
             );
             batch.text(atlas, bx, by, ty.micro, GOLD_HI, &cnt);
         }
-        // Draw bound hotbar skill icons & cooldown countdowns inside slots 3 (Y) and 4 (B).
+        // Draw bound hotbar skill icons & cooldown countdowns inside slots 3 (Y), 4 (B), and optional 3rd slot (5/R1+Y).
         for (hb_idx, bar_idx) in [(0usize, 3usize), (1usize, 4usize)] {
             let sid = &world.skills.hotbar[hb_idx];
             if sid.is_empty() {
@@ -2039,6 +2039,69 @@ fn draw_playing_widgets(
                 }
                 let key_lbl = if hb_idx == 0 { "Y" } else { "B" };
                 batch.text(atlas, sx + 2.0, sy + 1.0, ty.micro, TEXT_MAIN, key_lbl);
+            }
+        }
+        // Optional 3rd bound skill / Hero Spell slot (`[5]` / `R1+Y`) neatly beside the hotbar.
+        let sid2 = &world.skills.hotbar[2];
+        if !sid2.is_empty() {
+            if let Some(def) = world.skills.get_def(sid2) {
+                let sx = sx0 + 5.0 * (slot_sz + gap) + 4.0 * s;
+                batch.rect(atlas, sx, sy, slot_sz, slot_sz, [0.07, 0.08, 0.13, 0.92]);
+                batch.border_rect(atlas, sx, sy, slot_sz, slot_sz, 1.2, GOLD);
+                if let Some(sp) = art.icon(&def.icon) {
+                    batch.sprite(
+                        sp.tex,
+                        sx + 2.0,
+                        sy + 2.0,
+                        slot_sz - 4.0,
+                        slot_sz - 4.0,
+                        sp.uv,
+                        WHITE,
+                    );
+                } else {
+                    let ec = def.element.color();
+                    batch.rect(
+                        atlas,
+                        sx + 2.0,
+                        sy + 2.0,
+                        slot_sz - 4.0,
+                        slot_sz - 4.0,
+                        [ec[0] * 0.45, ec[1] * 0.45, ec[2] * 0.45, 0.95],
+                    );
+                    let abbr: String = def.name_en.chars().take(2).collect();
+                    draw_centered_in_box(
+                        batch,
+                        atlas,
+                        sx + slot_sz * 0.5,
+                        sy,
+                        slot_sz,
+                        ty.micro,
+                        ec,
+                        &abbr,
+                    );
+                }
+                let cd = world.skills.cooldown_remaining(sid2);
+                if cd > 0.05 {
+                    batch.rect(
+                        atlas,
+                        sx + 1.0,
+                        sy + 1.0,
+                        slot_sz - 2.0,
+                        slot_sz - 2.0,
+                        [0.02, 0.02, 0.05, 0.76],
+                    );
+                    draw_centered_in_box(
+                        batch,
+                        atlas,
+                        sx + slot_sz * 0.5,
+                        sy,
+                        slot_sz,
+                        ty.body,
+                        GOLD_HI,
+                        &format!("{cd:.0}"),
+                    );
+                }
+                batch.text(atlas, sx + 2.0, sy + 1.0, ty.micro, GOLD_HI, "5");
             }
         }
 
@@ -2692,11 +2755,13 @@ fn draw_inventory(
     } else {
         format!(" [{ng_tag}]")
     };
+    let live_dodge = world.effective_dodge_chance();
+    let live_crit = world.effective_crit_chance();
     let combat_extra = if d.dual_wielding {
         format!(
             "  {} {:.0}%  {} {:.0}%",
             tr(zh, "DOD", "闪避"),
-            d.dodge_chance,
+            live_dodge,
             tr(zh, "EXE", "处决"),
             d.execute_chance
         )
@@ -2704,12 +2769,12 @@ fn draw_inventory(
         format!(
             "  {} {:.0}%  {} {:.0}%",
             tr(zh, "DOD", "闪避"),
-            d.dodge_chance,
+            live_dodge,
             tr(zh, "BLK", "格挡"),
             d.block_chance
         )
     } else {
-        format!("  {} {:.0}%", tr(zh, "DOD", "闪避"), d.dodge_chance)
+        format!("  {} {:.0}%", tr(zh, "DOD", "闪避"), live_dodge)
     };
     let set_line = if let Some((sid, cnt)) = d.active_sets.first() {
         let (sen, szh, _, _) = openrunic_world::set_display_and_bonuses(sid);
@@ -2738,7 +2803,7 @@ fn draw_inventory(
                 tr(zh, "ARM", "甲"),
                 d.armor,
                 tr(zh, "CRT", "暴"),
-                d.crit_chance,
+                live_crit,
                 combat_extra
             ),
             TEXT_MAIN,
@@ -3084,10 +3149,16 @@ fn draw_skill_tree(
         &title,
     );
 
-    // 3 tree tabs
-    let active_tree = tree_idx % 3;
-    let tabs = skill_tree_names(world.profile.class_id);
-    let tab_w = (pw - 24.0 * s) / 3.0;
+    // 3 class skill trees + 4th tab for Universal Learned Spells
+    let active_tree = tree_idx % 4;
+    let base_tabs = skill_tree_names(world.profile.class_id);
+    let tabs: [(&str, &str); 4] = [
+        base_tabs[0],
+        base_tabs[1],
+        base_tabs[2],
+        ("Spells", "通用法术"),
+    ];
+    let tab_w = (pw - 24.0 * s) / 4.0;
     let tab_y = py + 31.0 * s;
     let tab_h = 22.0 * s;
     for (i, (en, cn)) in tabs.iter().enumerate() {
@@ -3128,12 +3199,16 @@ fn draw_skill_tree(
         );
     }
 
-    let list: Vec<_> = world
-        .skills
-        .defs
-        .iter()
-        .filter(|d| d.tree_idx == active_tree)
-        .collect();
+    let list: Vec<_> = if active_tree == 3 {
+        world.skills.spell_defs.iter().collect()
+    } else {
+        world
+            .skills
+            .defs
+            .iter()
+            .filter(|d| d.tree_idx == active_tree)
+            .collect()
+    };
     let sel_row = if list.is_empty() {
         0
     } else {
@@ -3221,13 +3296,26 @@ fn draw_skill_tree(
             Some(2) => " [5]",
             _ => "",
         };
-        let tier_tag = openrunic_world::SkillDef::tier_badge(rank);
-        let hdr = format!(
-            "{} ({}/{}){tier_tag}{bind_tag}",
-            def.display_name(zh),
-            rank,
-            def.max_level
-        );
+        let tier_tag = if active_tree == 3 {
+            ""
+        } else {
+            openrunic_world::SkillDef::tier_badge(rank)
+        };
+        let hdr = if active_tree == 3 {
+            let status = if rank > 0 {
+                tr(zh, "Learned", "已习得")
+            } else {
+                tr(zh, "Scroll Needed", "需卷轴")
+            };
+            format!("{} ({status}){bind_tag}", def.display_name(zh))
+        } else {
+            format!(
+                "{} ({}/{}){tier_tag}{bind_tag}",
+                def.display_name(zh),
+                rank,
+                def.max_level
+            )
+        };
         let hdr_budget = (rx + rw - meta_w - 16.0 * s - tx).max(80.0 * s);
         let hsc = fit_scale(atlas, &hdr, ty.body, ty.small, hdr_budget);
         batch.text(

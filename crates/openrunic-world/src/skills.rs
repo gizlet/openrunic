@@ -573,7 +573,7 @@ pub fn default_class_skills(class_id: u8) -> Vec<SkillDef> {
                 0.0,
                 0.0,
                 1,
-                Some((ArmorUp, 8.0, 14.0)),
+                Some((ArmorUp, 8.0, 0.14)),
                 0.16,
             ),
             mk(
@@ -747,7 +747,7 @@ pub fn default_class_skills(class_id: u8) -> Vec<SkillDef> {
                 2.6,
                 1.35,
                 1,
-                Some((ArmorUp, 5.0, 18.0)),
+                Some((ArmorUp, 5.0, 0.18)),
                 0.0,
             ),
             mk(
@@ -767,7 +767,7 @@ pub fn default_class_skills(class_id: u8) -> Vec<SkillDef> {
                 0.0,
                 0.0,
                 1,
-                Some((ArmorUp, 12.0, 42.0)),
+                Some((ArmorUp, 12.0, 0.36)),
                 0.14,
             ),
             mk(
@@ -1315,7 +1315,7 @@ pub fn default_class_skills(class_id: u8) -> Vec<SkillDef> {
                 4.6,
                 1.15,
                 1,
-                Some((ArmorUp, 6.0, 16.0)),
+                Some((ArmorUp, 6.0, 0.16)),
                 0.0,
             ),
             mk(
@@ -1335,7 +1335,7 @@ pub fn default_class_skills(class_id: u8) -> Vec<SkillDef> {
                 0.0,
                 0.0,
                 1,
-                Some((ArmorUp, 11.0, 34.0)),
+                Some((ArmorUp, 11.0, 0.32)),
                 0.16,
             ),
             mk(
@@ -1555,7 +1555,7 @@ pub fn default_class_skills(class_id: u8) -> Vec<SkillDef> {
                 0.0,
                 0.0,
                 1,
-                Some((ArmorUp, 12.0, 32.0)),
+                Some((ArmorUp, 12.0, 0.30)),
                 0.08,
             ),
             mk(
@@ -2237,7 +2237,7 @@ pub fn default_class_skills(class_id: u8) -> Vec<SkillDef> {
                 0.0,
                 0.0,
                 1,
-                Some((ArmorUp, 11.0, 38.0)),
+                Some((ArmorUp, 11.0, 0.36)),
                 0.08,
             ),
             mk(
@@ -2431,7 +2431,7 @@ pub fn default_class_skills(class_id: u8) -> Vec<SkillDef> {
                 5.2,
                 0.65,
                 1,
-                Some((ArmorUp, 12.0, 28.0)),
+                Some((ArmorUp, 12.0, 0.28)),
                 0.0,
             ),
             mk(
@@ -2491,10 +2491,177 @@ pub fn default_class_skills(class_id: u8) -> Vec<SkillDef> {
     }
 }
 
+/// Prefix for universal learned Spell Scroll IDs bindable to hotbar slots.
+pub const SHARED_SPELL_PREFIX: &str = "spell:";
+
+/// Convert a universal spell key (e.g. `"fireball"`) into its castable SkillBook ID (`"spell:fireball"`).
+pub fn shared_spell_id(key: &str) -> String {
+    let norm = key.to_ascii_lowercase();
+    if norm.starts_with(SHARED_SPELL_PREFIX) {
+        norm
+    } else {
+        format!("{SHARED_SPELL_PREFIX}{norm}")
+    }
+}
+
+/// Map legacy v0.7 skill IDs onto their current v0.8 identifiers so existing saves never lose ranks or bindings.
+pub fn migrate_legacy_skill_id(id: &str) -> &str {
+    match id {
+        "quake" => "emberquake",
+        "repairbot" => "healbot",
+        "plaguedart" => "venomoushail",
+        "dartfan" => "curseddaggers",
+        "pacts" => "stonepact",
+        "repulsion" => "repulsionhex",
+        "firenova" => "infernalcollapse",
+        "hailstones" => "hailstorm",
+        "icewave" => "frostwave",
+        "iceblast" => "icyblast",
+        "frostbite" => "frozenfate",
+        "shockbolt" => "shockbolts",
+        "bigstrike" => "raze",
+        "icebreath" => "frostbreath",
+        "shatter" => "shatterstorm",
+        "shadowleap" => "shadowburst",
+        other => other,
+    }
+}
+
+/// The 6 universal Torchlight II Spell Scrolls that any class can learn & bind to hotbar slots.
+pub fn default_shared_spells() -> Vec<SkillDef> {
+    use BuffKind::{DamageUp, Haste};
+    use Element::*;
+    use SkillKind::*;
+    vec![
+        mk(
+            "spell:fireball",
+            "fireball",
+            3,
+            "Spell: Fireball",
+            "火球术",
+            "Hurl an explosive fireball scorching foes in a blast radius.",
+            "发射炽热爆裂火球，点燃并重创范围内敌人。",
+            "skillicon_magmamace",
+            Projectile,
+            Fire,
+            18.0,
+            2.2,
+            14.0,
+            2.1,
+            1.55,
+            1,
+            None,
+            0.0,
+        ),
+        mk(
+            "spell:frostball",
+            "frost",
+            3,
+            "Spell: Frost",
+            "寒冰箭",
+            "Launch 3 piercing shards of frost that chill enemies.",
+            "释放3道穿透寒冰箭，冻结并减速前方敌人。",
+            "skillicon_icyblast",
+            MultiShot,
+            Ice,
+            18.0,
+            2.4,
+            13.0,
+            0.0,
+            1.20,
+            3,
+            None,
+            0.0,
+        ),
+        mk(
+            "spell:healall",
+            "healall",
+            3,
+            "Spell: Heal All",
+            "群体治疗",
+            "Channel restorative light healing both Hero and Pet.",
+            "释放治愈光环，同时恢复主角与宠物 35% 最大生命。",
+            "skillicon_healbot",
+            Buff,
+            Physical,
+            24.0,
+            10.0,
+            0.0,
+            0.0,
+            0.0,
+            1,
+            None,
+            0.35,
+        ),
+        mk(
+            "spell:haste",
+            "haste",
+            3,
+            "Spell: Haste",
+            "迅捷加速",
+            "Surge with arcane velocity (+30% move speed for 12s).",
+            "释放迅捷法术，12秒内大幅提升移动与战斗节奏。",
+            "skillicon_haste",
+            Buff,
+            Electric,
+            20.0,
+            14.0,
+            0.0,
+            0.0,
+            0.0,
+            1,
+            Some((Haste, 12.0, 0.30)),
+            0.0,
+        ),
+        mk(
+            "spell:skeleton",
+            "summonskeleton",
+            3,
+            "Spell: Summon Skeleton",
+            "召唤骷髅",
+            "Raise a loyal Skeleton Warrior to fight at your side.",
+            "召唤一名骷髅战士协同作战。",
+            "skillicon_shadowlingbrute",
+            Summon,
+            Poison,
+            26.0,
+            12.0,
+            0.0,
+            0.0,
+            0.0,
+            1,
+            None,
+            0.0,
+        ),
+        mk(
+            "spell:elementaloverload",
+            "elementaloverload",
+            3,
+            "Spell: Elemental Overload",
+            "元素过载",
+            "Supercharge elemental & weapon attacks (+25% DMG for 12s).",
+            "激发元素过载，12秒内造成 +25% 额外伤害。",
+            "skillicon_elementalboon",
+            Buff,
+            Fire,
+            22.0,
+            15.0,
+            0.0,
+            0.0,
+            0.0,
+            1,
+            Some((DamageUp, 12.0, 0.25)),
+            0.0,
+        ),
+    ]
+}
+
 #[derive(Clone, Debug)]
 pub struct SkillBook {
     pub class_id: u8,
     pub defs: Vec<SkillDef>,
+    /// Universal Torchlight II Spell Scroll definitions (castable & bindable once learned in `hero_spells`).
+    pub spell_defs: Vec<SkillDef>,
     pub ranks: HashMap<String, u8>,
     pub cooldowns: HashMap<String, f32>,
     /// 3 quick-cast skill slots mapped to `Y`, `B`, `R1+Y` / keyboard `3`, `4`, `5`.
@@ -2519,6 +2686,7 @@ impl Default for SkillBook {
         let mut sb = Self {
             class_id: 3,
             defs: Vec::new(),
+            spell_defs: default_shared_spells(),
             ranks: HashMap::new(),
             cooldowns: HashMap::new(),
             hotbar: Default::default(),
@@ -2535,6 +2703,9 @@ impl Default for SkillBook {
 
 impl SkillBook {
     pub fn ensure_class(&mut self, class_id: u8) {
+        if self.spell_defs.is_empty() {
+            self.spell_defs = default_shared_spells();
+        }
         if self.class_id == class_id && !self.defs.is_empty() {
             return;
         }
@@ -2579,10 +2750,16 @@ impl SkillBook {
     }
 
     pub fn get_def(&self, id: &str) -> Option<&SkillDef> {
-        self.defs.iter().find(|d| d.id == id)
+        self.defs
+            .iter()
+            .find(|d| d.id == id)
+            .or_else(|| self.spell_defs.iter().find(|d| d.id == id))
     }
 
     pub fn rank(&self, id: &str) -> u8 {
+        if let Some(key) = id.strip_prefix(SHARED_SPELL_PREFIX) {
+            return u8::from(self.hero_spells.iter().any(|s| s == key));
+        }
         self.ranks.get(id).copied().unwrap_or(0)
     }
 
@@ -2767,20 +2944,42 @@ impl SkillBook {
     }
 
     /// Learn a universal Spell Scroll into the hero's or pet's 4-slot spellbook.
+    /// For the Hero, automatically binds the spell to the first free hotbar slot (`0..=2`) if one is open.
     pub fn learn_spell_scroll(&mut self, spell_id: &str, for_pet: bool) -> bool {
+        let norm = spell_id
+            .strip_prefix(SHARED_SPELL_PREFIX)
+            .unwrap_or(spell_id)
+            .to_ascii_lowercase();
         let slots = if for_pet {
             &mut self.pet_spells
         } else {
             &mut self.hero_spells
         };
-        let norm = spell_id.to_ascii_lowercase();
         if slots.iter().any(|s| s == &norm) {
             return false;
         }
-        if slots.len() >= 4 {
-            slots.remove(0);
+        let evicted = if slots.len() >= 4 {
+            Some(slots.remove(0))
+        } else {
+            None
+        };
+        slots.push(norm.clone());
+        if !for_pet {
+            if let Some(old_key) = evicted {
+                let old_id = shared_spell_id(&old_key);
+                for hb in &mut self.hotbar {
+                    if *hb == old_id {
+                        hb.clear();
+                    }
+                }
+            }
+            let sid = shared_spell_id(&norm);
+            if self.get_def(&sid).is_some() && !self.hotbar.iter().any(|s| s == &sid) {
+                if let Some(slot) = self.hotbar.iter_mut().find(|s| s.is_empty()) {
+                    *slot = sid;
+                }
+            }
         }
-        slots.push(norm);
         true
     }
 
@@ -2952,10 +3151,21 @@ impl SkillBook {
         if !learned.is_empty() {
             self.ranks.clear();
             for entry in learned {
-                if let Some((id, rs)) = entry.split_once(':') {
+                if let Some((raw_id, rs)) = entry.split_once(':') {
                     if let Ok(r) = rs.parse::<u8>() {
-                        if let Some(def) = self.get_def(id) {
-                            self.ranks.insert(id.to_string(), r.clamp(1, def.max_level));
+                        let id = migrate_legacy_skill_id(raw_id);
+                        if let Some(def) = self.defs.iter().find(|d| d.id == id) {
+                            let max_lv = def.max_level;
+                            let prev = self.ranks.get(id).copied().unwrap_or(0);
+                            let total = prev.saturating_add(r);
+                            let clamped = total.clamp(1, max_lv);
+                            if total > clamped {
+                                self.skill_points += (total - clamped) as u32;
+                            }
+                            self.ranks.insert(id.to_string(), clamped);
+                        } else {
+                            // Never silently lose invested points from removed/unrecognized IDs.
+                            self.skill_points += r as u32;
                         }
                     }
                 }
@@ -2968,13 +3178,14 @@ impl SkillBook {
         }
         if !hotbar.is_empty() {
             self.hotbar = Default::default();
-            for (i, id) in hotbar.iter().take(3).enumerate() {
+            for (i, raw_id) in hotbar.iter().take(3).enumerate() {
+                let id = migrate_legacy_skill_id(raw_id);
                 if self.rank(id) > 0
                     && self
                         .get_def(id)
                         .is_some_and(|d| d.kind != SkillKind::Passive)
                 {
-                    self.hotbar[i] = id.clone();
+                    self.hotbar[i] = id.to_string();
                 }
             }
         }
@@ -3069,5 +3280,89 @@ mod tests {
         assert_eq!(sb2.hotbar[0], "flamehammer");
         assert!(sb2.hotbar[1].is_empty());
         assert_eq!(sb2.respec_refundable_points(), 0);
+    }
+
+    #[test]
+    fn armor_up_magnitudes_are_fractional_below_cap() {
+        let mut count = 0usize;
+        for cls in 0..4u8 {
+            for def in default_class_skills(cls) {
+                if let Some((BuffKind::ArmorUp, _, mag)) = def.buff {
+                    count += 1;
+                    assert!(
+                        mag > 0.0 && mag <= 0.45,
+                        "skill {} ArmorUp magnitude {mag} must be fractional (0, 0.45]",
+                        def.id
+                    );
+                    assert!(
+                        mag * 1.45 < 0.65,
+                        "skill {} charged ArmorUp {} must stay distinct below 0.65 cap",
+                        def.id,
+                        mag * 1.45
+                    );
+                }
+            }
+        }
+        assert!(count >= 6);
+    }
+
+    #[test]
+    fn restore_migrates_legacy_skill_ids_and_refunds_unknowns() {
+        let mut sb = SkillBook::default();
+        sb.restore(
+            0, // Engineer
+            1,
+            &[
+                "flamehammer:1".into(),
+                "quake:3".into(),
+                "repairbot:2".into(),
+                "obsolete_skill:4".into(),
+            ],
+            &["quake".into(), "repairbot".into()],
+        );
+        assert_eq!(sb.rank("emberquake"), 3);
+        assert_eq!(sb.rank("healbot"), 2);
+        assert_eq!(sb.hotbar[0], "emberquake");
+        assert_eq!(sb.hotbar[1], "healbot");
+        // 1 existing point + 4 refunded from obsolete_skill = 5
+        assert_eq!(sb.skill_points, 5);
+
+        // Embermage legacy frostbite migrates to frozenfate passive (kept rank, dropped from hotbar)
+        let mut mage = SkillBook::default();
+        mage.restore(
+            2,
+            0,
+            &[
+                "magmaspear:1".into(),
+                "firenova:2".into(),
+                "frostbite:3".into(),
+            ],
+            &["firenova".into(), "frostbite".into()],
+        );
+        assert_eq!(mage.rank("infernalcollapse"), 2);
+        assert_eq!(mage.rank("frozenfate"), 3);
+        assert_eq!(mage.hotbar[0], "infernalcollapse");
+        assert!(mage.hotbar[1].is_empty());
+    }
+
+    #[test]
+    fn hero_spell_scrolls_bind_to_hotbar_and_restore() {
+        let mut sb = SkillBook::default();
+        sb.ensure_class(1);
+        assert!(sb.learn_spell_scroll("fireball", false));
+        assert!(!sb.learn_spell_scroll("fireball", false)); // duplicate rejected
+        assert_eq!(sb.rank("spell:fireball"), 1);
+        assert_eq!(sb.hotbar[1], "spell:fireball"); // auto-bound to first empty slot
+        assert!(sb.bind_hotbar(2, "spell:fireball"));
+        assert_eq!(sb.hotbar[2], "spell:fireball");
+        assert!(sb.get_def("spell:fireball").is_some());
+
+        let hb = sb.encode_hotbar();
+        let mut sb2 = SkillBook {
+            hero_spells: sb.hero_spells.clone(),
+            ..Default::default()
+        };
+        sb2.restore(1, 0, &sb.encode_ranks(), &hb);
+        assert_eq!(sb2.hotbar[2], "spell:fireball");
     }
 }

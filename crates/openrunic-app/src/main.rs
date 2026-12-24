@@ -745,6 +745,8 @@ fn build_save_data(world: &GameWorld) -> SaveData {
         completed_quests: world.quests.completed.clone(),
         seen_tutorials: world.quests.seen_tutorials.clone(),
         equipped_items: world.inventory.encode_equipped(),
+        weapon_set_b: world.inventory.encode_weapon_set_b(),
+        using_weapon_set_b: world.inventory.using_weapon_set_b,
         bag_items: world.inventory.encode_bag(),
         id_scrolls: world.inventory.id_scrolls,
         tp_scrolls: world.inventory.tp_scrolls,
@@ -811,15 +813,19 @@ fn apply_save_to_world(
         save.id_scrolls,
         save.tp_scrolls,
     );
+    world
+        .inventory
+        .restore_weapon_set_b(&save.weapon_set_b, save.using_weapon_set_b);
     world.inventory.ensure_starter_gear(save.class_id);
+    // Restore learned hero/pet spells BEFORE `skills.restore` so bound `spell:*` hotbar slots survive reload.
+    world.skills.hero_spells = save.hero_spells.clone();
+    world.skills.pet_spells = save.pet_spells.clone();
     world.skills.restore(
         save.class_id,
         save.skill_points,
         &save.learned_skills,
         &save.hotbar,
     );
-    world.skills.hero_spells = save.hero_spells.clone();
-    world.skills.pet_spells = save.pet_spells.clone();
     if let Some(v) = vfs {
         loader::hydrate_world_skills(v, world);
         loader::hydrate_world_quests(v, world);
@@ -2003,6 +2009,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     let mut rmb_down = false;
     let mut logical_w = args.width.max(1) as f32;
     let mut logical_h = args.height.max(1) as f32;
+    let mut pending_map_modifier: Option<openrunic_world::ActiveMapModifier> = None;
 
     if let (Some(ref mut rep), Some(p)) = (&mut replay, world.player()) {
         rep.reset_walk_tracking(p.transform.position.to_array());
@@ -2091,6 +2098,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             sim_in.cast_skill = Some(0);
                         } else if is_playing && scancode == SCANCODE_4 {
                             sim_in.cast_skill = Some(1);
+                        } else if is_playing && scancode == SCANCODE_4 + 1 {
+                            sim_in.cast_skill = Some(2);
                         } else if is_playing
                             && (scancode == SCANCODE_F
                                 || (scancode == SCANCODE_E && !world.camera.free_cam))
@@ -2239,7 +2248,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         sim_in.attack_pressed = true;
                     }
                     if gframe.presses[Button::Y as usize] {
-                        sim_in.cast_skill = Some(0);
+                        if gframe.mapped.down(Button::R1) {
+                            sim_in.cast_skill = Some(2);
+                        } else {
+                            sim_in.cast_skill = Some(0);
+                        }
                     }
                     if gframe.presses[Button::B as usize] {
                         sim_in.cast_skill = Some(1);
@@ -3385,27 +3398,58 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             }
                         } else if let ItemKind::SpellScroll { spell_id } = it.kind {
                             let (key, en, cn) = openrunic_world::spell_scroll_info(spell_id);
-                            world.skills.learn_spell_scroll(key, false);
-                            // Also immediately activate support spells (Heal All / Haste) as feedback.
-                            if let Some(p) = world.player_mut() {
-                                if key == "healall" {
-                                    p.hp = (p.hp + p.max_hp * 0.35).min(p.max_hp);
-                                } else if key == "haste" {
-                                    p.apply_buff(openrunic_world::BuffKind::Haste, 15.0, 0.30);
-                                } else if key == "elementaloverload" {
-                                    p.apply_buff(openrunic_world::BuffKind::DamageUp, 15.0, 0.25);
-                                }
+                            if world.skills.learn_spell_scroll(key, false) {
+                                let sid = openrunic_world::shared_spell_id(key);
+                                let bound_note = match world.skills.hotbar_slot_of(&sid) {
+                                    Some(0) => {
+                                        if zh {
+                                            "并自动绑定至 [Y/3]"
+                                        } else {
+                                            " (bound to [Y/3])"
+                                        }
+                                    }
+                                    Some(1) => {
+                                        if zh {
+                                            "并自动绑定至 [B/4]"
+                                        } else {
+                                            " (bound to [B/4])"
+                                        }
+                                    }
+                                    Some(2) => {
+                                        if zh {
+                                            "并自动绑定至 [R1+Y/5]"
+                                        } else {
+                                            " (bound to [R1+Y/5])"
+                                        }
+                                    }
+                                    _ => {
+                                        if zh {
+                                            "（可在技能→通用法术中绑定）"
+                                        } else {
+                                            " (bind in Skills -> Spells)"
+                                        }
+                                    }
+                                };
+                                world.inventory.bag.remove(sel_idx);
+                                play_click(&mut audio, vfs.as_ref());
+                                toast = Some((
+                                    if zh {
+                                        format!("主角习得 {cn}{bound_note}")
+                                    } else {
+                                        format!("Hero learned {en}{bound_note}")
+                                    },
+                                    2.6,
+                                ));
+                            } else {
+                                toast = Some((
+                                    if zh {
+                                        format!("主角已学会 {cn}（按 X 可教给宠物）")
+                                    } else {
+                                        format!("Hero already knows {en} (press X to teach Pet)")
+                                    },
+                                    2.2,
+                                ));
                             }
-                            world.inventory.bag.remove(sel_idx);
-                            play_click(&mut audio, vfs.as_ref());
-                            toast = Some((
-                                if zh {
-                                    format!("主角已习得 {cn}！（按 X 可教给宠物）")
-                                } else {
-                                    format!("Hero learned {en}! (Press X on scroll to teach Pet)")
-                                },
-                                2.4,
-                            ));
                         } else if matches!(it.kind, ItemKind::Gem { .. }) {
                             if let Some(target_name) =
                                 world.inventory.socket_gem_into_equipped(sel_idx)
@@ -3458,17 +3502,27 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             world.inventory.bag[sel_idx].kind
                         {
                             let (key, en, cn) = openrunic_world::spell_scroll_info(spell_id);
-                            world.skills.learn_spell_scroll(key, true);
-                            world.inventory.bag.remove(sel_idx);
-                            play_click(&mut audio, vfs.as_ref());
-                            toast = Some((
-                                if zh {
-                                    format!("宠物已习得 {cn}！战斗中将自动施放")
-                                } else {
-                                    format!("Pet learned {en}! Will auto-cast in combat")
-                                },
-                                2.4,
-                            ));
+                            if world.skills.learn_spell_scroll(key, true) {
+                                world.inventory.bag.remove(sel_idx);
+                                play_click(&mut audio, vfs.as_ref());
+                                toast = Some((
+                                    if zh {
+                                        format!("宠物已习得 {cn}！战斗中将自动施放")
+                                    } else {
+                                        format!("Pet learned {en}! Will auto-cast in combat")
+                                    },
+                                    2.4,
+                                ));
+                            } else {
+                                toast = Some((
+                                    if zh {
+                                        format!("宠物已学会 {cn}")
+                                    } else {
+                                        format!("Pet already knows {en}")
+                                    },
+                                    1.8,
+                                ));
+                            }
                         } else {
                             let dropped = world.inventory.bag.remove(sel_idx);
                             let dname = dropped.display_name(zh);
@@ -3542,22 +3596,32 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             }
             AppScreen::SkillTree { tree_idx, cursor } => {
                 if nav.tab_l || nav.left {
-                    *tree_idx = (*tree_idx + 2) % 3;
+                    *tree_idx = (*tree_idx + 3) % 4;
                     *cursor = 0;
                     play_click(&mut audio, vfs.as_ref());
                 }
                 if nav.tab_r || nav.right {
-                    *tree_idx = (*tree_idx + 1) % 3;
+                    *tree_idx = (*tree_idx + 1) % 4;
                     *cursor = 0;
                     play_click(&mut audio, vfs.as_ref());
                 }
-                let ids: Vec<String> = world
-                    .skills
-                    .defs
-                    .iter()
-                    .filter(|d| d.tree_idx == *tree_idx % 3)
-                    .map(|d| d.id.clone())
-                    .collect();
+                let is_spell_tab = *tree_idx % 4 == 3;
+                let ids: Vec<String> = if is_spell_tab {
+                    world
+                        .skills
+                        .spell_defs
+                        .iter()
+                        .map(|d| d.id.clone())
+                        .collect()
+                } else {
+                    world
+                        .skills
+                        .defs
+                        .iter()
+                        .filter(|d| d.tree_idx == *tree_idx % 4)
+                        .map(|d| d.id.clone())
+                        .collect()
+                };
                 if !ids.is_empty() {
                     if nav.up {
                         *cursor = (*cursor + ids.len() - 1) % ids.len();
@@ -3569,7 +3633,41 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                     let sid = &ids[*cursor % ids.len()];
                     if nav.confirm {
-                        if world.skills.learn(sid) {
+                        if is_spell_tab {
+                            if world.skills.rank(sid) > 0 {
+                                let cur_slot = world.skills.hotbar_slot_of(sid);
+                                let next_slot = match cur_slot {
+                                    Some(0) => 1,
+                                    Some(1) => 2,
+                                    _ => 0,
+                                };
+                                if world.skills.bind_hotbar(next_slot, sid) {
+                                    play_click(&mut audio, vfs.as_ref());
+                                    let key = match next_slot {
+                                        0 => "Y/3",
+                                        1 => "B/4",
+                                        _ => "R1+Y/5",
+                                    };
+                                    toast = Some((
+                                        if zh {
+                                            format!("法术已绑定至按键 [{key}]")
+                                        } else {
+                                            format!("Spell bound to [{key}]")
+                                        },
+                                        1.6,
+                                    ));
+                                }
+                            } else {
+                                toast = Some((
+                                    if zh {
+                                        "需在背包中阅读对应法术卷轴习得".into()
+                                    } else {
+                                        "Read the matching Spell Scroll in Bag to learn".into()
+                                    },
+                                    2.0,
+                                ));
+                            }
+                        } else if world.skills.learn(sid) {
                             loader::recompute_world_stats(&mut world);
                             play_click(&mut audio, vfs.as_ref());
                             let dname = world
@@ -3600,7 +3698,13 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         if world.skills.rank(sid) == 0 {
                             toast = Some((
                                 if zh {
-                                    "请先学习该技能".into()
+                                    if is_spell_tab {
+                                        "需先阅读对应法术卷轴习得".into()
+                                    } else {
+                                        "请先学习该技能".into()
+                                    }
+                                } else if is_spell_tab {
+                                    "Learn this spell from a Spell Scroll first".into()
                                 } else {
                                     "Learn this skill first".into()
                                 },
@@ -3610,12 +3714,16 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             let cur_slot = world.skills.hotbar_slot_of(sid);
                             let next_slot = match cur_slot {
                                 Some(0) => 1,
-                                Some(1) => 0,
+                                Some(1) => 2,
                                 _ => 0,
                             };
                             if world.skills.bind_hotbar(next_slot, sid) {
                                 play_click(&mut audio, vfs.as_ref());
-                                let key = if next_slot == 0 { "Y" } else { "B" };
+                                let key = match next_slot {
+                                    0 => "Y/3",
+                                    1 => "B/4",
+                                    _ => "R1+Y/5",
+                                };
                                 toast = Some((
                                     if zh {
                                         format!("已绑定至按键 [{key}]")
@@ -4325,6 +4433,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 if nav.confirm {
                     if *cursor < loader::MAPWORKS_SCROLLS.len() {
                         let (en, cn, tpl, _base_lv) = loader::MAPWORKS_SCROLLS[*cursor];
+                        let map_mod = loader::mapworks_modifier(*cursor, world.profile.ng_plus);
                         let cost = 150 + (*cursor as u32) * 50;
                         if world.profile.gold < cost {
                             toast = Some((
@@ -4342,12 +4451,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 .world_seed
                                 .wrapping_mul(6364136223846793005)
                                 .wrapping_add(1442695040888963407);
+                            let lv = map_mod.level;
+                            pending_map_modifier = Some(map_mod);
                             need_save = true;
                             play_click(&mut audio, vfs.as_ref());
                             tip_counter += 1;
                             let lp = tpl.to_string();
                             next_screen = Some(AppScreen::Loading {
-                                zone_title: if zh { cn.into() } else { en.into() },
+                                zone_title: format!("{} (Lv.{lv})", if zh { cn } else { en }),
                                 art_idx: loading_art_for(&lp),
                                 bgm: Some(default_bgm_for_layout(&lp)),
                                 layout: lp,
@@ -4704,6 +4815,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 ..
             } = std::mem::replace(&mut screen, AppScreen::Playing)
             {
+                let active_map_to_apply = pending_map_modifier.take();
                 if vfs.is_some() {
                     if let Err(e) = warp_to_layout(
                         &layout,
@@ -4733,6 +4845,21 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             },
                             2.4,
                         ));
+                    } else if let Some(map_mod) = active_map_to_apply {
+                        let summary = if zh {
+                            format!(
+                                "{} (Lv.{}) · {}",
+                                map_mod.title_zh, map_mod.level, map_mod.summary_zh
+                            )
+                        } else {
+                            format!(
+                                "{} (Lv.{}) · {}",
+                                map_mod.title_en, map_mod.level, map_mod.summary_en
+                            )
+                        };
+                        let prof_snap = world.profile.clone();
+                        loader::apply_mapworks_modifier(&mut world, &prof_snap, map_mod);
+                        toast = Some((summary, 3.6));
                     }
                 } else {
                     world.showcase_mode = false;
@@ -5031,22 +5158,29 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     let wp = info.map(|(p, _)| p);
                     let tier = info.map(|(_, t)| t).unwrap_or(MonsterTier::Normal);
                     play_bank_sfx(&mut audio, "GoblinDeath", SFX_DEATH, 1.0, wp);
-                    let zone_lvl = loader::zone_recommended_level(
-                        &world.scene.source_path,
-                        world.profile.ng_plus,
-                    );
+                    let map_ref = world.active_map.clone();
+                    let zone_lvl = map_ref.as_ref().map(|m| m.level).unwrap_or_else(|| {
+                        loader::zone_recommended_level(
+                            &world.scene.source_path,
+                            world.profile.ng_plus,
+                        )
+                    });
+                    let xp_mult = map_ref.as_ref().map(|m| m.xp_mult).unwrap_or(1.0);
+                    let gold_mult = map_ref.as_ref().map(|m| m.gold_mult).unwrap_or(1.0);
+                    let mf_bonus = map_ref.as_ref().map(|m| m.mf_bonus).unwrap_or(0);
                     let base_xp = match tier {
                         MonsterTier::Normal => 32,
                         MonsterTier::Champion => 88,
                         MonsterTier::Boss => 260,
                     };
-                    let xp_gain = base_xp
+                    let raw_xp = base_xp
                         + zone_lvl
                             * match tier {
                                 MonsterTier::Normal => 6,
                                 MonsterTier::Champion => 16,
                                 MonsterTier::Boss => 45,
                             };
+                    let xp_gain = ((raw_xp as f32) * xp_mult).round().max(1.0) as u32;
                     apply_xp_and_level_up(&mut world, xp_gain, zh);
                     if let Some(pos) = wp {
                         let seed = world.profile.world_seed
@@ -5058,8 +5192,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             MonsterTier::Champion => 2.5,
                             MonsterTier::Boss => 6.0,
                         };
-                        let gold_amt = (10 + world.profile.level * 5 + (seed % 11) as u32) as f32
+                        let gold_amt = (10
+                            + zone_lvl.max(world.profile.level) * 5
+                            + (seed % 11) as u32) as f32
                             * tier_gold
+                            * gold_mult
                             * (1.0 + world.derived.gold_find * 0.01);
                         world.spawn_ground_loot(
                             pos + Vec3::new(-0.35, 0.0, 0.15),
@@ -5072,11 +5209,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             MonsterTier::Normal => usize::from((seed & 0xFF) < 150),
                         };
                         let boost = world.profile.difficulty as u32 * 18
+                            + mf_bonus
                             + match tier {
                                 MonsterTier::Normal => 0,
                                 MonsterTier::Champion => 50,
                                 MonsterTier::Boss => 180,
                             };
+                        let loot_lv = zone_lvl.max(world.profile.level)
+                            + u32::from(tier != MonsterTier::Normal);
                         for di in 0..drops {
                             let dseed = seed ^ (di as u64).wrapping_mul(0x2545_f491_4f6c_dd1d);
                             let tag = pick_loot_slot_tag(dseed ^ 0x55aa);
@@ -5084,13 +5224,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 (Some(db), Some(v)) => db.pick_slot(v, tag, dseed),
                                 _ => None,
                             };
-                            let mut item = roll_loot_item(
-                                world.profile.level + u32::from(tier != MonsterTier::Normal),
-                                dseed ^ 0xa5a5,
-                                boost,
-                                tag,
-                                tpl.as_ref(),
-                            );
+                            let mut item =
+                                roll_loot_item(loot_lv, dseed ^ 0xa5a5, boost, tag, tpl.as_ref());
                             // Guarantee dramatic Rare + Unique boss loot pillars!
                             if tier == MonsterTier::Boss {
                                 if di == 0
@@ -5219,6 +5354,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 | "wolfshade"
                                 | "astralally"
                                 | "shadowbrute"
+                                | "spell:skeleton"
+                                | "skeleton"
                         ) {
                             loader::spawn_player_summon(
                                 v,
@@ -5232,6 +5369,22 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 }
                 SimEvent::PlayerDied => {
                     player_died_now = true;
+                }
+                SimEvent::PetTransformExpired { pet_id } => {
+                    if let (Some(r), Some(g)) = (renderer.as_mut(), gpu.as_mut()) {
+                        r.evict_entity(g, pet_id);
+                    }
+                    toast = Some((
+                        if zh {
+                            format!(
+                                "{} 的鱼获变形效果已结束，恢复原本形态",
+                                world.profile.pet_name
+                            )
+                        } else {
+                            format!("{} returned to its normal form", world.profile.pet_name)
+                        },
+                        2.4,
+                    ));
                 }
                 SimEvent::PetReturned => {
                     let gold = world.pet_sell_gold;
@@ -5648,7 +5801,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 }
             } else if matches!(screen, AppScreen::SkillTree { .. }) {
                 if let (Some(ref v), Some(ref icat)) = (&vfs, &icon_catalog) {
-                    for def in &world.skills.defs {
+                    for def in world
+                        .skills
+                        .defs
+                        .iter()
+                        .chain(world.skills.spell_defs.iter())
+                    {
                         rend.ensure_ui_icon(dev, v, icat, &mut ui_art, &def.icon);
                     }
                 }
@@ -6060,29 +6218,16 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     });
                 }
                 AppScreen::Mapworks { .. } => {
-                    const MODS_EN: [&str; 6] = [
-                        "+40% Magic Find, +25% Monster DMG",
-                        "+50% Gold Find, +30% Monster HP",
-                        "+35% XP Gain, Elemental Fury",
-                        "+60% Magic Find, Champion Packs",
-                        "+45% XP & Gold, Faster Foes",
-                        "Boss Gauntlet · +100% Unique Odds",
-                    ];
-                    const MODS_ZH: [&str; 6] = [
-                        "+40% 寻宝率，怪物伤害 +25%",
-                        "+50% 掉金率，怪物生命 +30%",
-                        "+35% 经验值，元素狂暴词缀",
-                        "+60% 寻宝率，精英怪群强化",
-                        "+45% 经验与金币，敌人加速",
-                        "终极 Boss 试炼 · 暗金爆率翻倍",
-                    ];
-                    let ng_off = world.profile.ng_plus as u32 * 25;
-                    for (i, &(en, cn, _, base_lv)) in loader::MAPWORKS_SCROLLS.iter().enumerate() {
-                        let lv = (base_lv + ng_off).min(150);
+                    for i in 0..loader::MAPWORKS_SCROLLS.len() {
+                        let m = loader::mapworks_modifier(i, world.profile.ng_plus);
                         let cost = 150 + i as u32 * 50;
                         service_entries.push(ServiceEntry {
-                            name: format!("{} (Lv.{lv})", if zh { cn } else { en }),
-                            sub: if zh { MODS_ZH[i] } else { MODS_EN[i] }.into(),
+                            name: format!(
+                                "{} (Lv.{})",
+                                if zh { &m.title_zh } else { &m.title_en },
+                                m.level
+                            ),
+                            sub: if zh { m.summary_zh } else { m.summary_en },
                             price_label: format!("{cost}G"),
                             color: if i == 5 {
                                 [1.0, 0.56, 0.24, 1.0]

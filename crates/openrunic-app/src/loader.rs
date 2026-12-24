@@ -90,6 +90,137 @@ pub const MAPWORKS_SCROLLS: &[(&str, &str, &str, u32)] = &[
     ),
 ];
 
+/// Build the authentic level & combat/reward modifiers for a purchased Mapworks scroll.
+pub fn mapworks_modifier(scroll_idx: usize, ng_plus: u8) -> openrunic_world::ActiveMapModifier {
+    let idx = scroll_idx.min(MAPWORKS_SCROLLS.len().saturating_sub(1));
+    let (en, cn, _, base_lv) = MAPWORKS_SCROLLS[idx];
+    let level = (base_lv + ng_plus as u32 * 25).min(150);
+    let (hp, dmg, spd, xp, gold, mf, champs, sum_en, sum_zh) = match idx {
+        0 => (
+            1.0,
+            1.25,
+            1.0,
+            1.0,
+            1.0,
+            40,
+            false,
+            "+40% Magic Find, +25% Monster DMG",
+            "+40% 寻宝率，怪物伤害 +25%",
+        ),
+        1 => (
+            1.30,
+            1.0,
+            1.0,
+            1.0,
+            1.50,
+            0,
+            false,
+            "+50% Gold Find, +30% Monster HP",
+            "+50% 掉金率，怪物生命 +30%",
+        ),
+        2 => (
+            1.15,
+            1.20,
+            1.0,
+            1.35,
+            1.0,
+            20,
+            false,
+            "+35% XP Gain, Elemental Fury (+20% DMG)",
+            "+35% 经验值，元素狂暴（伤害 +20%）",
+        ),
+        3 => (
+            1.25,
+            1.15,
+            1.0,
+            1.15,
+            1.0,
+            60,
+            true,
+            "+60% Magic Find, Champion Packs",
+            "+60% 寻宝率，精英怪群强化",
+        ),
+        4 => (
+            1.20,
+            1.15,
+            1.25,
+            1.45,
+            1.45,
+            30,
+            false,
+            "+45% XP & Gold, Faster Foes (+25% SPD)",
+            "+45% 经验与金币，敌人移速 +25%",
+        ),
+        _ => (
+            1.40,
+            1.30,
+            1.10,
+            1.50,
+            1.50,
+            100,
+            true,
+            "Boss Gauntlet · +100% Unique Odds",
+            "终极 Boss 试炼 · 暗金爆率翻倍",
+        ),
+    };
+    openrunic_world::ActiveMapModifier {
+        title_en: en.into(),
+        title_zh: cn.into(),
+        level,
+        enemy_hp_mult: hp,
+        enemy_dmg_mult: dmg,
+        enemy_spd_mult: spd,
+        xp_mult: xp,
+        gold_mult: gold,
+        mf_bonus: mf,
+        extra_champions: champs,
+        summary_en: sum_en.into(),
+        summary_zh: sum_zh.into(),
+    }
+}
+
+/// Apply a purchased Mapworks scroll's level, combat modifiers & extra champions to a loaded world.
+pub fn apply_mapworks_modifier(
+    world: &mut GameWorld,
+    profile: &PlayerProfile,
+    map: openrunic_world::ActiveMapModifier,
+) {
+    let base_lv = zone_recommended_level(&world.scene.source_path, profile.ng_plus)
+        .max(profile.level)
+        .max(1);
+    let base_hp_scale = 1.0 + (base_lv.saturating_sub(1) as f32) * 0.14;
+    let base_dmg_scale = 1.0 + (base_lv.saturating_sub(1) as f32) * 0.10;
+    let map_hp_scale = 1.0 + (map.level.saturating_sub(1) as f32) * 0.14;
+    let map_dmg_scale = 1.0 + (map.level.saturating_sub(1) as f32) * 0.10;
+    let lv_hp_ratio = (map_hp_scale / base_hp_scale).max(1.0);
+    let lv_dmg_ratio = (map_dmg_scale / base_dmg_scale).max(1.0);
+
+    let mut promoted = 0usize;
+    for e in &mut world.entities {
+        if e.kind != EntityKind::Monster || e.faction != Faction::Hostile {
+            continue;
+        }
+        let mut hp_f = lv_hp_ratio * map.enemy_hp_mult;
+        let mut dmg_f = lv_dmg_ratio * map.enemy_dmg_mult;
+        if map.extra_champions && e.tier == MonsterTier::Normal && promoted < 2 {
+            e.tier = MonsterTier::Champion;
+            if !e.name.starts_with("Champion ") {
+                e.name = format!("Champion {}", e.name);
+            }
+            e.transform.scale *= 1.15;
+            hp_f *= 1.55;
+            dmg_f *= 1.25;
+            promoted += 1;
+        }
+        e.max_hp = (e.max_hp * hp_f).max(10.0);
+        e.hp = e.max_hp;
+        e.damage = (e.damage * dmg_f).max(2.0);
+        e.move_speed *= map.enemy_spd_mult;
+    }
+    world.scene.name = format!("{} (Lv.{})", map.title_en, map.level);
+    world.active_map = Some(map);
+}
+
 pub fn mainmenu_layout_for_zone(zone: &str) -> &'static str {
     let lower = zone.to_ascii_lowercase();
     if lower.contains("act2") {
@@ -4291,6 +4422,18 @@ pub fn spawn_player_summon(
             1.45,
             1,
         ),
+        "spell:skeleton" | "skeleton" => (
+            "Skeleton Warrior",
+            &[
+                "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_melee.mesh",
+                "media/models/monsters/bone_golem/bone_golem.mesh",
+            ],
+            26.0,
+            true,
+            false,
+            1.30,
+            1,
+        ),
         _ => return,
     };
 
@@ -4405,6 +4548,14 @@ pub fn apply_pet_fish_transform(
     };
     let mut burst_pos = None;
     if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pid) {
+        let (orig_mesh_key, orig_skeleton_key) = if let Some(ref existing) = pet.pet_transform {
+            (
+                existing.orig_mesh_key.clone(),
+                existing.orig_skeleton_key.clone(),
+            )
+        } else {
+            (pet.mesh_key.clone(), pet.skeleton_key.clone())
+        };
         if world.meshes.contains_key(mesh_path) {
             pet.mesh_key = mesh_path.to_string();
             if let Some(sk) = skel_key {
@@ -4415,6 +4566,8 @@ pub fn apply_pet_fish_transform(
             form_name_en: en.into(),
             form_name_zh: cn.into(),
             mesh_key: mesh_path.into(),
+            orig_mesh_key,
+            orig_skeleton_key,
             dmg_mult,
             speed_mult,
             remaining: if permanent { None } else { Some(120.0) },
@@ -4560,5 +4713,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mapworks_modifier_scales_encounter_level_stats_and_champions() {
+        let mut world = GameWorld::new();
+        world.scene.source_path = "media/layouts/esthshrine/rules.template".into();
+        let prof = PlayerProfile {
+            level: 10,
+            ng_plus: 0,
+            ..Default::default()
+        };
+
+        let mut m1 = Entity::new("Mob1", EntityKind::Monster, Faction::Hostile, Vec3::ZERO);
+        m1.hp = 100.0;
+        m1.max_hp = 100.0;
+        m1.damage = 10.0;
+        m1.move_speed = 4.0;
+        let id1 = world.spawn_entity(m1);
+
+        let map = mapworks_modifier(3, 0); // Rotting Crypts Lv.65, +60% MF, Champion Packs
+        assert_eq!(map.level, 65);
+        assert_eq!(map.mf_bonus, 60);
+        assert!(map.extra_champions);
+        apply_mapworks_modifier(&mut world, &prof, map);
+
+        let scaled = world.entities.iter().find(|e| e.id == id1).unwrap();
+        assert_eq!(scaled.tier, MonsterTier::Champion);
+        assert!(
+            scaled.max_hp > 400.0,
+            "Lv.65 map + champion scaling should raise HP dramatically, got {}",
+            scaled.max_hp
+        );
+        assert!(scaled.damage > 25.0);
+        assert_eq!(world.active_map.as_ref().unwrap().level, 65);
     }
 }

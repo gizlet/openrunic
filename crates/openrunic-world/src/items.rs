@@ -1173,6 +1173,14 @@ impl PlayerInventory {
         self.bag.iter().map(ItemInstance::encode_compact).collect()
     }
 
+    pub fn encode_weapon_set_b(&self) -> Vec<String> {
+        self.weapon_set_b
+            .iter()
+            .flatten()
+            .map(ItemInstance::encode_compact)
+            .collect()
+    }
+
     pub fn restore(
         &mut self,
         equipped: &[String],
@@ -1181,6 +1189,8 @@ impl PlayerInventory {
         tp_scrolls: u32,
     ) {
         self.equipped = std::array::from_fn(|_| None);
+        self.weapon_set_b = [None, None];
+        self.using_weapon_set_b = false;
         self.bag.clear();
         self.id_scrolls = id_scrolls;
         self.tp_scrolls = tp_scrolls;
@@ -1192,6 +1202,11 @@ impl PlayerInventory {
                         && self.equipped[EquipSlot::Ring1 as usize].is_some()
                     {
                         self.equipped[EquipSlot::Ring2 as usize] = Some(it);
+                    } else if slot == EquipSlot::MainHand
+                        && self.equipped[EquipSlot::MainHand as usize].is_some()
+                        && self.equipped[EquipSlot::OffHand as usize].is_none()
+                    {
+                        self.equipped[EquipSlot::OffHand as usize] = Some(it);
                     } else {
                         self.equipped[slot as usize] = Some(it);
                     }
@@ -1203,6 +1218,30 @@ impl PlayerInventory {
             if let Some(it) = ItemInstance::decode_compact(raw, uid) {
                 if self.bag.len() < MAX_BAG_SLOTS {
                     self.bag.push(it);
+                }
+            }
+        }
+    }
+
+    /// Restore the inactive secondary weapon loadout (`weapon_set_b`) and active-set flag from save data.
+    pub fn restore_weapon_set_b(&mut self, weapon_set_b: &[String], using_weapon_set_b: bool) {
+        self.weapon_set_b = [None, None];
+        self.using_weapon_set_b = using_weapon_set_b;
+        for raw in weapon_set_b {
+            let uid = self.alloc_uid();
+            if let Some(it) = ItemInstance::decode_compact(raw, uid) {
+                match it.kind {
+                    ItemKind::Equipment(EquipSlot::OffHand) => {
+                        self.weapon_set_b[1] = Some(it);
+                    }
+                    ItemKind::Equipment(EquipSlot::MainHand) => {
+                        if self.weapon_set_b[0].is_none() {
+                            self.weapon_set_b[0] = Some(it);
+                        } else if self.weapon_set_b[1].is_none() {
+                            self.weapon_set_b[1] = Some(it);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1819,5 +1858,35 @@ mod tests {
         let enc_scroll = scroll.encode_compact();
         let dec_scroll = ItemInstance::decode_compact(&enc_scroll, 501).unwrap();
         assert_eq!(scroll.kind, dec_scroll.kind);
+
+        // Inactive weapon_set_b (including upgraded/enchanted gear) + active flag must survive save roundtrip.
+        let mut ws_inv = PlayerInventory::default();
+        ws_inv.ensure_starter_gear(0);
+        if let Some(ref mut mh) = ws_inv.equipped[EquipSlot::MainHand as usize] {
+            mh.name = "Upgraded Ember Hammer".into();
+            mh.enchants = 2;
+        }
+        assert!(ws_inv.swap_weapon_set());
+        assert!(ws_inv.using_weapon_set_b);
+        let enc_eq = ws_inv.encode_equipped();
+        let enc_bg = ws_inv.encode_bag();
+        let enc_set_b = ws_inv.encode_weapon_set_b();
+        let using_b = ws_inv.using_weapon_set_b;
+
+        let mut ws_inv2 = PlayerInventory::default();
+        ws_inv2.restore(&enc_eq, &enc_bg, ws_inv.id_scrolls, ws_inv.tp_scrolls);
+        ws_inv2.restore_weapon_set_b(&enc_set_b, using_b);
+        assert!(ws_inv2.using_weapon_set_b);
+        let stowed = ws_inv2.weapon_set_b[0]
+            .as_ref()
+            .expect("stowed upgraded weapon must be restored");
+        assert_eq!(stowed.name, "Upgraded Ember Hammer");
+        assert_eq!(stowed.enchants, 2);
+        assert!(ws_inv2.swap_weapon_set());
+        assert!(!ws_inv2.using_weapon_set_b);
+        assert_eq!(
+            ws_inv2.get_equipped(EquipSlot::MainHand).unwrap().name,
+            "Upgraded Ember Hammer"
+        );
     }
 }

@@ -55,6 +55,8 @@ pub struct SaveData {
     pub completed_quests: Vec<String>,
     pub seen_tutorials: Vec<String>,
     pub equipped_items: Vec<String>,
+    pub weapon_set_b: Vec<String>,
+    pub using_weapon_set_b: bool,
     pub bag_items: Vec<String>,
     pub id_scrolls: u32,
     pub tp_scrolls: u32,
@@ -255,6 +257,12 @@ impl SaveData {
         field("completed_quests", str_arr(&self.completed_quests), true);
         field("seen_tutorials", str_arr(&self.seen_tutorials), true);
         field("equipped_items", str_arr(&self.equipped_items), true);
+        field("weapon_set_b", str_arr(&self.weapon_set_b), true);
+        field(
+            "using_weapon_set_b",
+            self.using_weapon_set_b.to_string(),
+            true,
+        );
         field("bag_items", str_arr(&self.bag_items), true);
         field("id_scrolls", self.id_scrolls.to_string(), true);
         field("tp_scrolls", self.tp_scrolls.to_string(), true);
@@ -341,6 +349,8 @@ impl SaveData {
             equipped_items: get("equipped_items")
                 .map(parse_str_array)
                 .unwrap_or_default(),
+            weapon_set_b: get("weapon_set_b").map(parse_str_array).unwrap_or_default(),
+            using_weapon_set_b: get("using_weapon_set_b").is_some_and(|v| v == "true"),
             bag_items: get("bag_items").map(parse_str_array).unwrap_or_default(),
             id_scrolls: get("id_scrolls").and_then(|v| v.parse().ok()).unwrap_or(3),
             tp_scrolls: get("tp_scrolls").and_then(|v| v.parse().ok()).unwrap_or(3),
@@ -670,6 +680,9 @@ mod tests {
         s2.active_quests = vec!["q_echo_pass:slay_foes=2".into()];
         s2.seen_tutorials = vec!["tut_move".into()];
         s2.equipped_items = vec!["v1|axe|Iron Axe|E0|0|1||||10.0|15.0|0.0|1|1|0|25|;".into()];
+        s2.weapon_set_b =
+            vec!["v1|hammer|Upgraded Hammer|E0|2|5||||22.0|30.0|0.0|1|1|2|90|;".into()];
+        s2.using_weapon_set_b = true;
         s2.bag_items = vec!["v1|gem|Void Ember|G6:40|1|1||||0.0|0.0|0.0|0|1|0|30|;".into()];
         s2.id_scrolls = 4;
         s2.tp_scrolls = 2;
@@ -685,6 +698,8 @@ mod tests {
         assert!(loaded.hardcore);
         assert_eq!(loaded.active_quests, vec!["q_echo_pass:slay_foes=2"]);
         assert_eq!(loaded.equipped_items.len(), 1);
+        assert_eq!(loaded.weapon_set_b.len(), 1);
+        assert!(loaded.using_weapon_set_b);
         assert_eq!(loaded.bag_items.len(), 1);
         assert_eq!(
             (loaded.id_scrolls, loaded.tp_scrolls, loaded.skill_points),
