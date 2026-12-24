@@ -67,6 +67,10 @@ pub struct SaveData {
     pub pet_spells: Vec<String>,
     /// Active fish transform on the pet (`"{form_id}:perm"` or `"{form_id}:{rem_secs}"`).
     pub pet_transform: String,
+    /// Persisted pet combat stance (`0 = Aggressive`, `1 = Defensive`, `2 = Passive`).
+    pub pet_stance: u8,
+    /// Active hero specialty fish buff (`"{form_id}:{rem_secs}"`).
+    pub fish_buff: String,
     /// Active Mapworks scroll descriptor (`"{scroll_idx}:{ng_plus}"`).
     pub active_map: String,
     pub saved_epoch_secs: u64,
@@ -276,6 +280,8 @@ impl SaveData {
         field("hero_spells", str_arr(&self.hero_spells), true);
         field("pet_spells", str_arr(&self.pet_spells), true);
         field("pet_transform", json_str(&self.pet_transform), true);
+        field("pet_stance", self.pet_stance.to_string(), true);
+        field("fish_buff", json_str(&self.fish_buff), true);
         field("active_map", json_str(&self.active_map), true);
         field("saved_epoch_secs", self.saved_epoch_secs.to_string(), false);
         s.push_str("}\n");
@@ -370,6 +376,8 @@ impl SaveData {
             hero_spells: get("hero_spells").map(parse_str_array).unwrap_or_default(),
             pet_spells: get("pet_spells").map(parse_str_array).unwrap_or_default(),
             pet_transform: map.get("pet_transform").cloned().unwrap_or_default(),
+            pet_stance: get("pet_stance").and_then(|v| v.parse().ok()).unwrap_or(0),
+            fish_buff: map.get("fish_buff").cloned().unwrap_or_default(),
             active_map: map.get("active_map").cloned().unwrap_or_default(),
             saved_epoch_secs: get("saved_epoch_secs")
                 .and_then(|v| v.parse().ok())
@@ -462,7 +470,7 @@ impl SharedStash {
         atomic_write(&save_dir.join(STASH_FILENAME), &json, true)
     }
 
-    pub const MAX_ITEMS: usize = 40;
+    pub const MAX_ITEMS: usize = 80;
 
     pub fn deposit_gold(&mut self, amount: u32, player_gold: &mut u32) -> u32 {
         let moved = amount.min(*player_gold);
@@ -698,6 +706,8 @@ mod tests {
         s2.learned_skills = vec!["eviscerate:2".into()];
         s2.hotbar = vec!["eviscerate".into(), "".into(), "".into()];
         s2.pet_transform = "5:perm".into();
+        s2.pet_stance = 1;
+        s2.fish_buff = "12:145.5".into();
         s2.active_map = "2:1".into();
         s2.saved_epoch_secs = 200;
         s2.save_slot(&dir, 1).unwrap();
@@ -718,6 +728,8 @@ mod tests {
         assert_eq!(loaded.learned_skills, vec!["eviscerate:2"]);
         assert_eq!(loaded.hotbar[0], "eviscerate");
         assert_eq!(loaded.pet_transform, "5:perm");
+        assert_eq!(loaded.pet_stance, 1);
+        assert_eq!(loaded.fish_buff, "12:145.5");
         assert_eq!(loaded.active_map, "2:1");
         let all = SaveData::list_slots(&dir);
         assert_eq!(all.len(), 2);

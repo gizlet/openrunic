@@ -122,6 +122,22 @@ pub enum PetStance {
 }
 
 impl PetStance {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Defensive,
+            2 => Self::Passive,
+            _ => Self::Aggressive,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Aggressive => 0,
+            Self::Defensive => 1,
+            Self::Passive => 2,
+        }
+    }
+
     pub fn next(self) -> Self {
         match self {
             Self::Aggressive => Self::Defensive,
@@ -138,6 +154,166 @@ impl PetStance {
             (Self::Aggressive, true) => "主动攻击",
             (Self::Defensive, true) => "防御护主",
             (Self::Passive, true) => "被动跟随",
+        }
+    }
+}
+
+/// Monster AI behavior role parsed from `MEDIA/UNITS/MONSTERS/**/*.DAT` (`0x06BB6E44` / description hints).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MonsterAiRole {
+    #[default]
+    Melee,
+    RangedCaster,
+    Charger,
+    Bomber,
+    Shielded,
+    Summoner,
+    Assassin,
+    Healer,
+}
+
+impl MonsterAiRole {
+    pub fn infer(ai_tag: &str, name_or_mesh: &str, desc: &str) -> Self {
+        let combined = format!(
+            "{} {} {}",
+            ai_tag.to_ascii_lowercase(),
+            name_or_mesh.to_ascii_lowercase(),
+            desc.to_ascii_lowercase()
+        );
+        if combined.contains("rangedcaster")
+            || combined.contains("caster")
+            || combined.contains("mage")
+            || combined.contains("archer")
+            || combined.contains("spitter")
+        {
+            Self::RangedCaster
+        } else if combined.contains("summon")
+            || combined.contains("necromancer")
+            || combined.contains("raises undead")
+        {
+            Self::Summoner
+        } else if combined.contains("assassin")
+            || combined.contains("shadow")
+            || combined.contains("stalker")
+            || combined.contains("blink")
+        {
+            Self::Assassin
+        } else if combined.contains("bomber")
+            || combined.contains("explod")
+            || combined.contains("volatile")
+            || combined.contains("blightslug")
+        {
+            Self::Bomber
+        } else if combined.contains("shield")
+            || combined.contains("armored")
+            || combined.contains("crab")
+            || combined.contains("guardian")
+        {
+            Self::Shielded
+        } else if combined.contains("healer") || combined.contains("shaman") {
+            Self::Healer
+        } else if combined.contains("charger")
+            || combined.contains("brute")
+            || combined.contains("ram")
+            || combined.contains("basilisk")
+            || combined.contains("dash")
+        {
+            Self::Charger
+        } else {
+            Self::Melee
+        }
+    }
+}
+
+/// Random Champion / Elite monster combat affix (authentic Torchlight II champion abilities).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EliteAffix {
+    Frostbound,
+    Molten,
+    Vampiric,
+    Reflective,
+    Teleporter,
+    Hasted,
+}
+
+impl EliteAffix {
+    pub fn from_seed(seed: u64) -> Self {
+        match seed % 6 {
+            0 => Self::Frostbound,
+            1 => Self::Molten,
+            2 => Self::Vampiric,
+            3 => Self::Reflective,
+            4 => Self::Teleporter,
+            _ => Self::Hasted,
+        }
+    }
+
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::Frostbound, false) => "Frostbound",
+            (Self::Molten, false) => "Molten",
+            (Self::Vampiric, false) => "Vampiric",
+            (Self::Reflective, false) => "Reflective",
+            (Self::Teleporter, false) => "Teleporter",
+            (Self::Hasted, false) => "Hasted",
+            (Self::Frostbound, true) => "冰封",
+            (Self::Molten, true) => "熔火",
+            (Self::Vampiric, true) => "吸血",
+            (Self::Reflective, true) => "反伤",
+            (Self::Teleporter, true) => "瞬移",
+            (Self::Hasted, true) => "狂速",
+        }
+    }
+}
+
+/// Authentic Torchlight II multi-phase Boss archetypes across Acts 1–4 & Endgame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BossProfile {
+    #[default]
+    Generic,
+    GeneralGrell,
+    CorruptedRegent,
+    WellspringGuardian,
+    Manticore,
+    ManaGuardian,
+    SiegeArtificer,
+    EmberColossus,
+    DarkAlchemist,
+    Netherlord,
+    Tarroch,
+    WraithKing,
+    ClockworkGolem,
+}
+
+impl BossProfile {
+    pub fn from_name(name: &str) -> Self {
+        let lc = name.to_ascii_lowercase();
+        if lc.contains("netherlord") || lc.contains("netherim") {
+            Self::Netherlord
+        } else if lc.contains("alchemist") {
+            Self::DarkAlchemist
+        } else if lc.contains("colossus") || lc.contains("warforge") {
+            Self::EmberColossus
+        } else if lc.contains("artificer") || lc.contains("siege") {
+            Self::SiegeArtificer
+        } else if lc.contains("mana") || lc.contains("genie") || lc.contains("djinni") {
+            Self::ManaGuardian
+        } else if lc.contains("manticore") {
+            Self::Manticore
+        } else if lc.contains("wellspring") || lc.contains("water") || lc.contains("guardian") {
+            Self::WellspringGuardian
+        } else if lc.contains("regent") || lc.contains("crow") {
+            Self::CorruptedRegent
+        } else if lc.contains("grell") {
+            Self::GeneralGrell
+        } else if lc.contains("tarroch") {
+            Self::Tarroch
+        } else if lc.contains("wraith") || lc.contains("lich") || lc.contains("crypt") {
+            Self::WraithKing
+        } else if lc.contains("clockwork") || lc.contains("automaton") || lc.contains("golem") {
+            Self::ClockworkGolem
+        } else {
+            Self::Generic
         }
     }
 }
@@ -387,11 +563,27 @@ pub struct Entity {
     pub ai_stuck_timer: f32,
     pub ai_strafe_sign: f32,
     pub tier: MonsterTier,
-    /// Boss phase (`0` = normal, `1` = enraged below 50% HP).
+    /// Specialized monster AI role (`RangedCaster`, `Charger`, `Bomber`, `Shielded`, `Summoner`, `Assassin`, `Healer`).
+    pub ai_role: MonsterAiRole,
+    /// Optional Champion/Elite random combat affix.
+    pub elite_affix: Option<EliteAffix>,
+    /// Multi-phase Boss combat profile (for `MonsterTier::Boss`).
+    pub boss_profile: BossProfile,
+    /// Rotation step counter for multi-skill Boss combat scripts.
+    pub boss_skill_step: u8,
+    /// Physical armor & 4-element armor `[fire, ice, electric, poison]` (parsed from `monsters/*.dat`).
+    pub phys_armor: f32,
+    pub elem_armor: [f32; 4],
+    /// Temporary armor shred applied by Berserker Shred Armor / Howl / Sundering (`0.0..=0.65`).
+    pub armor_shred_pct: f32,
+    pub armor_shred_timer: f32,
+    /// Boss phase (`0` = normal, `1` = enraged < 65% HP, `2` = final phase < 30% HP).
     pub boss_phase: u8,
     /// Tracks whether a boss has already triggered its Phase-2 add summon.
     pub boss_summoned: bool,
     pub ai_skill_cooldown: f32,
+    /// True when a player combat summon fires ranged projectiles (Gun Bot, Astral Ally).
+    pub summon_is_ranged: bool,
     pub buffs: Vec<ActiveBuff>,
     pub mesh_key: String,
     pub skeleton_key: Option<String>,
@@ -459,9 +651,18 @@ impl Entity {
             ai_stuck_timer: 0.0,
             ai_strafe_sign: 1.0,
             tier: MonsterTier::Normal,
+            ai_role: MonsterAiRole::Melee,
+            elite_affix: None,
+            boss_profile: BossProfile::Generic,
+            boss_skill_step: 0,
+            phys_armor: 0.0,
+            elem_armor: [0.0; 4],
+            armor_shred_pct: 0.0,
+            armor_shred_timer: 0.0,
             boss_phase: 0,
             boss_summoned: false,
             ai_skill_cooldown: 2.5,
+            summon_is_ranged: false,
             buffs: Vec::new(),
             mesh_key: String::new(),
             skeleton_key: None,

@@ -28,20 +28,23 @@ use openrunic_formats::particle::ParticleEmitterDef;
 pub use camera::ArpgCamera;
 pub use collision::CollisionWorld;
 pub use entity::{
-    wardrobe_slot, AnimController, BoneAttachment, Entity, EntityKind, EntityState, Faction,
-    ModularPart, PetStance, PetState, PetTransform, WeaponAnimStyle,
+    wardrobe_slot, AnimController, BoneAttachment, BossProfile, EliteAffix, Entity, EntityKind,
+    EntityState, Faction, ModularPart, MonsterAiRole, PetStance, PetState, PetTransform,
+    WeaponAnimStyle,
 };
 pub use fog::FogOfWar;
 pub use gameplay::{InteractTarget, SimEvent, SimInput};
 pub use items::{
-    fish_form_info, pick_loot_slot_tag, roll_caught_fish, roll_gamble_item, roll_loot_item,
-    roll_random_affix, roll_spell_scroll, set_display_and_bonuses, spell_scroll_info,
-    upgrade_gem_tier, DerivedStats, EquipSlot, GroundLoot, ItemInstance, ItemKind, PlayerInventory,
-    Rarity, RolledAffix, StatKind, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
+    fish_form_info, fish_is_stat_boost, pick_loot_slot_tag, roll_caught_fish, roll_gamble_item,
+    roll_loot_item, roll_random_affix, roll_specialized_affix, roll_spell_scroll,
+    set_display_and_bonuses, spell_scroll_info, upgrade_gem_tier, DerivedStats, EnchantFocus,
+    EquipSlot, GroundLoot, ItemInstance, ItemKind, PlayerInventory, ProcKind, Rarity,
+    RegisteredSet, RegisteredSetTier, RolledAffix, SetRegistry, StatKind, ALL_EQUIP_SLOTS,
+    FISH_RETURN_FORM_ID, MAX_BAG_SLOTS,
 };
 pub use logic::{
-    Affix, DestructibleProp, LogicGroup, LogicOp, LogicRuntime, LogicWire, SkillEvent, Timeline,
-    TriggerBox, WorldTrap,
+    Affix, DestructibleProp, LockedDoor, LogicGroup, LogicOp, LogicRuntime, LogicWire, SkillEvent,
+    SurvivalObjective, Timeline, TriggerBox, WaveRoom, WorldTrap,
 };
 pub use particles::{Particle, ParticleEmitter, ParticleSystem};
 pub use quest::{QuestLog, QuestObjective, QuestState, TutorialTip};
@@ -84,6 +87,39 @@ pub struct Projectile {
     pub debuff: Option<(BuffKind, f32, f32)>,
     pub color: [f32; 4],
     pub hit_ids: Vec<u32>,
+    /// Damage element (tested against target's elemental armor table).
+    pub element: Element,
+    /// Remaining ricochet / chain bounces (for Glaive Throw, Ricochet, Chain Lightning).
+    pub bounces: u8,
+    /// When true, gently steers toward the nearest unhit hostile enemy (Prismatic Bolt, Wolfpack).
+    pub homing: bool,
+    /// When > 0.0, reverses direction back toward owner once `lifetime <= boomerang_return_at`.
+    pub boomerang_return_at: f32,
+}
+
+impl Default for Projectile {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            owner: 0,
+            faction: Faction::Player,
+            pos: Vec3::ZERO,
+            vel: Vec3::Z * 14.0,
+            radius: 0.35,
+            damage: 10.0,
+            knockback: 2.0,
+            lifetime: 1.0,
+            piercing: false,
+            aoe_radius: 0.0,
+            debuff: None,
+            color: [1.0, 0.85, 0.4, 1.0],
+            hit_ids: Vec::new(),
+            element: Element::Physical,
+            bounces: 0,
+            homing: false,
+            boomerang_return_at: 0.0,
+        }
+    }
 }
 
 /// World-space floating combat/reward text projected onto the HUD each frame.
@@ -316,10 +352,16 @@ pub struct GameWorld {
     pub profile: PlayerProfile,
     pub inventory: PlayerInventory,
     pub derived: DerivedStats,
+    /// Hydrated catalog of all 88 Torchlight II Item Sets (`MEDIA/SETS/*.DAT`) + built-ins.
+    pub sets: SetRegistry,
     pub skills: SkillBook,
     pub quests: QuestLog,
     pub pet_sell_gold: u32,
     pub pet_sell_count: u32,
+    /// Specialty stat-boost fish active buff `(form_id 12..=15, remaining_secs)`.
+    pub fish_buff: Option<(u8, f32)>,
+    /// Re-entrancy guard preventing trigger proc effects from recursively triggering themselves.
+    pub in_proc: bool,
     /// Active Mapworks dungeon scroll modifiers when running a purchased endgame map.
     pub active_map: Option<ActiveMapModifier>,
     pub showcase_mode: bool,
@@ -367,10 +409,13 @@ impl GameWorld {
             profile: PlayerProfile::default(),
             inventory: PlayerInventory::default(),
             derived: DerivedStats::default(),
+            sets: SetRegistry::default(),
             skills: SkillBook::default(),
             quests: QuestLog::default(),
             pet_sell_gold: 0,
             pet_sell_count: 0,
+            fish_buff: None,
+            in_proc: false,
             active_map: None,
             showcase_mode: false,
             time: 0.0,
@@ -444,7 +489,7 @@ impl GameWorld {
         base_spd: f32,
     ) {
         let lv_bonus = self.profile.level.saturating_sub(1) as f32;
-        let mut d = self.inventory.compute_stats(
+        let mut d = self.inventory.compute_stats_with_sets(
             self.profile.strength,
             self.profile.dexterity,
             self.profile.focus,
@@ -453,6 +498,7 @@ impl GameWorld {
             base_mp + lv_bonus * 6.0,
             base_dmg + lv_bonus * 2.5,
             base_spd,
+            &self.sets,
         );
         let pb = self.skills.all_passive_bonuses();
         d.min_dmg *= 1.0 + pb.dmg_pct;
@@ -554,10 +600,15 @@ impl GameWorld {
         self.entities.iter_mut().find(|e| e.id == pid)
     }
 
-    /// Live hero critical chance including dynamic Outlander Charge scaling.
+    /// Live hero critical chance including dynamic Outlander Charge & specialty fish buffs.
     pub fn effective_crit_chance(&self) -> f32 {
         let (_, out_crit, _) = self.skills.outlander_charge_bonuses();
-        (self.derived.crit_chance + out_crit).clamp(5.0, 80.0)
+        let fish_crit = if matches!(self.fish_buff, Some((12, rem)) if rem > 0.0) {
+            25.0
+        } else {
+            0.0
+        };
+        (self.derived.crit_chance + out_crit + fish_crit).clamp(5.0, 90.0)
     }
 
     /// Live hero dodge chance including dynamic Outlander Charge scaling.
@@ -566,9 +617,34 @@ impl GameWorld {
         (self.derived.dodge_chance + out_dodge).clamp(0.0, 75.0)
     }
 
-    /// Live hero movement & attack speed bonus fraction from dynamic Outlander Charge scaling.
+    /// Live hero movement & attack speed bonus fraction from dynamic Outlander Charge & Frenzy Bass.
     pub fn effective_charge_speed_bonus(&self) -> f32 {
-        self.skills.outlander_charge_bonuses().0
+        let fish_spd = if matches!(self.fish_buff, Some((15, rem)) if rem > 0.0) {
+            0.25
+        } else {
+            0.0
+        };
+        self.skills.outlander_charge_bonuses().0 + fish_spd
+    }
+
+    /// Live hero armor including Ironscale Carp specialty fish blessing (`+35%`).
+    pub fn effective_player_armor(&self) -> f32 {
+        let fish_mult = if matches!(self.fish_buff, Some((13, rem)) if rem > 0.0) {
+            1.35
+        } else {
+            1.0
+        };
+        self.derived.armor * fish_mult
+    }
+
+    /// Live hero gold find percentage including Golden Koi specialty fish blessing (`+45%`).
+    pub fn effective_gold_find(&self) -> f32 {
+        let fish_gf = if matches!(self.fish_buff, Some((14, rem)) if rem > 0.0) {
+            45.0
+        } else {
+            0.0
+        };
+        self.derived.gold_find + fish_gf
     }
 
     /// Advance world simulation by `dt` seconds and return discrete simulation events.

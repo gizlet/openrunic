@@ -43,9 +43,9 @@ use openrunic_world::entity::{EntityKind, EntityState, Faction, PetState};
 use openrunic_world::gameplay::{SimEvent, SimInput};
 use openrunic_world::quest::{TUT_COMBAT, TUT_INTERACT, TUT_MENU, TUT_MOVE};
 use openrunic_world::{
-    pick_loot_slot_tag, roll_gamble_item, roll_loot_item, roll_random_affix, upgrade_gem_tier,
-    GameWorld, ItemInstance, ItemKind, MonsterTier, PlayerInventory, PlayerProfile, Rarity,
-    SkillBook, TownPortal, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
+    pick_loot_slot_tag, roll_gamble_item, roll_loot_item, upgrade_gem_tier, GameWorld,
+    ItemInstance, ItemKind, MonsterTier, PlayerInventory, PlayerProfile, Rarity, SkillBook,
+    TownPortal, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
 };
 
 use crate::cli::{parse_args, Command, InspectArgs, PackArgs, RunArgs, USAGE};
@@ -624,6 +624,9 @@ fn warp_to_layout(
     let prev_tp_return = world.town_portal_return.clone();
     let prev_tp_map = world.town_portal_map.clone();
     let prev_pet_transform = world.pet().and_then(|p| p.pet_transform.clone());
+    let prev_pet_stance = world.pet().map(|p| p.pet_stance).unwrap_or_default();
+    let prev_fish_buff = world.fish_buff;
+    let prev_sets = world.sets.clone();
     let prev_vitals = world
         .player()
         .map(|p| (p.hp, p.max_hp, p.mp, p.max_mp, p.damage));
@@ -666,9 +669,16 @@ fn warp_to_layout(
         next_world.inventory = prev_inventory;
         next_world.skills = prev_skills;
         next_world.quests = prev_quests;
+        next_world.sets = prev_sets;
+        next_world.fish_buff = prev_fish_buff;
         next_world.town_portal_return = prev_tp_return;
         next_world.town_portal_map = prev_tp_map;
         next_world.quests.pending_tutorial = None;
+        if let Some(pid) = next_world.pet_id {
+            if let Some(pet) = next_world.entities.iter_mut().find(|e| e.id == pid) {
+                pet.pet_stance = prev_pet_stance;
+            }
+        }
         loader::recompute_world_stats(&mut next_world);
         loader::sync_player_equipment_visuals(v, pack, &mut next_world);
         if let Some(tf) = prev_pet_transform {
@@ -781,6 +791,11 @@ fn build_save_data(world: &GameWorld) -> SaveData {
             .pet()
             .and_then(|p| p.pet_transform.as_ref())
             .map(openrunic_world::PetTransform::encode_compact)
+            .unwrap_or_default(),
+        pet_stance: world.pet().map(|p| p.pet_stance.as_u8()).unwrap_or(0),
+        fish_buff: world
+            .fish_buff
+            .map(|(fid, rem)| format!("{fid}:{rem:.1}"))
             .unwrap_or_default(),
         active_map: world
             .active_map
@@ -920,8 +935,14 @@ fn apply_save_to_world(
             pet.transform.position = Vec3::new(pr.x, pgy, pr.z);
             pet.facing_yaw = save.yaw;
             pet.sync_rotation_from_yaw();
+            pet.pet_stance = openrunic_world::PetStance::from_u8(save.pet_stance);
         }
     }
+    world.fish_buff = save.fish_buff.split_once(':').and_then(|(a, b)| {
+        let fid = a.parse::<u8>().ok()?;
+        let rem = b.parse::<f32>().ok()?;
+        (rem > 0.5 && openrunic_world::fish_is_stat_boost(fid)).then_some((fid, rem))
+    });
     world.camera.target = grounded + Vec3::new(0.0, 1.1, 0.0);
 }
 
@@ -1190,6 +1211,8 @@ enum DialogAction {
     Enchant,
     Gamble,
     Transmute,
+    GemDissolver,
+    QuestBoard,
     Respec,
     Mapworks,
     Stash,
@@ -1359,6 +1382,8 @@ fn build_dialog_options(speaker: &str, in_town: bool, zh: bool) -> Vec<(DialogAc
     let mut opts = Vec::new();
     let is_gambler = lc.contains("gambler") || lc.contains("basko");
     let is_transmuter = lc.contains("transmut") || lc.contains("stoker");
+    let is_dissolver = lc.contains("jurick") || lc.contains("dissolv");
+    let is_bounty = lc.contains("bounty") || lc.contains("vale") || lc.contains("regent");
     let is_respec = lc.contains("respec") || lc.contains("mystic");
     let is_mapworks = lc.contains("mapworks") || lc.contains("cartographer");
     let is_ench = lc.contains("enchanter") || lc.contains("borris") || lc.contains("alchemist");
@@ -1374,6 +1399,26 @@ fn build_dialog_options(speaker: &str, in_town: bool, zh: bool) -> Vec<(DialogAc
                 "地图工坊与多周目 (NG+)"
             } else {
                 "Mapworks & New Game+"
+            }
+            .into(),
+        ));
+    } else if is_bounty {
+        opts.push((
+            DialogAction::QuestBoard,
+            if zh {
+                "支线与悬赏任务板"
+            } else {
+                "Sidequest & Bounty Board"
+            }
+            .into(),
+        ));
+    } else if is_dissolver {
+        opts.push((
+            DialogAction::GemDissolver,
+            if zh {
+                "宝石拆解（朱里克）"
+            } else {
+                "Dissolve / Salvage Gems"
             }
             .into(),
         ));
@@ -1476,6 +1521,7 @@ enum AppScreen {
         from_pause: bool,
     },
     ZoneSelect {
+        tab: usize,
         cursor: usize,
         from_pause: bool,
     },
@@ -1503,6 +1549,7 @@ enum AppScreen {
         stock: Vec<ItemInstance>,
     },
     Enchant {
+        tab: usize,
         cursor: usize,
     },
     Gamble {
@@ -1510,6 +1557,14 @@ enum AppScreen {
         roll_count: u64,
     },
     Transmute {
+        cursor: usize,
+    },
+    GemDissolver {
+        tab: usize,
+        cursor: usize,
+    },
+    QuestBoard {
+        tab: usize,
         cursor: usize,
     },
     Respec {
@@ -1549,6 +1604,8 @@ impl AppScreen {
             Self::Enchant { .. } => "enchant",
             Self::Gamble { .. } => "gamble",
             Self::Transmute { .. } => "transmute",
+            Self::GemDissolver { .. } => "gemdissolver",
+            Self::QuestBoard { .. } => "questboard",
             Self::Respec { .. } => "respec",
             Self::Mapworks { .. } => "mapworks",
             Self::SharedStash { .. } => "stash",
@@ -1628,6 +1685,8 @@ fn npc_greeting(speaker: &str, zh: bool) -> String {
             "来试试手气吧，旅人！盒子里兴许藏着暗金神兵！"
         } else if lower.contains("transmut") || lower.contains("stoker") {
             "三颗宝石融为更强灰烬，三件装备重铸极品神装！"
+        } else if lower.contains("jurick") || lower.contains("dissolv") {
+            "想要拆出镶嵌的灰烬宝石，还是清除旧宝石保留装备？交给我朱里克！"
         } else if lower.contains("respec") || lower.contains("mystic") {
             "想要另辟蹊径？我可以帮你洗去旧技，重塑天赋！"
         } else if lower.contains("enchanter") || lower.contains("syl") || lower.contains("alchemist") {
@@ -1824,7 +1883,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             cursor: 0,
             from_pause: false,
         },
-        Some("zones" | "zone") => AppScreen::ZoneSelect {
+        Some("zones" | "zone" | "atlas") => AppScreen::ZoneSelect {
+            tab: 0,
             cursor: 0,
             from_pause: false,
         },
@@ -1852,12 +1912,16 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             cursor: 0,
             stock: Vec::new(),
         },
-        Some("enchant") => AppScreen::Enchant { cursor: 0 },
+        Some("enchant") => AppScreen::Enchant { tab: 0, cursor: 0 },
         Some("gamble") => AppScreen::Gamble {
             cursor: 0,
             roll_count: 0,
         },
         Some("transmute") => AppScreen::Transmute { cursor: 0 },
+        Some("gemdissolver" | "jurick" | "dissolver") => {
+            AppScreen::GemDissolver { tab: 0, cursor: 0 }
+        }
+        Some("questboard" | "quests" | "bounty") => AppScreen::QuestBoard { tab: 0, cursor: 0 },
         Some("respec") => AppScreen::Respec { cursor: 0 },
         Some("mapworks") => AppScreen::Mapworks { cursor: 0 },
         Some("stash") => AppScreen::SharedStash { tab: 0, cursor: 0 },
@@ -1910,6 +1974,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             scene_cache_dir.as_deref(),
         )?
     };
+    if let (Some(v), Some(db)) = (vfs.as_ref(), item_db.as_mut()) {
+        loader::hydrate_world_sets(v, db, &mut world);
+        loader::hydrate_all_dat_quests(v, db, &mut world);
+        loader::recompute_world_stats(&mut world);
+    }
     localize_world_profile(&mut world, &strings);
     if args.free_cam && !world.showcase_mode {
         world.camera.free_cam = true;
@@ -2041,14 +2110,31 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     );
 
     let mut input_host = InputHost::new();
-    let available_zones: Vec<(&'static str, &'static str, &'static str)> = match &vfs {
-        Some(v) => loader::QUICK_ZONES
+    let dungeon_atlas: Vec<loader::DungeonAtlasEntry> = match (&vfs, &mut item_db) {
+        (Some(v), Some(db)) => loader::build_dungeon_atlas(v, db),
+        (Some(v), None) => loader::QUICK_ZONES
             .iter()
             .copied()
             .filter(|(_, _, p)| v.exists(p))
+            .map(|(en, zn, p)| loader::DungeonAtlasEntry {
+                name_en: en.to_string(),
+                name_zh: zn.to_string(),
+                act: if en.starts_with("Endgame") {
+                    5
+                } else {
+                    loader::act_for_zone(p)
+                },
+                min_level: loader::zone_recommended_level(p, 0),
+                max_level: loader::zone_recommended_level(p, 0) + 3,
+                layout_path: p.to_string(),
+                floors: vec![p.to_string()],
+                is_town: loader::zone_is_town(p),
+                is_boss: en.contains("Boss"),
+            })
             .collect(),
-        None => Vec::new(),
+        _ => Vec::new(),
     };
+    loader::attach_multifloor_portal(&mut world, &dungeon_atlas);
 
     let mut toast: Option<(String, f32)> = None;
     let mut prev_stick_dir: (i8, i8) = (0, 0);
@@ -2568,7 +2654,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 },
             ));
         }
-        if !available_zones.is_empty() {
+        if !dungeon_atlas.is_empty() {
             pause_actions.push((
                 PauseAction::Mapworks,
                 if zh {
@@ -3113,18 +3199,31 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     });
                 }
             }
-            AppScreen::ZoneSelect { cursor, from_pause } => {
-                let n = available_zones.len();
-                if n == 0 {
-                    next_screen = Some(if *from_pause {
-                        AppScreen::Paused {
-                            cursor: 0,
-                            show_controls: false,
-                        }
-                    } else {
-                        AppScreen::MainMenu { cursor: 0 }
-                    });
-                } else {
+            AppScreen::ZoneSelect {
+                tab,
+                cursor,
+                from_pause,
+            } => {
+                if nav.tab_l || nav.left {
+                    *tab = (*tab + 4) % 5;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.tab_r || nav.right {
+                    *tab = (*tab + 1) % 5;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                let target_act = (*tab + 1) as u8;
+                let filtered: Vec<&loader::DungeonAtlasEntry> = dungeon_atlas
+                    .iter()
+                    .filter(|e| e.act == target_act)
+                    .collect();
+                let n = filtered.len();
+                if n > 0 {
+                    if *cursor >= n {
+                        *cursor = n - 1;
+                    }
                     if nav.up {
                         *cursor = (*cursor + n - 1) % n;
                         play_click(&mut audio, vfs.as_ref());
@@ -3135,11 +3234,15 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                     if nav.confirm {
                         play_click(&mut audio, vfs.as_ref());
-                        let (_, _, zpath) = available_zones[*cursor];
-                        let lp = zpath.to_string();
+                        let entry = filtered[*cursor];
+                        let lp = entry.layout_path.clone();
                         tip_counter += 1;
                         next_screen = Some(AppScreen::Loading {
-                            zone_title: loader::zone_display_name(&lp, zh),
+                            zone_title: if zh {
+                                entry.name_zh.clone()
+                            } else {
+                                entry.name_en.clone()
+                            },
                             art_idx: loading_art_for(&lp),
                             bgm: Some(default_bgm_for_layout(&lp)),
                             layout: lp,
@@ -3149,17 +3252,18 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             is_new_game: false,
                             frames_shown: 0,
                         });
-                    } else if nav.cancel {
-                        play_click(&mut audio, vfs.as_ref());
-                        next_screen = Some(if *from_pause {
-                            AppScreen::Paused {
-                                cursor: 0,
-                                show_controls: false,
-                            }
-                        } else {
-                            AppScreen::MainMenu { cursor: 0 }
-                        });
                     }
+                }
+                if nav.cancel {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(if *from_pause {
+                        AppScreen::Paused {
+                            cursor: 0,
+                            show_controls: false,
+                        }
+                    } else {
+                        AppScreen::MainMenu { cursor: 0 }
+                    });
                 }
             }
             AppScreen::Paused {
@@ -3338,7 +3442,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 next_screen = Some(AppScreen::Mapworks { cursor: 0 });
                             }
                             PauseAction::Zones => {
+                                let act_tab = loader::act_for_zone(&world.scene.source_path)
+                                    .saturating_sub(1)
+                                    .min(4) as usize;
                                 next_screen = Some(AppScreen::ZoneSelect {
+                                    tab: act_tab,
                                     cursor: 0,
                                     from_pause: true,
                                 });
@@ -3434,21 +3542,35 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                         r.evict_entity(g, pet_id);
                                     }
                                     world.inventory.bag.remove(sel_idx);
+                                    loader::recompute_world_stats(&mut world);
                                     play_click(&mut audio, vfs.as_ref());
                                     toast = Some((
-                                        if zh {
+                                        if form_id == openrunic_world::FISH_RETURN_FORM_ID {
+                                            if zh {
+                                                "宠物吃下归元犬鱼，恢复了原本形态！".into()
+                                            } else {
+                                                "Pet ate Dogfish and reverted to its original form!"
+                                                    .into()
+                                            }
+                                        } else if openrunic_world::fish_is_stat_boost(form_id) {
+                                            if zh {
+                                                format!("食用秘鱼获得增益：【{cn}】（180秒）！")
+                                            } else {
+                                                format!("Fish Buff active: {en} (180s)!")
+                                            }
+                                        } else if zh {
                                             format!(
                                                 "宠物吃下鱼获，变身为【{cn}】{}！",
                                                 if permanent {
                                                     "（永久）"
                                                 } else {
-                                                    "（120秒）"
+                                                    "（180秒）"
                                                 }
                                             )
                                         } else {
                                             format!(
                                                 "Pet transformed into {en}{}!",
-                                                if permanent { " (Permanent)" } else { " (120s)" }
+                                                if permanent { " (Permanent)" } else { " (180s)" }
                                             )
                                         },
                                         2.6,
@@ -3614,6 +3736,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             if let Some(ppos) = world.player().map(|p| p.transform.position) {
                                 world.town_portal_return =
                                     Some((world.scene.source_path.clone(), ppos));
+                                world.town_portal_map = world.active_map.clone();
                             }
                         }
                         world.inventory.tp_scrolls -= 1;
@@ -3830,12 +3953,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             cursor: 0,
                             stock: generate_shop_stock(&mut world, &mut item_db, vfs.as_ref()),
                         },
-                        DialogAction::Enchant => AppScreen::Enchant { cursor: 0 },
+                        DialogAction::Enchant => AppScreen::Enchant { tab: 0, cursor: 0 },
                         DialogAction::Gamble => AppScreen::Gamble {
                             cursor: 0,
                             roll_count: 0,
                         },
                         DialogAction::Transmute => AppScreen::Transmute { cursor: 0 },
+                        DialogAction::GemDissolver => AppScreen::GemDissolver { tab: 0, cursor: 0 },
+                        DialogAction::QuestBoard => AppScreen::QuestBoard { tab: 0, cursor: 0 },
                         DialogAction::Respec => AppScreen::Respec { cursor: 0 },
                         DialogAction::Mapworks => AppScreen::Mapworks { cursor: 0 },
                         DialogAction::Stash => AppScreen::SharedStash { tab: 0, cursor: 0 },
@@ -3990,7 +4115,23 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     next_screen = Some(AppScreen::Playing);
                 }
             }
-            AppScreen::Enchant { cursor } => {
+            AppScreen::Enchant { tab, cursor } => {
+                if nav.tab_l || nav.left {
+                    *tab = (*tab + 3) % 4;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.tab_r || nav.right {
+                    *tab = (*tab + 1) % 4;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                let focus = match *tab {
+                    1 => openrunic_world::EnchantFocus::Attribute,
+                    2 => openrunic_world::EnchantFocus::Elemental,
+                    3 => openrunic_world::EnchantFocus::Socket,
+                    _ => openrunic_world::EnchantFocus::Standard,
+                };
                 // Collect `(is_equipped, index)` of enchantable identified equipment items.
                 let mut targets: Vec<(bool, usize)> = Vec::new();
                 for (i, slot) in world.inventory.equipped.iter().enumerate() {
@@ -4019,57 +4160,121 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                     if nav.confirm {
                         let (is_eq, idx) = targets[*cursor];
-                        let it_ref = if is_eq {
-                            world.inventory.equipped[idx].as_mut()
-                        } else {
-                            world.inventory.bag.get_mut(idx)
-                        };
-                        if let Some(it) = it_ref {
-                            if it.enchants >= 3 {
-                                toast = Some((
-                                    if zh {
-                                        "已达最大附魔次数 (3/3)".into()
-                                    } else {
-                                        "Max enchants reached (3/3)".into()
-                                    },
-                                    1.8,
-                                ));
+                        if focus == openrunic_world::EnchantFocus::Socket {
+                            let cur_info = if is_eq {
+                                world.inventory.equipped[idx]
+                                    .as_ref()
+                                    .map(|it| (it.name.clone(), it.sockets, it.level))
                             } else {
-                                let cost = enchant_cost(it);
-                                if world.profile.gold < cost {
+                                world
+                                    .inventory
+                                    .bag
+                                    .get(idx)
+                                    .map(|it| (it.name.clone(), it.sockets, it.level))
+                            };
+                            if let Some((nm, sockets, lv)) = cur_info {
+                                let cost = 180 + lv * 25;
+                                if sockets >= 2 {
                                     toast = Some((
                                         if zh {
-                                            "金币不足".into()
+                                            "已达打孔上限 (2孔)".into()
                                         } else {
-                                            "Not enough gold".into()
+                                            "Max sockets reached (2)".into()
+                                        },
+                                        1.8,
+                                    ));
+                                } else if world.profile.gold < cost {
+                                    toast = Some((
+                                        if zh {
+                                            format!("金币不足（需要 {cost}G）")
+                                        } else {
+                                            format!("Need {cost}G to add socket")
+                                        },
+                                        1.8,
+                                    ));
+                                } else if world.inventory.add_socket_to_item(is_eq, idx).is_ok() {
+                                    world.profile.gold -= cost;
+                                    play_click(&mut audio, vfs.as_ref());
+                                    toast = Some((
+                                        if zh {
+                                            format!("打孔成功：{nm}（现 {} 孔）", sockets + 1)
+                                        } else {
+                                            format!("Socketed {nm} ({} sockets)", sockets + 1)
+                                        },
+                                        2.2,
+                                    ));
+                                }
+                            }
+                        } else {
+                            let it_ref = if is_eq {
+                                world.inventory.equipped[idx].as_mut()
+                            } else {
+                                world.inventory.bag.get_mut(idx)
+                            };
+                            if let Some(it) = it_ref {
+                                if it.enchants >= 3 {
+                                    toast = Some((
+                                        if zh {
+                                            "已达最大附魔次数 (3/3)".into()
+                                        } else {
+                                            "Max enchants reached (3/3)".into()
                                         },
                                         1.8,
                                     ));
                                 } else {
-                                    world.profile.gold -= cost;
-                                    let seed = world.profile.world_seed
-                                        ^ it.uid.wrapping_mul(0x9e37_79b9)
-                                        ^ ((it.enchants as u64 + 1) * 1337);
-                                    let (_, aff, _) =
-                                        roll_random_affix(it.level.max(world.profile.level), seed);
-                                    let bonus_str = aff.stat.format_bonus(aff.value, zh);
-                                    it.affixes.push(aff);
-                                    it.enchants += 1;
-                                    if it.rarity == Rarity::Normal {
-                                        it.rarity = Rarity::Magic;
+                                    let cost = enchant_cost(it)
+                                        + match focus {
+                                            openrunic_world::EnchantFocus::Standard => 0,
+                                            openrunic_world::EnchantFocus::Attribute => 35,
+                                            _ => 55,
+                                        };
+                                    if world.profile.gold < cost {
+                                        toast = Some((
+                                            if zh {
+                                                "金币不足".into()
+                                            } else {
+                                                "Not enough gold".into()
+                                            },
+                                            1.8,
+                                        ));
+                                    } else {
+                                        world.profile.gold -= cost;
+                                        let seed = world.profile.world_seed
+                                            ^ it.uid.wrapping_mul(0x9e37_79b9)
+                                            ^ ((it.enchants as u64 + 1) * 1337)
+                                            ^ (*tab as u64 * 0x517c_c1b7);
+                                        let (aff, maybe_proc) =
+                                            openrunic_world::roll_specialized_affix(
+                                                it.level.max(world.profile.level),
+                                                seed,
+                                                focus,
+                                            );
+                                        let bonus_str = aff.stat.format_bonus(aff.value, zh);
+                                        it.affixes.push(aff);
+                                        it.enchants += 1;
+                                        let mut proc_note = String::new();
+                                        if let Some(pk) = maybe_proc {
+                                            if it.proc_kind.is_none() {
+                                                it.proc_kind = Some(pk);
+                                                proc_note = format!(" + ★{}", pk.label(zh));
+                                            }
+                                        }
+                                        if it.rarity == Rarity::Normal {
+                                            it.rarity = Rarity::Magic;
+                                        }
+                                        it.value = it.value.saturating_add(cost / 2);
+                                        let nm = it.name.clone();
+                                        loader::recompute_world_stats(&mut world);
+                                        play_click(&mut audio, vfs.as_ref());
+                                        toast = Some((
+                                            if zh {
+                                                format!("附魔成功：{nm} ({bonus_str}{proc_note})")
+                                            } else {
+                                                format!("Enchanted {nm} ({bonus_str}{proc_note})")
+                                            },
+                                            2.4,
+                                        ));
                                     }
-                                    it.value = it.value.saturating_add(cost / 2);
-                                    let nm = it.name.clone();
-                                    loader::recompute_world_stats(&mut world);
-                                    play_click(&mut audio, vfs.as_ref());
-                                    toast = Some((
-                                        if zh {
-                                            format!("附魔成功：{nm} ({bonus_str})")
-                                        } else {
-                                            format!("Enchanted {nm} ({bonus_str})")
-                                        },
-                                        2.2,
-                                    ));
                                 }
                             }
                         }
@@ -4558,6 +4763,15 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 frames_shown: 0,
                             });
                         }
+                    } else if !world.quests.campaign_complete() {
+                        toast = Some((
+                            if zh {
+                                "请先通关第四章（击败冥王）再开启下周目 NG+！".into()
+                            } else {
+                                "Defeat the Netherlord in Act 4 to unlock New Game+!".into()
+                            },
+                            2.6,
+                        ));
                     } else if world.profile.ng_plus >= 5 {
                         toast = Some((
                             if zh {
@@ -4609,15 +4823,185 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     next_screen = Some(AppScreen::Playing);
                 }
             }
-            AppScreen::SharedStash { tab, cursor } => {
+            AppScreen::GemDissolver { tab, cursor } => {
                 if nav.tab_l || nav.tab_r || nav.left || nav.right {
                     *tab = (*tab + 1) % 2;
                     *cursor = 0;
                     play_click(&mut audio, vfs.as_ref());
                 }
+                // Collect `(is_equipped, index)` of items that currently have >= 1 socketed gem.
+                let mut targets: Vec<(bool, usize)> = Vec::new();
+                if *tab == 1 {
+                    for (i, slot) in world.inventory.equipped.iter().enumerate() {
+                        if slot.as_ref().is_some_and(|it| !it.socketed_gems.is_empty()) {
+                            targets.push((true, i));
+                        }
+                    }
+                }
+                for (i, it) in world.inventory.bag.iter().enumerate() {
+                    if !it.socketed_gems.is_empty() {
+                        targets.push((false, i));
+                    }
+                }
+                if !targets.is_empty() {
+                    if *cursor >= targets.len() {
+                        *cursor = targets.len() - 1;
+                    }
+                    if nav.up {
+                        *cursor = (*cursor + targets.len() - 1) % targets.len();
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.down {
+                        *cursor = (*cursor + 1) % targets.len();
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.confirm {
+                        let (is_eq, idx) = targets[*cursor];
+                        let lv = if is_eq {
+                            world.inventory.equipped[idx]
+                                .as_ref()
+                                .map(|it| it.level)
+                                .unwrap_or(1)
+                        } else {
+                            world.inventory.bag[idx].level
+                        };
+                        let cost = if *tab == 0 {
+                            60 + lv * 15
+                        } else {
+                            40 + lv * 10
+                        };
+                        if world.profile.gold < cost {
+                            toast = Some((
+                                if zh {
+                                    format!("金币不足（需要 {cost}G）")
+                                } else {
+                                    format!("Need {cost}G")
+                                },
+                                1.8,
+                            ));
+                        } else if *tab == 0 {
+                            match world.inventory.salvage_gems_from_item(false, idx) {
+                                Ok((_, n)) => {
+                                    world.profile.gold -= cost;
+                                    play_click(&mut audio, vfs.as_ref());
+                                    toast = Some((
+                                        if zh {
+                                            format!(
+                                                "拆解成功！已取回 {n} 颗灰烬宝石（原装备已销毁）"
+                                            )
+                                        } else {
+                                            format!("Salvaged {n} gem(s)! (Item destroyed)")
+                                        },
+                                        2.4,
+                                    ));
+                                }
+                                Err(msg) => {
+                                    toast = Some((msg.to_string(), 2.0));
+                                }
+                            }
+                        } else {
+                            match world.inventory.destroy_gems_in_item(is_eq, idx) {
+                                Ok((_, removed)) => {
+                                    world.profile.gold -= cost;
+                                    loader::recompute_world_stats(&mut world);
+                                    play_click(&mut audio, vfs.as_ref());
+                                    toast = Some((
+                                        if zh {
+                                            format!("已清除 {removed} 颗宝石，保留原装备与空孔！")
+                                        } else {
+                                            format!(
+                                                "Destroyed {removed} gem(s) — gear & sockets kept!"
+                                            )
+                                        },
+                                        2.4,
+                                    ));
+                                }
+                                Err(msg) => {
+                                    toast = Some((msg.to_string(), 2.0));
+                                }
+                            }
+                        }
+                    }
+                }
+                if nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
+            AppScreen::QuestBoard { tab, cursor } => {
+                if nav.tab_l || nav.left {
+                    *tab = (*tab + 2) % 3;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.tab_r || nav.right {
+                    *tab = (*tab + 1) % 3;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                let cur_act = loader::act_for_zone(&world.scene.source_path);
+                let list = match *tab {
+                    0 => world.quests.available_sidequests(cur_act),
+                    1 => world.quests.available_sidequests(0),
+                    _ => world.quests.active.clone(),
+                };
+                if !list.is_empty() {
+                    if *cursor >= list.len() {
+                        *cursor = list.len() - 1;
+                    }
+                    if nav.up {
+                        *cursor = (*cursor + list.len() - 1) % list.len();
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.down {
+                        *cursor = (*cursor + 1) % list.len();
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.confirm && *tab < 2 {
+                        let q = &list[*cursor];
+                        if world.quests.active.len() >= 10 {
+                            toast = Some((
+                                if zh {
+                                    "当前追踪任务已满 (10/10)，请先完成部分任务".into()
+                                } else {
+                                    "Quest log full (10/10) — complete active quests first".into()
+                                },
+                                2.2,
+                            ));
+                        } else if world.quests.accept_sidequest(&q.id) {
+                            need_save = true;
+                            play_click(&mut audio, vfs.as_ref());
+                            let title = if zh { &q.title_zh } else { &q.title_en };
+                            toast = Some((
+                                if zh {
+                                    format!("已接取支线：{title}")
+                                } else {
+                                    format!("Accepted Quest: {title}")
+                                },
+                                2.4,
+                            ));
+                        }
+                    }
+                }
+                if nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
+            AppScreen::SharedStash { tab, cursor } => {
+                if nav.tab_l || nav.left {
+                    *tab = (*tab + 2) % 3;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.tab_r || nav.right {
+                    *tab = (*tab + 1) % 3;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
                 let mut stash_dirty = false;
                 if nav.delete {
-                    let moved = if *tab == 0 {
+                    let moved = if *tab < 2 {
                         stash.withdraw_gold(50, &mut world.profile.gold)
                     } else {
                         stash.deposit_gold(50, &mut world.profile.gold)
@@ -4626,7 +5010,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         stash_dirty = true;
                         play_click(&mut audio, vfs.as_ref());
                         toast = Some((
-                            if *tab == 0 {
+                            if *tab < 2 {
                                 if zh {
                                     format!("取出 {moved}G")
                                 } else {
@@ -4641,8 +5025,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         ));
                     }
                 }
+                let page_offset = if *tab == 1 { 40usize } else { 0usize };
                 let count = if *tab == 0 {
-                    stash.items.len()
+                    stash.items.len().min(40)
+                } else if *tab == 1 {
+                    stash.items.len().saturating_sub(40).min(40)
                 } else {
                     world.inventory.bag.len()
                 };
@@ -4659,7 +5046,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         play_click(&mut audio, vfs.as_ref());
                     }
                     if nav.confirm {
-                        if *tab == 0 {
+                        if *tab < 2 {
                             if world.inventory.bag.len() >= MAX_BAG_SLOTS {
                                 toast = Some((
                                     if zh {
@@ -4669,7 +5056,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     },
                                     1.6,
                                 ));
-                            } else if let Some(raw) = stash.withdraw_item(*cursor) {
+                            } else if let Some(raw) = stash.withdraw_item(page_offset + *cursor) {
                                 let uid = world.inventory.alloc_uid();
                                 if let Some(it) = ItemInstance::decode_compact(&raw, uid) {
                                     let nm = it.display_name(zh);
@@ -4691,9 +5078,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         } else if stash.items.len() >= SharedStash::MAX_ITEMS {
                             toast = Some((
                                 if zh {
-                                    "共享箱已满".into()
+                                    "共享箱已满 (80/80)".into()
                                 } else {
-                                    "Shared stash is full".into()
+                                    "Shared stash is full (80/80)".into()
                                 },
                                 1.6,
                             ));
@@ -4809,6 +5196,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         eprintln!("[font] reload failed: {e}");
                     }
                 }
+                if let (Some(v), Some(db)) = (vfs.as_ref(), item_db.as_mut()) {
+                    loader::hydrate_world_sets(v, db, &mut world);
+                    loader::recompute_world_stats(&mut world);
+                }
                 localize_world_profile(&mut world, &strings);
                 if let Some(ref sd) = save_dir {
                     let _ = settings.save(sd);
@@ -4829,6 +5220,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 None,
                 None,
             );
+            if let (Some(v), Some(db)) = (vfs.as_ref(), item_db.as_mut()) {
+                loader::hydrate_world_sets(v, db, &mut world);
+                loader::recompute_world_stats(&mut world);
+            }
             localize_world_profile(&mut world, &strings);
             if let (Some(r), Some(g)) = (renderer.as_mut(), gpu.as_mut()) {
                 if let Some(id) = old_p {
@@ -4954,9 +5349,18 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     world.showcase_mode = false;
                     if let Some(prof) = pending_profile {
                         world.profile = *prof;
+                        if let (Some(v), Some(db)) = (vfs.as_ref(), item_db.as_mut()) {
+                            loader::hydrate_world_sets(v, db, &mut world);
+                            loader::recompute_world_stats(&mut world);
+                        }
                         localize_world_profile(&mut world, &strings);
                     }
                 }
+                if let (Some(v), Some(db)) = (vfs.as_ref(), item_db.as_mut()) {
+                    loader::hydrate_world_sets(v, db, &mut world);
+                    loader::hydrate_all_dat_quests(v, db, &mut world);
+                }
+                loader::attach_multifloor_portal(&mut world, &dungeon_atlas);
                 if let Some(sd) = pending_save {
                     apply_save_to_world(&mut world, &sd, &strings, vfs.as_ref(), pack.as_ref());
                     toast = Some((
@@ -5028,6 +5432,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         advance_quest(&mut world, "visit_pass2", 1, zh, &mut toast);
                     } else if lower.contains("defiledcrypt") {
                         advance_quest(&mut world, "visit_crypt", 1, zh, &mut toast);
+                    } else if lower.contains("frosted") {
+                        advance_quest(&mut world, "visit_frosted", 1, zh, &mut toast);
+                    } else if lower.contains("phasebeast") || lower.contains("phase_beast") {
+                        advance_quest(&mut world, "visit_phase_beast", 1, zh, &mut toast);
+                    } else if lower.contains("tarroch") {
+                        advance_quest(&mut world, "visit_tarroch", 1, zh, &mut toast);
                     } else if lower.contains("pass3") || lower.contains("crow") {
                         advance_quest(&mut world, "visit_pass3", 1, zh, &mut toast);
                     } else if lower.contains("esthshrine") || lower.contains("wellspring") {
@@ -5163,6 +5573,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             | AppScreen::Enchant { .. }
             | AppScreen::Gamble { .. }
             | AppScreen::Transmute { .. }
+            | AppScreen::GemDissolver { .. }
+            | AppScreen::QuestBoard { .. }
             | AppScreen::Respec { .. }
             | AppScreen::Mapworks { .. }
             | AppScreen::SharedStash { .. }
@@ -5286,7 +5698,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             + (seed % 11) as u32) as f32
                             * tier_gold
                             * gold_mult
-                            * (1.0 + world.derived.gold_find * 0.01);
+                            * (1.0 + world.effective_gold_find() * 0.01);
                         world.spawn_ground_loot(
                             pos + Vec3::new(-0.35, 0.0, 0.15),
                             None,
@@ -5378,6 +5790,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             ));
                         }
                     }
+                    if tier == MonsterTier::Champion
+                        && advance_quest(&mut world, "slay_champion", 1, zh, &mut toast)
+                    {
+                        quest_autosave = true;
+                    }
                     if advance_quest(&mut world, "slay_foes", 1, zh, &mut toast) {
                         quest_autosave = true;
                     }
@@ -5422,7 +5839,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         }
                     }
                 }
-                SimEvent::SkillCast { skill_id, pos, .. } => {
+                SimEvent::SkillCast {
+                    skill_id,
+                    rank,
+                    pos,
+                    ..
+                } => {
                     let sfx_name = match world.skills.get_def(&skill_id).map(|d| d.element) {
                         Some(openrunic_world::Element::Fire) => "Fireball",
                         Some(openrunic_world::Element::Ice) => "IceCast",
@@ -5451,6 +5873,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 pack.as_ref(),
                                 &mut world,
                                 &skill_id,
+                                rank,
                                 pos,
                             );
                         }
@@ -5632,6 +6055,47 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         && !target.is_empty()
                     {
                         pending_warp = Some(target);
+                    } else if action.eq_ignore_ascii_case("PullLever") {
+                        if let Some(it) = world.scene.interactables.iter_mut().find(|x| x.id == id)
+                        {
+                            it.used = true;
+                        }
+                        let unlocked = world.logic.activate_lever(id);
+                        for (did, cid) in &unlocked {
+                            world.collision.set_dynamic_enabled(*cid, false);
+                            let mut gate_pos = None;
+                            for e in &mut world.entities {
+                                if e.layout_guid == *did {
+                                    e.hidden = true;
+                                    gate_pos = Some(e.transform.position);
+                                }
+                            }
+                            if let Some(gp) = gate_pos {
+                                world.particles.spawn_burst(
+                                    gp + Vec3::new(0.0, 1.2, 0.0),
+                                    24,
+                                    [1.0, 0.86, 0.30, 1.0],
+                                    5.4,
+                                );
+                            }
+                        }
+                        if let Some(ppos) = world.player().map(|p| p.transform.position) {
+                            world.particles.spawn_burst(
+                                ppos + Vec3::new(0.0, 1.0, 0.0),
+                                22,
+                                [1.0, 0.84, 0.28, 1.0],
+                                5.0,
+                            );
+                        }
+                        play_click(&mut audio, vfs.as_ref());
+                        toast = Some((
+                            if zh {
+                                "机关已拉动！地牢密室大门已开启！".into()
+                            } else {
+                                "Lever pulled! Dungeon vault gate unlocked!".into()
+                            },
+                            2.5,
+                        ));
                     } else if action.eq_ignore_ascii_case("Fish") {
                         let seed = world.profile.world_seed
                             ^ loot_seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -5640,6 +6104,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         let uid = world.inventory.alloc_uid();
                         let caught = if seed.is_multiple_of(4) {
                             openrunic_world::roll_spell_scroll(seed >> 3, uid)
+                        } else if let (Some(v), Some(db)) = (vfs.as_ref(), item_db.as_mut()) {
+                            loader::roll_caught_fish(v, db, seed, uid)
                         } else {
                             openrunic_world::roll_caught_fish(seed, uid)
                         };
@@ -5679,6 +6145,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             world.profile.gold += gold_amt;
                             if !world.profile.opened_props.contains(&id) {
                                 world.profile.opened_props.push(id);
+                                if advance_quest(&mut world, "open_chest", 1, zh, &mut toast) {
+                                    quest_autosave = true;
+                                }
                             }
                             let txt = if zh {
                                 format!("+{gold_amt} 金币")
@@ -5762,6 +6231,57 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         player_died_now = true;
                     }
                 }
+                // Tick Logic VM Wave Rooms and timed Survival trials independently of rendering
+                // so `--headless-sim` simulates identical encounters!
+                let living_hostiles = world
+                    .entities
+                    .iter()
+                    .filter(|e| {
+                        e.kind == EntityKind::Monster
+                            && e.faction == Faction::Hostile
+                            && e.is_alive()
+                    })
+                    .count();
+                let (wave_spawns, door_updates) =
+                    world.logic.step_wave_rooms(ppos, living_hostiles);
+                for (cid, locked) in door_updates {
+                    world.collision.set_dynamic_enabled(cid, locked);
+                    for e in &mut world.entities {
+                        if e.layout_guid == cid {
+                            e.hidden = !locked;
+                        }
+                    }
+                }
+                if !wave_spawns.is_empty() {
+                    if let Some(ref v) = vfs {
+                        let prof = world.profile.clone();
+                        for (wpos, cnt) in wave_spawns {
+                            loader::spawn_boss_adds(v, pack.as_ref(), &mut world, wpos, cnt, &prof);
+                        }
+                    }
+                    toast = Some((
+                        if zh {
+                            "竞技场新一波敌人已涌现！".into()
+                        } else {
+                            "Arena Wave incoming!".into()
+                        },
+                        2.2,
+                    ));
+                }
+                if world.logic.step_survival(dt) {
+                    let bonus_xp = 350 + world.profile.level * 45;
+                    let bonus_gold = 400 + world.profile.level * 50;
+                    world.profile.gold += bonus_gold;
+                    apply_xp_and_level_up(&mut world, bonus_xp, zh);
+                    toast = Some((
+                        if zh {
+                            format!("生存试炼完成！奖励 +{bonus_xp} XP · +{bonus_gold}G")
+                        } else {
+                            format!("Survival Trial Complete! +{bonus_xp} XP · +{bonus_gold}G")
+                        },
+                        3.2,
+                    ));
+                }
             }
         }
         if !world.logic.pending_actions.is_empty() {
@@ -5825,7 +6345,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         }
         if let Some(target) = pending_warp {
             if let Some(ref v) = vfs {
-                let resolved = if (target.ends_with(".layout") || target.ends_with(".template"))
+                let resolved = if (target.ends_with(".layout")
+                    || target.ends_with(".template")
+                    || target.ends_with(".levelset")
+                    || target.ends_with(".ruleset"))
                     && v.exists(&target)
                 {
                     Some((target.clone(), None))
@@ -5914,10 +6437,6 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             }
             let menu_refs: Vec<&str> = menu_actions.iter().map(|(_, s)| s.as_str()).collect();
             let pause_refs: Vec<&str> = pause_actions.iter().map(|(_, s)| s.as_str()).collect();
-            let zone_refs: Vec<&str> = available_zones
-                .iter()
-                .map(|(en, zh_n, _)| if zh { *zh_n } else { *en })
-                .collect();
             let class_cards: Vec<ClassCard<'_>> = loader::HERO_CLASSES
                 .iter()
                 .map(|c| ClassCard {
@@ -6033,17 +6552,150 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         }
                     }
                 }
-                AppScreen::Enchant { .. } => {
+                AppScreen::ZoneSelect { tab, .. } => {
+                    let target_act = (*tab + 1) as u8;
+                    for entry in dungeon_atlas.iter().filter(|e| e.act == target_act) {
+                        let floor_tag = if entry.floors.len() >= 2 {
+                            format!("{}F", entry.floors.len())
+                        } else if entry.is_boss {
+                            "BOSS".into()
+                        } else if entry.is_town {
+                            if zh { "主城" } else { "TOWN" }.into()
+                        } else {
+                            format!("Lv.{}", entry.min_level)
+                        };
+                        let col = if entry.is_boss {
+                            [1.0, 0.56, 0.24, 1.0]
+                        } else if entry.is_town {
+                            [0.44, 0.96, 0.62, 1.0]
+                        } else {
+                            [0.72, 0.88, 1.0, 1.0]
+                        };
+                        service_entries.push(ServiceEntry {
+                            name: if zh {
+                                entry.name_zh.clone()
+                            } else {
+                                entry.name_en.clone()
+                            },
+                            sub: format!(
+                                "Lv.{}-{} · {}",
+                                entry.min_level,
+                                entry.max_level,
+                                if entry.floors.len() >= 2 {
+                                    if zh {
+                                        format!("{} 层地牢", entry.floors.len())
+                                    } else {
+                                        format!("{}-Floor Dungeon", entry.floors.len())
+                                    }
+                                } else if entry.is_boss {
+                                    if zh {
+                                        "首领决战区域"
+                                    } else {
+                                        "Boss Encounter"
+                                    }
+                                    .to_string()
+                                } else if entry.is_town {
+                                    if zh {
+                                        "安全城镇枢纽"
+                                    } else {
+                                        "Safe Town Hub"
+                                    }
+                                    .to_string()
+                                } else if zh {
+                                    "野外 / 随机地牢".to_string()
+                                } else {
+                                    "Overworld / Dungeon".to_string()
+                                }
+                            ),
+                            price_label: floor_tag,
+                            color: col,
+                            icon: "map".into(),
+                            is_gem: false,
+                            delta: None,
+                        });
+                    }
+                }
+                AppScreen::QuestBoard { tab, .. } => {
+                    let cur_act = loader::act_for_zone(&world.scene.source_path);
+                    let list = match *tab {
+                        0 => world.quests.available_sidequests(cur_act),
+                        1 => world.quests.available_sidequests(0),
+                        _ => world.quests.active.clone(),
+                    };
+                    for q in list {
+                        let obj_str = q
+                            .objectives
+                            .first()
+                            .map(|o| {
+                                format!(
+                                    "{} ({}/{})",
+                                    if zh { &o.label_zh } else { &o.label_en },
+                                    o.current,
+                                    o.target
+                                )
+                            })
+                            .unwrap_or_default();
+                        service_entries.push(ServiceEntry {
+                            name: format!(
+                                "[A{}] {}",
+                                q.act.max(1),
+                                if zh { &q.title_zh } else { &q.title_en }
+                            ),
+                            sub: format!("{} · +{}XP", obj_str, q.reward_xp),
+                            price_label: format!("+{}G", q.reward_gold),
+                            color: if *tab == 2 {
+                                [0.46, 0.96, 0.62, 1.0]
+                            } else {
+                                [1.0, 0.84, 0.36, 1.0]
+                            },
+                            icon: "quest".into(),
+                            is_gem: false,
+                            delta: Some((
+                                if *tab == 2 {
+                                    if zh {
+                                        "进行中"
+                                    } else {
+                                        "ACTIVE"
+                                    }
+                                } else if zh {
+                                    "可接取"
+                                } else {
+                                    "ACCEPT"
+                                }
+                                .into(),
+                                true,
+                            )),
+                        });
+                    }
+                }
+                AppScreen::Enchant { tab, .. } => {
+                    let is_socket = *tab == 3;
+                    let extra_cost = match *tab {
+                        1 => 35,
+                        2 => 55,
+                        _ => 0,
+                    };
                     for &es in &ALL_EQUIP_SLOTS {
                         if let Some(it) = world.inventory.get_equipped(es) {
-                            service_entries.push(ServiceEntry {
-                                name: format!("[E] {} ({}/3)", it.name, it.enchants),
-                                sub: it.summary_line(zh),
-                                price_label: if it.enchants >= 3 {
-                                    "MAX".into()
+                            let price_label = if is_socket {
+                                if it.sockets >= 2 {
+                                    "2/2".into()
                                 } else {
-                                    format!("{}G", enchant_cost(it))
+                                    format!("{}G", 180 + it.level * 25)
+                                }
+                            } else if it.enchants >= 3 {
+                                "MAX".into()
+                            } else {
+                                format!("{}G", enchant_cost(it) + extra_cost)
+                            };
+                            service_entries.push(ServiceEntry {
+                                name: if is_socket {
+                                    format!("[E] {} ({}/2 孔)", it.name, it.sockets)
+                                } else {
+                                    format!("[E] {} ({}/3)", it.name, it.enchants)
                                 },
+                                sub: it.summary_line(zh),
+                                price_label,
                                 color: it.rarity.color(),
                                 icon: it.icon.clone(),
                                 is_gem: false,
@@ -6055,18 +6707,91 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         if matches!(it.kind, ItemKind::Equipment(_))
                             && (it.identified || it.rarity == Rarity::Normal)
                         {
-                            service_entries.push(ServiceEntry {
-                                name: format!("{} ({}/3)", it.name, it.enchants),
-                                sub: it.summary_line(zh),
-                                price_label: if it.enchants >= 3 {
-                                    "MAX".into()
+                            let price_label = if is_socket {
+                                if it.sockets >= 2 {
+                                    "2/2".into()
                                 } else {
-                                    format!("{}G", enchant_cost(it))
+                                    format!("{}G", 180 + it.level * 25)
+                                }
+                            } else if it.enchants >= 3 {
+                                "MAX".into()
+                            } else {
+                                format!("{}G", enchant_cost(it) + extra_cost)
+                            };
+                            service_entries.push(ServiceEntry {
+                                name: if is_socket {
+                                    format!("{} ({}/2)", it.name, it.sockets)
+                                } else {
+                                    format!("{} ({}/3)", it.name, it.enchants)
                                 },
+                                sub: it.summary_line(zh),
+                                price_label,
                                 color: it.rarity.color(),
                                 icon: it.icon.clone(),
                                 is_gem: false,
                                 delta: it.compare_against_equipped(&world.inventory, zh),
+                            });
+                        }
+                    }
+                }
+                AppScreen::GemDissolver { tab, .. } => {
+                    if *tab == 1 {
+                        for &es in &ALL_EQUIP_SLOTS {
+                            if let Some(it) = world.inventory.get_equipped(es) {
+                                if !it.socketed_gems.is_empty() {
+                                    service_entries.push(ServiceEntry {
+                                        name: format!(
+                                            "[E] {} ({} 颗宝石)",
+                                            it.display_name(zh),
+                                            it.socketed_gems.len()
+                                        ),
+                                        sub: if zh {
+                                            "摧毁镶嵌宝石，保留装备与空宝石孔".into()
+                                        } else {
+                                            "Destroy gems — keep item & empty sockets".into()
+                                        },
+                                        price_label: format!("{}G", 40 + it.level * 10),
+                                        color: it.rarity.color(),
+                                        icon: it.icon.clone(),
+                                        is_gem: false,
+                                        delta: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    for it in &world.inventory.bag {
+                        if !it.socketed_gems.is_empty() {
+                            service_entries.push(ServiceEntry {
+                                name: format!(
+                                    "{} ({} gem{})",
+                                    it.display_name(zh),
+                                    it.socketed_gems.len(),
+                                    if it.socketed_gems.len() == 1 { "" } else { "s" }
+                                ),
+                                sub: if *tab == 0 {
+                                    if zh {
+                                        "摧毁此装备，完整回收所有镶嵌宝石".into()
+                                    } else {
+                                        "Destroy item — salvage all socketed gems".into()
+                                    }
+                                } else if zh {
+                                    "摧毁镶嵌宝石，保留装备与空宝石孔".into()
+                                } else {
+                                    "Destroy gems — keep item & empty sockets".into()
+                                },
+                                price_label: format!(
+                                    "{}G",
+                                    if *tab == 0 {
+                                        60 + it.level * 15
+                                    } else {
+                                        40 + it.level * 10
+                                    }
+                                ),
+                                color: it.rarity.color(),
+                                icon: it.icon.clone(),
+                                is_gem: *tab == 0,
+                                delta: None,
                             });
                         }
                     }
@@ -6342,13 +7067,20 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         4 => "NG++++",
                         _ => "NG+++++",
                     };
+                    let can_ng = world.quests.campaign_complete() && world.profile.ng_plus < 5;
                     service_entries.push(ServiceEntry {
                         name: if zh {
                             format!("开启下周目挑战（进入 {ng_name}）")
                         } else {
                             format!("Advance to New Game+ ({ng_name})")
                         },
-                        sub: if zh {
+                        sub: if !world.quests.campaign_complete() {
+                            if zh {
+                                "需先击败第四章冥王通关主线后解锁".into()
+                            } else {
+                                "Defeat the Netherlord in Act 4 to unlock NG+".into()
+                            }
+                        } else if zh {
                             "保留等级/装备/技能/仓库，重置主线，全图怪物大幅强化".into()
                         } else {
                             "Keep level, gear, skills & stash; reset Acts 1-4 with stronger foes"
@@ -6356,31 +7088,49 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         },
                         price_label: if world.profile.ng_plus >= 5 {
                             "MAX".into()
+                        } else if !world.quests.campaign_complete() {
+                            if zh { "未解锁" } else { "LOCKED" }.into()
                         } else {
                             ng_name.into()
                         },
-                        color: [1.0, 0.82, 0.26, 1.0],
+                        color: if can_ng {
+                            [1.0, 0.82, 0.26, 1.0]
+                        } else {
+                            [0.60, 0.64, 0.72, 1.0]
+                        },
                         icon: "ngplus".into(),
                         is_gem: false,
                         delta: Some((
-                            if world.profile.ng_plus < 5 {
-                                if zh {
-                                    "可进阶"
-                                } else {
-                                    "READY"
-                                }
-                            } else {
+                            if world.profile.ng_plus >= 5 {
                                 "MAX"
+                            } else if !world.quests.campaign_complete() {
+                                if zh {
+                                    "待通关"
+                                } else {
+                                    "LOCKED"
+                                }
+                            } else if zh {
+                                "可进阶"
+                            } else {
+                                "READY"
                             }
                             .into(),
-                            world.profile.ng_plus < 5,
+                            can_ng,
                         )),
                     });
                 }
                 AppScreen::SharedStash { tab, .. } => {
-                    if *tab == 0 {
-                        for (i, raw) in stash.items.iter().enumerate() {
-                            if let Some(it) = ItemInstance::decode_compact(raw, i as u64 + 1) {
+                    if *tab < 2 {
+                        let start = if *tab == 1 { 40usize } else { 0usize };
+                        let slice = if start < stash.items.len() {
+                            &stash.items[start..stash.items.len().min(start + 40)]
+                        } else {
+                            &[]
+                        };
+                        for (i, raw) in slice.iter().enumerate() {
+                            if let Some(it) =
+                                ItemInstance::decode_compact(raw, (start + i) as u64 + 1)
+                            {
                                 service_entries.push(ServiceEntry {
                                     name: it.display_name(zh),
                                     sub: it.summary_line(zh),
@@ -6440,10 +7190,30 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             } else {
                 ["Buy", "Sell"]
             };
-            let stash_tabs = if zh {
-                ["储物箱", "行囊"]
+            let enchant_tabs = if zh {
+                ["全能", "属性", "元素", "打孔"]
             } else {
-                ["Stash", "Pack"]
+                ["Standard", "Attribute", "Elemental", "Socket"]
+            };
+            let dissolver_tabs = if zh {
+                ["毁装取宝", "毁宝留装"]
+            } else {
+                ["Salvage Gems", "Destroy Gems"]
+            };
+            let atlas_tabs = if zh {
+                ["第一章", "第二章", "第三章", "第四章", "终局"]
+            } else {
+                ["Act 1", "Act 2", "Act 3", "Act 4", "Endgame"]
+            };
+            let quest_tabs = if zh {
+                ["本章支线", "全部支线", "进行中"]
+            } else {
+                ["This Act", "All Quests", "Active"]
+            };
+            let stash_tabs = if zh {
+                ["储物箱 1", "储物箱 2", "行囊"]
+            } else {
+                ["Stash P1", "Stash P2", "Pack"]
             };
 
             let ui_screen = match &screen {
@@ -6460,7 +7230,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 AppScreen::MainMenu { cursor } => UiScreen::MainMenu {
                     cursor: *cursor,
                     items: &menu_refs,
-                    subtitle: "CLEAN-ROOM ARPG ENGINE  |  v0.7",
+                    subtitle: "CLEAN-ROOM ARPG ENGINE  |  v0.9",
                 },
                 AppScreen::CharCreate {
                     row,
@@ -6533,9 +7303,28 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     render_scale_pct: (active_render_scale * 100.0).round() as u32,
                     show_telemetry: settings.show_telemetry,
                 },
-                AppScreen::ZoneSelect { cursor, .. } => UiScreen::ZoneSelect {
+                AppScreen::ZoneSelect { tab, cursor, .. } => UiScreen::ServiceList {
+                    title: if zh {
+                        "世界与地牢图鉴 · 187座遗迹"
+                    } else {
+                        "WORLD & DUNGEON ATLAS"
+                    },
+                    tabs: &atlas_tabs,
+                    tab: *tab,
                     cursor: *cursor,
-                    zones: &zone_refs,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: if zh {
+                        "该章节暂无可用区域"
+                    } else {
+                        "No zones in this Act"
+                    },
+                    hint: if zh {
+                        "[上下] 选区域  [L1/R1] 切换章节  [A] 立即传送  [B] 返回"
+                    } else {
+                        "[Up/Dn] Zone  [L1/R1] Act Tab  [A] Travel  [B] Back"
+                    },
                 },
                 AppScreen::Playing => UiScreen::Playing,
                 AppScreen::Paused {
@@ -6588,10 +7377,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         "[Up/Dn] Select  [L1/R1] Buy/Sell  [A] Trade  [B] Close"
                     },
                 },
-                AppScreen::Enchant { cursor } => UiScreen::ServiceList {
-                    title: if zh { "装备附魔师" } else { "ENCHANTER" },
-                    tabs: &[],
-                    tab: 0,
+                AppScreen::Enchant { tab, cursor } => UiScreen::ServiceList {
+                    title: if zh {
+                        "专精附魔师 · 属性/元素/打孔"
+                    } else {
+                        "MASTER ENCHANTERS"
+                    },
+                    tabs: &enchant_tabs,
+                    tab: *tab,
                     cursor: *cursor,
                     gold: world.profile.gold,
                     stash_gold: None,
@@ -6602,9 +7395,55 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         "No identified gear to enchant"
                     },
                     hint: if zh {
-                        "[上下] 选装备  [A] 随机附魔  [B] 关闭"
+                        "[上下] 选装备  [L1/R1] 专精大师  [A] 附魔/打孔  [B] 关闭"
                     } else {
-                        "[Up/Dn] Gear  [A] Enchant  [B] Close"
+                        "[Up/Dn] Gear  [L1/R1] Specialist  [A] Enchant/Socket  [B] Close"
+                    },
+                },
+                AppScreen::GemDissolver { tab, cursor } => UiScreen::ServiceList {
+                    title: if zh {
+                        "宝石拆解大师 · 朱里克"
+                    } else {
+                        "JURICK THE GEM DISSOLVER"
+                    },
+                    tabs: &dissolver_tabs,
+                    tab: *tab,
+                    cursor: *cursor,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: if zh {
+                        "当前没有已镶嵌宝石的装备"
+                    } else {
+                        "No socketed gear with gems"
+                    },
+                    hint: if zh {
+                        "[上下] 选装备  [L1/R1] 取宝/清孔  [A] 执行拆解  [B] 关闭"
+                    } else {
+                        "[Up/Dn] Item  [L1/R1] Mode  [A] Dissolve  [B] Close"
+                    },
+                },
+                AppScreen::QuestBoard { tab, cursor } => UiScreen::ServiceList {
+                    title: if zh {
+                        "城镇悬赏与支线任务板"
+                    } else {
+                        "SIDEQUEST & BOUNTY BOARD"
+                    },
+                    tabs: &quest_tabs,
+                    tab: *tab,
+                    cursor: *cursor,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: if zh {
+                        "暂无可接取或进行中的支线任务"
+                    } else {
+                        "No sidequests available in this tab"
+                    },
+                    hint: if zh {
+                        "[上下] 选任务  [L1/R1] 章节/全部/进行中  [A] 接取  [B] 关闭"
+                    } else {
+                        "[Up/Dn] Quest  [L1/R1] Filter  [A] Accept  [B] Close"
                     },
                 },
                 AppScreen::Gamble { cursor, .. } => UiScreen::ServiceList {
@@ -6685,9 +7524,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 },
                 AppScreen::SharedStash { tab, cursor } => UiScreen::ServiceList {
                     title: if zh {
-                        "共享储物箱"
+                        "共享储物箱 (80格 · 双页)"
                     } else {
-                        "SHARED STASH"
+                        "SHARED STASH (80 SLOTS · 2 PAGES)"
                     },
                     tabs: &stash_tabs,
                     tab: *tab,
@@ -6695,11 +7534,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     gold: world.profile.gold,
                     stash_gold: Some(stash.gold),
                     entries: &service_entries,
-                    empty_msg: if *tab == 0 {
+                    empty_msg: if *tab < 2 {
                         if zh {
-                            "共享储物箱为空"
+                            "该页储物箱为空"
                         } else {
-                            "Shared stash is empty"
+                            "This stash page is empty"
                         }
                     } else if zh {
                         "行囊为空"
@@ -6707,9 +7546,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         "Pack is empty"
                     },
                     hint: if zh {
-                        "[上下] 物品  [L1/R1] 切换  [A] 存取  [Y] ±50G  [B] 关闭"
+                        "[上下] 物品  [L1/R1] 翻页/行囊  [A] 存取  [Y] ±50G  [B] 关闭"
                     } else {
-                        "[Up/Dn] Item  [L1/R1] Tab  [A] Move  [Y] ±50G  [B] Close"
+                        "[Up/Dn] Item  [L1/R1] Page/Pack  [A] Move  [Y] ±50G  [B] Close"
                     },
                 },
                 AppScreen::Death {

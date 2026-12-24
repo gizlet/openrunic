@@ -82,6 +82,44 @@ pub struct DestructibleProp {
     pub loot_tier: u8,
 }
 
+/// Interactive dungeon gate/door linked to a lever, pressure plate, or wave-clear room lock.
+#[derive(Clone, Debug)]
+pub struct LockedDoor {
+    pub id: u64,
+    pub label: String,
+    pub pos: Vec3,
+    pub collider_id: u64,
+    pub locked: bool,
+    pub lever_id: Option<u64>,
+    pub unlock_on_wave_clear: bool,
+}
+
+/// Arena wave-spawn lock: stepping inside seals `door_ids` and spawns waves until cleared!
+#[derive(Clone, Debug)]
+pub struct WaveRoom {
+    pub id: u64,
+    pub name: String,
+    pub center: Vec3,
+    pub radius: f32,
+    pub waves_total: u8,
+    pub waves_spawned: u8,
+    pub active: bool,
+    pub cleared: bool,
+    pub door_ids: Vec<u64>,
+}
+
+/// Timed survival / escort defense objective inside a challenge room or dungeon event.
+#[derive(Clone, Debug)]
+pub struct SurvivalObjective {
+    pub id: u64,
+    pub label_en: String,
+    pub label_zh: String,
+    pub total_secs: f32,
+    pub remaining_secs: f32,
+    pub active: bool,
+    pub completed: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct LogicGroup {
     pub id: u64,
@@ -170,6 +208,9 @@ pub struct LogicRuntime {
     pub wires: Vec<LogicWire>,
     pub traps: Vec<WorldTrap>,
     pub destructibles: Vec<DestructibleProp>,
+    pub doors: Vec<LockedDoor>,
+    pub wave_rooms: Vec<WaveRoom>,
+    pub survival: Option<SurvivalObjective>,
     /// Queued `(target_guid, input_event)` commands dispatched by fired wires for the host loop.
     pub pending_actions: Vec<(u64, String)>,
     pub fired_events: Vec<String>,
@@ -316,6 +357,92 @@ impl LogicRuntime {
             }
         }
         broken
+    }
+
+    /// Pull a lever / pressure plate (`lever_id`), unlocking any linked [`LockedDoor`]s and
+    /// propagating `"Activated"` across logic wires. Returns unlocked `(door_id, collider_id)`.
+    pub fn activate_lever(&mut self, lever_id: u64) -> Vec<(u64, u64)> {
+        let mut unlocked = Vec::new();
+        for d in &mut self.doors {
+            if d.locked && d.lever_id == Some(lever_id) {
+                d.locked = false;
+                unlocked.push((d.id, d.collider_id));
+                self.fired_events.push(format!("door_unlocked:{}", d.id));
+            }
+        }
+        self.emit_event(lever_id, "Activated");
+        unlocked
+    }
+
+    /// Step all [`WaveRoom`] encounters:
+    /// - Activates when the player enters `center` within `radius` (sealing linked doors & spawning Wave 1).
+    /// - When `living_hostiles == 0` inside an active room, spawns the next wave or clears the room
+    ///   and unlocks all linked `door_ids`.
+    ///
+    /// Returns `(waves_to_spawn, door_collider_updates)`.
+    #[allow(clippy::type_complexity)]
+    pub fn step_wave_rooms(
+        &mut self,
+        player_pos: Vec3,
+        living_hostiles: usize,
+    ) -> (Vec<(Vec3, usize)>, Vec<(u64, bool)>) {
+        let mut spawns = Vec::new();
+        let mut door_updates = Vec::new();
+        for room in &mut self.wave_rooms {
+            if room.cleared {
+                continue;
+            }
+            if !room.active {
+                if player_pos.distance(room.center) <= room.radius {
+                    room.active = true;
+                    room.waves_spawned = 1;
+                    for &did in &room.door_ids {
+                        if let Some(d) = self.doors.iter_mut().find(|d| d.id == did) {
+                            d.locked = true;
+                            door_updates.push((d.collider_id, true));
+                        }
+                    }
+                    spawns.push((room.center, 3));
+                    self.fired_events.push(format!("wave_start:{}:1", room.id));
+                }
+            } else if living_hostiles == 0 {
+                if room.waves_spawned < room.waves_total {
+                    room.waves_spawned += 1;
+                    spawns.push((room.center, 3 + room.waves_spawned as usize));
+                    self.fired_events
+                        .push(format!("wave_start:{}:{}", room.id, room.waves_spawned));
+                } else {
+                    room.cleared = true;
+                    room.active = false;
+                    for &did in &room.door_ids {
+                        if let Some(d) = self.doors.iter_mut().find(|d| d.id == did) {
+                            if d.locked {
+                                d.locked = false;
+                                door_updates.push((d.collider_id, false));
+                            }
+                        }
+                    }
+                    self.fired_events.push(format!("wave_cleared:{}", room.id));
+                }
+            }
+        }
+        (spawns, door_updates)
+    }
+
+    /// Tick active timed survival/escort objective; returns `true` on the frame it completes.
+    pub fn step_survival(&mut self, dt: f32) -> bool {
+        if let Some(ref mut surv) = self.survival {
+            if surv.active && !surv.completed {
+                surv.remaining_secs = (surv.remaining_secs - dt).max(0.0);
+                if surv.remaining_secs <= 0.0 {
+                    surv.active = false;
+                    surv.completed = true;
+                    self.fired_events.push(format!("survival_done:{}", surv.id));
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Advance all active world traps and return `(trap_name, pos, damage, element)` hits on `actor_pos`.
@@ -531,5 +658,74 @@ mod tests {
         });
         assert_eq!(rt.step_traps(0.1, Vec3::ZERO).len(), 1);
         assert!(rt.step_traps(0.1, Vec3::ZERO).is_empty());
+    }
+
+    #[test]
+    fn locked_doors_wave_rooms_and_survival_vm_work() {
+        let mut rt = LogicRuntime::default();
+        rt.doors.push(LockedDoor {
+            id: 501,
+            label: "Crypt Gate".into(),
+            pos: Vec3::new(0.0, 0.0, 5.0),
+            collider_id: 901,
+            locked: true,
+            lever_id: Some(601),
+            unlock_on_wave_clear: false,
+        });
+        let unlocked = rt.activate_lever(601);
+        assert_eq!(unlocked, vec![(501, 901)]);
+        assert!(!rt.doors[0].locked);
+
+        // Wave room locks door 502 on enter, spawns 2 waves, then unlocks door 502 on clear.
+        rt.doors.push(LockedDoor {
+            id: 502,
+            label: "Arena Gate".into(),
+            pos: Vec3::new(10.0, 0.0, 0.0),
+            collider_id: 902,
+            locked: false,
+            lever_id: None,
+            unlock_on_wave_clear: true,
+        });
+        rt.wave_rooms.push(WaveRoom {
+            id: 701,
+            name: "Trial Arena".into(),
+            center: Vec3::new(10.0, 0.0, 0.0),
+            radius: 4.0,
+            waves_total: 2,
+            waves_spawned: 0,
+            active: false,
+            cleared: false,
+            door_ids: vec![502],
+        });
+        let (sp1, du1) = rt.step_wave_rooms(Vec3::new(10.0, 0.0, 0.0), 0);
+        assert_eq!(sp1.len(), 1);
+        assert_eq!(du1, vec![(902, true)]);
+        assert!(rt.doors[1].locked);
+        // Enemies still alive -> no new wave yet.
+        let (sp_wait, du_wait) = rt.step_wave_rooms(Vec3::new(10.0, 0.0, 0.0), 2);
+        assert!(sp_wait.is_empty() && du_wait.is_empty());
+        // Wave 1 cleared -> Wave 2 spawns!
+        let (sp2, _) = rt.step_wave_rooms(Vec3::new(10.0, 0.0, 0.0), 0);
+        assert_eq!(sp2.len(), 1);
+        // Wave 2 cleared -> room cleared & door 502 unlocked!
+        let (sp3, du3) = rt.step_wave_rooms(Vec3::new(10.0, 0.0, 0.0), 0);
+        assert!(sp3.is_empty());
+        assert_eq!(du3, vec![(902, false)]);
+        assert!(!rt.doors[1].locked);
+        assert!(rt.wave_rooms[0].cleared);
+
+        // Timed survival objective completes cleanly.
+        rt.survival = Some(SurvivalObjective {
+            id: 801,
+            label_en: "Survive the Phase Rift".into(),
+            label_zh: "坚守相位裂隙".into(),
+            total_secs: 2.0,
+            remaining_secs: 2.0,
+            active: true,
+            completed: false,
+        });
+        assert!(!rt.step_survival(1.0));
+        assert!(rt.step_survival(1.2));
+        assert!(rt.survival.as_ref().unwrap().completed);
     }
 }

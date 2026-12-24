@@ -117,12 +117,42 @@ pub const CAMPAIGN_CHAIN: &[&str] = &[
     "q_act4_netherlord",
 ];
 
-/// Repeatable / town bounty sidequests across Acts 1–3.
+/// Repeatable / town bounty & authentic Torchlight II sidequests across Acts 1–4 & Endgame (30 quests).
 pub const BOUNTY_QUESTS: &[&str] = &[
+    // Act 1 (8)
     "q_bounty_sturmbeorn",
     "q_bounty_crypt",
+    "q_side_robot_parts",
+    "q_side_three_sisters",
+    "q_side_bone_gallery",
+    "q_side_slavers_camp",
+    "q_side_widows_veil",
+    "q_side_phase_act1",
+    // Act 2 (8)
     "q_bounty_desert",
+    "q_side_warbeast_armory",
+    "q_side_brood_hive",
+    "q_side_tower_moon",
+    "q_side_shadowy_crevasse",
+    "q_side_sunken_effigy",
+    "q_side_djinn_lantern",
+    "q_side_phase_act2",
+    // Act 3 (8)
     "q_bounty_bogs",
+    "q_side_boat_ghost",
+    "q_side_rotting_crypt",
+    "q_side_vampiric_hollow",
+    "q_side_forgotten_halls",
+    "q_side_abandoned_sawmill",
+    "q_side_blight_cove",
+    "q_side_phase_act3",
+    // Act 4 & Endgame (6)
+    "q_side_clockwork_gears",
+    "q_side_nether_rifts",
+    "q_side_ember_titans",
+    "q_side_tarroch_tomb",
+    "q_side_mapworks_delver",
+    "q_side_champion_hunter",
 ];
 
 pub fn make_quest(id: &str) -> Option<QuestState> {
@@ -550,6 +580,482 @@ pub fn make_quest(id: &str) -> Option<QuestState> {
             reward_xp: 3600,
             reward_gold: 4800,
         }),
+        // ── Act 1 Curated Classic Sidequests ────────────────────────────────
+        "q_side_robot_parts" => Some(QuestState {
+            id: "q_side_robot_parts".into(),
+            act: 1,
+            is_side: true,
+            title_en: "Robot Parts".into(),
+            title_zh: "支线：失落的机械部件".into(),
+            objectives: vec![
+                obj(
+                    "open_chest",
+                    "Recover ancient Trill-Bot parts from chests",
+                    "从宝箱搜寻古老机械部件",
+                    3,
+                ),
+                obj(
+                    "slay_foes",
+                    "Clear guarding automatons & raiders",
+                    "清除守卫遗迹的魔物",
+                    8,
+                ),
+            ],
+            reward_xp: 1200,
+            reward_gold: 1600,
+        }),
+        "q_side_three_sisters" => Some(QuestState {
+            id: "q_side_three_sisters".into(),
+            act: 1,
+            is_side: true,
+            title_en: "The Three Sisters".into(),
+            title_zh: "支线：三姐妹的试炼".into(),
+            objectives: vec![
+                obj(
+                    "visit_frosted",
+                    "Venture into the Frosted Hills",
+                    "踏入霜冻山丘",
+                    1,
+                ),
+                obj(
+                    "slay_foes",
+                    "Defeat the sisters' coven",
+                    "击败三姐妹爪牙",
+                    6,
+                ),
+            ],
+            reward_xp: 680,
+            reward_gold: 850,
+        }),
+        "q_side_bone_gallery" => Some(QuestState {
+            id: "q_side_bone_gallery".into(),
+            act: 1,
+            is_side: true,
+            title_en: "The Bone Gallery".into(),
+            title_zh: "支线：白骨长廊讨伐".into(),
+            objectives: vec![obj(
+                "slay_foes",
+                "Shatter 10 skeletal foes",
+                "击碎 10 名骷髅魔物",
+                10,
+            )],
+            reward_xp: 560,
+            reward_gold: 720,
+        }),
+        "q_side_slavers_camp" => Some(QuestState {
+            id: "q_side_slavers_camp".into(),
+            act: 1,
+            is_side: true,
+            title_en: "Slaver's Stockade".into(),
+            title_zh: "支线：解放奴隶营地".into(),
+            objectives: vec![
+                obj(
+                    "slay_foes",
+                    "Defeat the Sturmbeorn slavers",
+                    "击溃风暴熊人奴隶贩",
+                    7,
+                ),
+                obj(
+                    "open_chest",
+                    "Plunder stockade supply chests",
+                    "开启营地补给宝箱",
+                    1,
+                ),
+            ],
+            reward_xp: 620,
+            reward_gold: 780,
+        }),
+        "q_side_widows_veil" => Some(QuestState {
+            id: "q_side_widows_veil".into(),
+            act: 1,
+            is_side: true,
+            title_en: "The Widow's Veil".into(),
+            title_zh: "支线：寡妇面纱洞窟".into(),
+            objectives: vec![obj(
+                "slay_foes",
+                "Exterminate cavern arachnids",
+                "清剿洞窟蛛群",
+                8,
+            )],
+            reward_xp: 740,
+            reward_gold: 900,
+        }),
+        "q_side_phase_act1" => Some(QuestState {
+            id: "q_side_phase_act1".into(),
+            act: 1,
+            is_side: true,
+            title_en: "Phase Beast Challenge: Vilderan".into(),
+            title_zh: "支线：相位兽试炼·维尔德兰".into(),
+            objectives: vec![
+                obj(
+                    "visit_phase_beast",
+                    "Enter a Phase Beast Portal",
+                    "进入相位兽裂隙秘境",
+                    1,
+                ),
+                obj(
+                    "slay_foes",
+                    "Conquer Phase Fiends",
+                    "击败秘境中的相位魔物",
+                    5,
+                ),
+            ],
+            reward_xp: 850,
+            reward_gold: 1100,
+        }),
+        // ── Act 2 Curated Classic Sidequests ────────────────────────────────
+        "q_side_warbeast_armory" => Some(QuestState {
+            id: "q_side_warbeast_armory".into(),
+            act: 2,
+            is_side: true,
+            title_en: "Warbeast Armory".into(),
+            title_zh: "支线：战兽军械库".into(),
+            objectives: vec![
+                obj("slay_foes", "Crush Zeraphi raiders", "击溃沙漠战兽守卫", 10),
+                obj("open_chest", "Claim armory caches", "开启军械库秘宝", 2),
+            ],
+            reward_xp: 1850,
+            reward_gold: 2400,
+        }),
+        "q_side_brood_hive" => Some(QuestState {
+            id: "q_side_brood_hive".into(),
+            act: 2,
+            is_side: true,
+            title_en: "The Brood Hive".into(),
+            title_zh: "支线：虫巢清剿".into(),
+            objectives: vec![obj(
+                "slay_foes",
+                "Purge 12 hive swarmers",
+                "消灭 12 只沙漠虫群",
+                12,
+            )],
+            reward_xp: 1750,
+            reward_gold: 2200,
+        }),
+        "q_side_tower_moon" => Some(QuestState {
+            id: "q_side_tower_moon".into(),
+            act: 2,
+            is_side: true,
+            title_en: "Tower of the Moon".into(),
+            title_zh: "支线：月之高塔".into(),
+            objectives: vec![
+                obj(
+                    "visit_ossean",
+                    "Explore Ossean ruins",
+                    "探索奥赛安荒原遗迹",
+                    1,
+                ),
+                obj("slay_foes", "Slay lunar cultists", "清除月塔邪教徒", 8),
+            ],
+            reward_xp: 1900,
+            reward_gold: 2500,
+        }),
+        "q_side_shadowy_crevasse" => Some(QuestState {
+            id: "q_side_shadowy_crevasse".into(),
+            act: 2,
+            is_side: true,
+            title_en: "Shadowy Crevasse".into(),
+            title_zh: "支线：暗影裂谷".into(),
+            objectives: vec![obj(
+                "slay_foes",
+                "Banish 9 shadow stalkers",
+                "驱逐 9 名裂谷暗影魔物",
+                9,
+            )],
+            reward_xp: 2050,
+            reward_gold: 2600,
+        }),
+        "q_side_sunken_effigy" => Some(QuestState {
+            id: "q_side_sunken_effigy".into(),
+            act: 2,
+            is_side: true,
+            title_en: "The Sunken Effigy".into(),
+            title_zh: "支线：沉没神像".into(),
+            objectives: vec![
+                obj(
+                    "visit_salt_barrens",
+                    "Search the Salt Barrens",
+                    "搜寻盐碱荒地",
+                    1,
+                ),
+                obj("slay_foes", "Defeat effigy guardians", "击败神像守卫", 10),
+            ],
+            reward_xp: 2250,
+            reward_gold: 2800,
+        }),
+        "q_side_djinn_lantern" => Some(QuestState {
+            id: "q_side_djinn_lantern".into(),
+            act: 2,
+            is_side: true,
+            title_en: "The Djinn's Tasks".into(),
+            title_zh: "支线：灯神奇遇".into(),
+            objectives: vec![
+                obj(
+                    "visit_luminous",
+                    "Enter the Luminous Arena",
+                    "进入光明竞技场",
+                    1,
+                ),
+                obj(
+                    "slay_foes",
+                    "Vanquish arcane constructs",
+                    "击败奥术构装体",
+                    8,
+                ),
+            ],
+            reward_xp: 2500,
+            reward_gold: 3200,
+        }),
+        "q_side_phase_act2" => Some(QuestState {
+            id: "q_side_phase_act2".into(),
+            act: 2,
+            is_side: true,
+            title_en: "Phase Beast Challenge: Mana Wastes".into(),
+            title_zh: "支线：相位兽试炼·法力荒原".into(),
+            objectives: vec![
+                obj(
+                    "visit_phase_beast",
+                    "Enter a Phase Beast Portal",
+                    "踏入沙漠相位裂隙",
+                    1,
+                ),
+                obj(
+                    "slay_foes",
+                    "Defeat 6 desert Phase Fiends",
+                    "击败 6 名相位魔物",
+                    6,
+                ),
+            ],
+            reward_xp: 2400,
+            reward_gold: 3100,
+        }),
+        // ── Act 3 Curated Classic Sidequests ────────────────────────────────
+        "q_side_boat_ghost" => Some(QuestState {
+            id: "q_side_boat_ghost".into(),
+            act: 3,
+            is_side: true,
+            title_en: "The Ghost Captain".into(),
+            title_zh: "支线：幽灵船长的遗愿".into(),
+            objectives: vec![
+                obj(
+                    "visit_blightbogs",
+                    "Search the haunted Blightbogs",
+                    "探索迷雾疫病沼泽",
+                    1,
+                ),
+                obj(
+                    "slay_foes",
+                    "Put 10 spectral raiders to rest",
+                    "超度 10 名幽灵劫掠者",
+                    10,
+                ),
+            ],
+            reward_xp: 3800,
+            reward_gold: 5000,
+        }),
+        "q_side_rotting_crypt" => Some(QuestState {
+            id: "q_side_rotting_crypt".into(),
+            act: 3,
+            is_side: true,
+            title_en: "Rotting Crypt Purge".into(),
+            title_zh: "支线：腐朽地穴净化".into(),
+            objectives: vec![obj(
+                "slay_foes",
+                "Cleanse 12 crypt horrors",
+                "净化 12 名腐朽地穴魔物",
+                12,
+            )],
+            reward_xp: 4100,
+            reward_gold: 5400,
+        }),
+        "q_side_vampiric_hollow" => Some(QuestState {
+            id: "q_side_vampiric_hollow".into(),
+            act: 3,
+            is_side: true,
+            title_en: "Vampiric Hollow".into(),
+            title_zh: "支线：血族巢穴".into(),
+            objectives: vec![obj(
+                "slay_foes",
+                "Slay 10 blood cultists",
+                "猎杀 10 名血族邪徒",
+                10,
+            )],
+            reward_xp: 4300,
+            reward_gold: 5600,
+        }),
+        "q_side_forgotten_halls" => Some(QuestState {
+            id: "q_side_forgotten_halls".into(),
+            act: 3,
+            is_side: true,
+            title_en: "The Forgotten Halls".into(),
+            title_zh: "支线：遗忘大厅".into(),
+            objectives: vec![
+                obj(
+                    "open_chest",
+                    "Recover imperial relics from chests",
+                    "搜寻帝国遗物宝箱",
+                    2,
+                ),
+                obj("slay_foes", "Defeat hall sentinels", "击败大厅守卫", 9),
+            ],
+            reward_xp: 4600,
+            reward_gold: 6000,
+        }),
+        "q_side_abandoned_sawmill" => Some(QuestState {
+            id: "q_side_abandoned_sawmill".into(),
+            act: 3,
+            is_side: true,
+            title_en: "The Abandoned Sawmill".into(),
+            title_zh: "支线：废弃锯木厂".into(),
+            objectives: vec![obj(
+                "slay_foes",
+                "Clear 10 sawmill marauders",
+                "清理 10 名锯木厂恶匪",
+                10,
+            )],
+            reward_xp: 4400,
+            reward_gold: 5700,
+        }),
+        "q_side_blight_cove" => Some(QuestState {
+            id: "q_side_blight_cove".into(),
+            act: 3,
+            is_side: true,
+            title_en: "Blighted Cove".into(),
+            title_zh: "支线：疫病海湾".into(),
+            objectives: vec![obj(
+                "slay_foes",
+                "Destroy 12 blight creatures",
+                "消灭 12 只疫病怪兽",
+                12,
+            )],
+            reward_xp: 4800,
+            reward_gold: 6200,
+        }),
+        "q_side_phase_act3" => Some(QuestState {
+            id: "q_side_phase_act3".into(),
+            act: 3,
+            is_side: true,
+            title_en: "Phase Beast Challenge: Grunnheim".into(),
+            title_zh: "支线：相位兽试炼·格伦海姆".into(),
+            objectives: vec![
+                obj(
+                    "visit_phase_beast",
+                    "Enter a Grunnheim Phase Portal",
+                    "进入格伦海姆相位裂隙",
+                    1,
+                ),
+                obj(
+                    "slay_foes",
+                    "Conquer 8 Phase Fiends",
+                    "击败 8 名相位魔物",
+                    8,
+                ),
+            ],
+            reward_xp: 5200,
+            reward_gold: 6800,
+        }),
+        // ── Act 4 & Endgame Curated Sidequests ──────────────────────────────
+        "q_side_clockwork_gears" => Some(QuestState {
+            id: "q_side_clockwork_gears".into(),
+            act: 4,
+            is_side: true,
+            title_en: "Broken Gears of the Core".into(),
+            title_zh: "支线：核心失落的齿轮".into(),
+            objectives: vec![
+                obj(
+                    "visit_clockwork",
+                    "Delve into the Clockwork Core",
+                    "深入发条核心",
+                    1,
+                ),
+                obj(
+                    "slay_foes",
+                    "Dismantle 12 Core automatons",
+                    "拆解 12 台发条守卫",
+                    12,
+                ),
+            ],
+            reward_xp: 7500,
+            reward_gold: 9200,
+        }),
+        "q_side_nether_rifts" => Some(QuestState {
+            id: "q_side_nether_rifts".into(),
+            act: 4,
+            is_side: true,
+            title_en: "Seal the Nether Rifts".into(),
+            title_zh: "支线：封印虚空裂隙".into(),
+            objectives: vec![obj(
+                "slay_foes",
+                "Banish 15 Netherim forces",
+                "放逐 15 名虚空军团",
+                15,
+            )],
+            reward_xp: 8200,
+            reward_gold: 10500,
+        }),
+        "q_side_ember_titans" => Some(QuestState {
+            id: "q_side_ember_titans".into(),
+            act: 4,
+            is_side: true,
+            title_en: "Ember Titan Hunt".into(),
+            title_zh: "支线：灰烬泰坦猎手".into(),
+            objectives: vec![obj(
+                "slay_foes",
+                "Topple 10 heavy guardians",
+                "击倒 10 名重装守卫",
+                10,
+            )],
+            reward_xp: 8600,
+            reward_gold: 11200,
+        }),
+        "q_side_tarroch_tomb" => Some(QuestState {
+            id: "q_side_tarroch_tomb".into(),
+            act: 4,
+            is_side: true,
+            title_en: "Tarroch's Tomb Challenge".into(),
+            title_zh: "终局支线：塔罗克之墓试炼".into(),
+            objectives: vec![
+                obj("visit_tarroch", "Enter Tarroch's Tomb", "踏入塔罗克之墓", 1),
+                obj(
+                    "slay_foes",
+                    "Vanquish 10 tomb horrors",
+                    "消灭 10 名古墓强敌",
+                    10,
+                ),
+            ],
+            reward_xp: 12000,
+            reward_gold: 16000,
+        }),
+        "q_side_mapworks_delver" => Some(QuestState {
+            id: "q_side_mapworks_delver".into(),
+            act: 4,
+            is_side: true,
+            title_en: "Mapworks Delver".into(),
+            title_zh: "终局支线：地图工坊探索者".into(),
+            objectives: vec![obj(
+                "slay_foes",
+                "Slay 20 monsters in any zone",
+                "击杀 20 名怪物磨砺技艺",
+                20,
+            )],
+            reward_xp: 10500,
+            reward_gold: 14000,
+        }),
+        "q_side_champion_hunter" => Some(QuestState {
+            id: "q_side_champion_hunter".into(),
+            act: 4,
+            is_side: true,
+            title_en: "Champion Hunter Contract".into(),
+            title_zh: "终局支线：精英猎手契约".into(),
+            objectives: vec![obj(
+                "slay_champion",
+                "Defeat 3 Champion elites",
+                "击败 3 名精英头目",
+                3,
+            )],
+            reward_xp: 9800,
+            reward_gold: 13500,
+        }),
         _ => None,
     }
 }
@@ -565,6 +1071,8 @@ pub struct QuestLog {
     pub dat_dialogs: HashMap<String, String>,
     /// Optional real TL2 `.DAT` title/reward overrides keyed by quest id.
     pub dat_titles: HashMap<String, (String, u32, u32)>,
+    /// Dynamic sidequests hydrated from the 184 `MEDIA/QUESTS/*.DAT` files (playable alongside the 30 curated quests).
+    pub dat_sidequests: Vec<QuestState>,
 }
 
 impl QuestLog {
@@ -602,13 +1110,81 @@ impl QuestLog {
         }
     }
 
+    /// Register additional playable sidequests parsed from `MEDIA/QUESTS/*.DAT` (184 quests).
+    pub fn register_dat_sidequest(
+        &mut self,
+        dat_id: &str,
+        title: &str,
+        act: u8,
+        xp: u32,
+        gold: u32,
+        objective_hint: &str,
+    ) {
+        let qid = format!("dat_{dat_id}");
+        if title.trim().is_empty()
+            || self.dat_sidequests.iter().any(|q| q.id == qid)
+            || make_quest(dat_id).is_some()
+        {
+            return;
+        }
+        let hint = if objective_hint.trim().is_empty() {
+            format!("Complete objective: {title}")
+        } else {
+            objective_hint.trim().to_string()
+        };
+        let target = 5 + (act.clamp(1, 4) as u32) * 2;
+        self.dat_sidequests.push(QuestState {
+            id: qid,
+            act: act.clamp(1, 4),
+            is_side: true,
+            title_en: title.trim().to_string(),
+            title_zh: format!("任务：{}", title.trim()),
+            objectives: vec![obj("slay_foes", &hint, &hint, target)],
+            reward_xp: xp.max(180 * act.clamp(1, 4) as u32),
+            reward_gold: gold.max(220 * act.clamp(1, 4) as u32),
+        });
+    }
+
+    /// Build a [`QuestState`] from either the built-in catalog or hydrated `DATA.PAK` sidequests.
+    pub fn lookup_quest(&self, qid: &str) -> Option<QuestState> {
+        if let Some(mut q) = make_quest(qid) {
+            self.apply_dat_override(&mut q);
+            return Some(q);
+        }
+        self.dat_sidequests.iter().find(|q| q.id == qid).cloned()
+    }
+
+    /// List all sidequests (curated 30 + DAT-hydrated) available to accept for `act` (or all if `act == 0`).
+    pub fn available_sidequests(&self, act: u8) -> Vec<QuestState> {
+        let mut out = Vec::new();
+        for &qid in BOUNTY_QUESTS {
+            if self.active.iter().any(|q| q.id == qid) || self.completed.iter().any(|c| c == qid) {
+                continue;
+            }
+            if let Some(q) = self.lookup_quest(qid) {
+                if act == 0 || q.act == act {
+                    out.push(q);
+                }
+            }
+        }
+        for q in &self.dat_sidequests {
+            if self.active.iter().any(|a| a.id == q.id) || self.completed.iter().any(|c| c == &q.id)
+            {
+                continue;
+            }
+            if act == 0 || q.act == act {
+                out.push(q.clone());
+            }
+        }
+        out
+    }
+
     /// Accept a town bounty / sidequest if not already active or completed.
     pub fn accept_sidequest(&mut self, qid: &str) -> bool {
         if self.active.iter().any(|q| q.id == qid) || self.completed.iter().any(|c| c == qid) {
             return false;
         }
-        if let Some(mut q) = make_quest(qid) {
-            self.apply_dat_override(&mut q);
+        if let Some(q) = self.lookup_quest(qid) {
             self.active.push(q);
             true
         } else {
@@ -701,10 +1277,10 @@ impl QuestLog {
     pub fn restore_active(&mut self, entries: &[String]) {
         self.active.clear();
         for raw in entries {
-            let Some((qid, rest)) = raw.split_once(':') else {
+            let Some((qid, rest)) = raw.rsplit_once(':') else {
                 continue;
             };
-            let Some(mut q) = make_quest(qid) else {
+            let Some(mut q) = self.lookup_quest(qid) else {
                 continue;
             };
             for pair in rest.split(',') {
@@ -854,5 +1430,37 @@ mod tests {
         log.active.clear();
         log.reconcile_campaign();
         assert!(log.active.is_empty());
+    }
+
+    #[test]
+    fn sidequest_catalog_has_30_plus_quests_and_dat_hydration_roundtrips() {
+        assert!(BOUNTY_QUESTS.len() >= 30);
+        let mut log = QuestLog::default();
+        for &qid in BOUNTY_QUESTS {
+            assert!(
+                make_quest(qid).is_some(),
+                "curated sidequest '{qid}' must exist in make_quest"
+            );
+        }
+        assert!(log.available_sidequests(1).len() >= 8);
+        assert!(log.available_sidequests(2).len() >= 8);
+        assert!(log.available_sidequests(3).len() >= 8);
+        assert!(log.available_sidequests(4).len() >= 6);
+
+        log.register_dat_sidequest(
+            "a1_ghost_mine",
+            "The Haunted Shaft",
+            1,
+            420,
+            510,
+            "Clear mine",
+        );
+        assert!(log.accept_sidequest("dat_a1_ghost_mine"));
+        let ser = log.serialize_active();
+        assert!(ser.iter().any(|s| s.starts_with("dat_a1_ghost_mine:")));
+        log.active.clear();
+        log.restore_active(&ser);
+        assert_eq!(log.active.len(), 1);
+        assert_eq!(log.active[0].id, "dat_a1_ghost_mine");
     }
 }

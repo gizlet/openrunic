@@ -2310,7 +2310,12 @@ fn draw_playing_widgets(
                         [0.84, 0.14, 0.16, 0.98],
                     );
                 }
-                let bsc = fit_scale(atlas, &boss.name, ty.body, ty.small, bw * 0.85);
+                let btitle = match boss.boss_phase {
+                    2 => format!("{} [P3]", boss.name),
+                    1 => format!("{} [P2]", boss.name),
+                    _ => boss.name.clone(),
+                };
+                let bsc = fit_scale(atlas, &btitle, ty.body, ty.small, bw * 0.85);
                 draw_centered(
                     batch,
                     atlas,
@@ -2318,7 +2323,7 @@ fn draw_playing_widgets(
                     by + bh * 0.08,
                     bsc,
                     [1.0, 0.84, 0.42, 1.0],
-                    &boss.name,
+                    &btitle,
                 );
                 draw_centered_in_box(
                     batch,
@@ -2365,6 +2370,74 @@ fn draw_playing_widgets(
                     &format!("{:.0} / {:.0}", boss.hp, boss.max_hp),
                 );
             }
+        } else if let Some(champ) = world
+            .entities
+            .iter()
+            .filter(|e| {
+                e.tier == MonsterTier::Champion
+                    && e.is_alive()
+                    && e.transform.position.distance(ppos) <= 16.0
+            })
+            .min_by(|a, b| {
+                a.transform
+                    .position
+                    .distance(ppos)
+                    .total_cmp(&b.transform.position.distance(ppos))
+            })
+        {
+            let frac = (champ.hp / champ.max_hp.max(1.0)).clamp(0.0, 1.0);
+            let by = if show_telemetry {
+                (HUD_TEL_H_UNIT + 12.0) * s
+            } else {
+                12.0 * s
+            };
+            let bw = 196.0 * s;
+            let bh = 12.0 * s;
+            let bx = (width - bw) * 0.5;
+            let by_fb = by + 15.0 * s;
+            let title = if let Some(aff) = champ.elite_affix {
+                format!("{} [{}]", champ.name, aff.label(zh))
+            } else {
+                champ.name.clone()
+            };
+            let tsc = fit_scale(atlas, &title, ty.small, ty.micro, bw * 1.15);
+            draw_centered(
+                batch,
+                atlas,
+                width * 0.5,
+                by,
+                tsc,
+                [0.84, 0.56, 1.0, 1.0],
+                &title,
+            );
+            batch.rect(
+                atlas,
+                bx - 1.5,
+                by_fb - 1.5,
+                bw + 3.0,
+                bh + 3.0,
+                [0.04, 0.02, 0.08, 0.90],
+            );
+            batch.rect(atlas, bx, by_fb, bw * frac, bh, [0.56, 0.24, 0.88, 0.96]);
+            batch.border_rect(
+                atlas,
+                bx - 1.5,
+                by_fb - 1.5,
+                bw + 3.0,
+                bh + 3.0,
+                1.0,
+                [0.82, 0.52, 1.0, 0.95],
+            );
+            draw_centered_in_box(
+                batch,
+                atlas,
+                width * 0.5,
+                by_fb,
+                bh,
+                ty.micro,
+                WHITE,
+                &format!("{:.0} / {:.0}", champ.hp, champ.max_hp),
+            );
         }
     }
 }
@@ -2776,12 +2849,19 @@ fn draw_inventory(
     } else {
         format!("  {} {:.0}%", tr(zh, "DOD", "闪避"), live_dodge)
     };
-    let set_line = if let Some((sid, cnt)) = d.active_sets.first() {
-        let (sen, szh, _, _) = openrunic_world::set_display_and_bonuses(sid);
-        format!("{}  [SET: {} x{}]", gold_line, tr(zh, sen, szh), cnt)
+    let mut set_line = if let Some((sid, cnt)) = d.active_sets.first() {
+        let sname = world.sets.display_name(sid, zh);
+        format!("{}  [SET: {} x{}]", gold_line, sname, cnt)
     } else {
         gold_line
     };
+    if !d.active_procs.is_empty() {
+        set_line.push_str(&format!("  ★{}", d.active_procs[0].label(zh)));
+    } else if let Some((fid, rem)) = world.fish_buff {
+        let (en, cn, _, _, _) = openrunic_world::fish_form_info(fid);
+        set_line.push_str(&format!("  [{} {:.0}s]", tr(zh, en, cn), rem));
+    }
+    let live_armor = world.effective_player_armor();
     let stats_lines = [
         (
             format!(
@@ -2801,7 +2881,7 @@ fn draw_inventory(
                 d.min_dmg,
                 d.max_dmg,
                 tr(zh, "ARM", "甲"),
-                d.armor,
+                live_armor,
                 tr(zh, "CRT", "暴"),
                 live_crit,
                 combat_extra
@@ -3049,12 +3129,25 @@ fn draw_inventory(
             it.rarity.color(),
             &atlas.truncate_to_width(&head, hsc, tw - 16.0 * s),
         );
-        let sub = it.summary_line(zh);
-        let delta = it.compare_against_equipped(inv, zh);
-        let delta_w = delta
-            .as_ref()
-            .map(|(txt, _)| atlas.measure_text(txt, ty.small) + 12.0 * s)
-            .unwrap_or(0.0);
+        let mut sub = it.summary_line(zh);
+        if let Some(pk) = it.proc_kind {
+            sub.push_str(&format!("  ★{}", pk.label(zh)));
+        }
+        let multi_deltas = inv.compare_delta_lines(it, zh);
+        let delta_parts: Vec<(String, bool)> = if !multi_deltas.is_empty() {
+            multi_deltas.into_iter().take(2).collect()
+        } else {
+            it.compare_against_equipped(inv, zh).into_iter().collect()
+        };
+        let delta_w: f32 = if delta_parts.is_empty() {
+            0.0
+        } else {
+            delta_parts
+                .iter()
+                .map(|(t, _)| atlas.measure_text(t, ty.small) + 8.0 * s)
+                .sum::<f32>()
+                + 6.0 * s
+        };
         batch.text(
             atlas,
             tx + 8.0 * s,
@@ -3063,21 +3156,19 @@ fn draw_inventory(
             TEXT_MAIN,
             &atlas.truncate_to_width(&sub, ty.small, (tw - 18.0 * s - delta_w).max(80.0 * s)),
         );
-        if let Some((dtxt, is_up)) = delta {
-            let dcol = if is_up {
-                [0.38, 0.98, 0.48, 1.0]
-            } else {
-                [1.0, 0.46, 0.42, 1.0]
-            };
-            let dw = atlas.measure_text(&dtxt, ty.small);
-            batch.text(
-                atlas,
-                tx + tw - dw - 8.0 * s,
-                ty_box + 25.0 * s,
-                ty.small,
-                dcol,
-                &dtxt,
-            );
+        if !delta_parts.is_empty() {
+            let mut rx_d = tx + tw - 8.0 * s;
+            for (dtxt, is_up) in delta_parts.iter().rev() {
+                let dcol = if *is_up {
+                    [0.38, 0.98, 0.48, 1.0]
+                } else {
+                    [1.0, 0.46, 0.42, 1.0]
+                };
+                let dw = atlas.measure_text(dtxt, ty.small);
+                rx_d -= dw;
+                batch.text(atlas, rx_d, ty_box + 25.0 * s, ty.small, dcol, dtxt);
+                rx_d -= 8.0 * s;
+            }
         }
     } else {
         draw_centered_in_box(

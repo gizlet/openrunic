@@ -209,6 +209,11 @@ pub fn apply_mapworks_modifier(
             if !e.name.starts_with("Champion ") {
                 e.name = format!("Champion {}", e.name);
             }
+            if e.elite_affix.is_none() {
+                e.elite_affix = Some(openrunic_world::EliteAffix::from_seed(
+                    (e.id as u64).wrapping_mul(2654435761) ^ map.level as u64,
+                ));
+            }
             e.transform.scale *= 1.15;
             hp_f *= 1.55;
             dmg_f *= 1.25;
@@ -647,6 +652,217 @@ pub const LOADING_TIPS: &[(&str, &str)] = &[
     ),
 ];
 
+/// One playable overworld, town, boss arena, or multi-floor dungeon hydrated from `QUICK_ZONES`
+/// and all 187 `MEDIA/DUNGEONS/*.DAT` definitions.
+#[derive(Clone, Debug)]
+pub struct DungeonAtlasEntry {
+    pub name_en: String,
+    pub name_zh: String,
+    pub act: u8, // 1..=4 for Acts 1-4, 5 for Endgame / Mapworks / Phase Beast
+    pub min_level: u32,
+    pub max_level: u32,
+    pub layout_path: String,
+    pub floors: Vec<String>,
+    pub is_town: bool,
+    pub is_boss: bool,
+}
+
+fn resolve_dungeon_floor_path(vfs: &Vfs, raw: &str) -> Option<String> {
+    let norm = normalize_path(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    if norm.ends_with(".layout") && vfs.exists(&norm) {
+        return Some(norm);
+    }
+    if (norm.ends_with(".template") || norm.ends_with(".levelset") || norm.ends_with(".ruleset"))
+        && vfs.exists(&norm)
+    {
+        let is_handcrafted = [
+            "town",
+            "city",
+            "enclave",
+            "zeryphesh",
+            "pass1",
+            "pass2",
+            "pass3",
+        ]
+        .iter()
+        .any(|k| norm.contains(k));
+        if !is_handcrafted {
+            return Some(norm);
+        }
+        if let Some((parent, _)) = norm.rsplit_once('/') {
+            let prefix = format!("{parent}/");
+            let mut cands: Vec<String> = vfs
+                .filter_suffixes(&[".layout"])
+                .into_iter()
+                .filter(|p| {
+                    p.starts_with(&prefix)
+                        && !p.contains("environment")
+                        && !p.contains("env.layout")
+                })
+                .collect();
+            cands.sort();
+            if let Some(hit) = cands
+                .iter()
+                .find(|p| p.contains("_lm_a") || p.contains("single_room"))
+                .or_else(|| cands.first())
+            {
+                return Some(hit.clone());
+            }
+        }
+        return Some(norm);
+    }
+    None
+}
+
+/// Build the complete Act 1–4 + Endgame World & Dungeon Atlas by combining curated `QUICK_ZONES`
+/// with all 187 `MEDIA/DUNGEONS/*.DAT` files verified against `Vfs`.
+pub fn build_dungeon_atlas(
+    vfs: &Vfs,
+    item_db: &mut openrunic_formats::rpg_data::ItemDatabase,
+) -> Vec<DungeonAtlasEntry> {
+    let mut out: Vec<DungeonAtlasEntry> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    // 1. Seed curated Act 1–4 & Endgame zones with authentic zh-CN localization.
+    for &(en, zh_n, path) in QUICK_ZONES {
+        if !vfs.exists(path) {
+            continue;
+        }
+        let norm = normalize_path(path);
+        seen_paths.insert(norm.clone());
+        let is_endgame = en.starts_with("Endgame");
+        let act = if is_endgame { 5 } else { act_for_zone(&norm) };
+        let rec_lv = zone_recommended_level(&norm, 0);
+        let is_boss = en.contains("Boss")
+            || en.contains("Grell")
+            || en.contains("Artificer")
+            || en.contains("Netherlord")
+            || en.contains("Djinni")
+            || en.contains("Tarroch");
+        out.push(DungeonAtlasEntry {
+            name_en: en.to_string(),
+            name_zh: zh_n.to_string(),
+            act,
+            min_level: rec_lv,
+            max_level: rec_lv + 3,
+            layout_path: norm.clone(),
+            floors: vec![norm],
+            is_town: zone_is_town(path),
+            is_boss,
+        });
+    }
+
+    // 2. Hydrate all 187 `MEDIA/DUNGEONS/*.DAT` entries (resolving multi-floor chains!).
+    let all_dungeons = item_db.load_all_dungeons(vfs);
+    for dd in all_dungeons {
+        let id_lc = dd.id.to_ascii_lowercase();
+        if id_lc.contains("mainmenu")
+            || id_lc.contains("test")
+            || id_lc.contains("cinematic")
+            || id_lc.contains("cutscene")
+            || id_lc.contains("debug")
+        {
+            continue;
+        }
+        let mut resolved_floors: Vec<String> = Vec::new();
+        for f in &dd.floors {
+            if let Some(rp) = resolve_dungeon_floor_path(vfs, f) {
+                if !resolved_floors.contains(&rp) {
+                    resolved_floors.push(rp);
+                }
+            }
+        }
+        if resolved_floors.is_empty() {
+            if let Some(ref rs) = dd.ruleset {
+                if let Some(rp) = resolve_dungeon_floor_path(vfs, rs) {
+                    resolved_floors.push(rp);
+                }
+            }
+        }
+        let Some(primary) = resolved_floors.first().cloned() else {
+            continue;
+        };
+
+        // If this DAT matches an existing curated entry, enrich it with multi-floor links!
+        if let Some(existing) = out.iter_mut().find(|e| e.layout_path == primary) {
+            if resolved_floors.len() > existing.floors.len() {
+                existing.floors = resolved_floors;
+            }
+            if dd.min_level > 1 && existing.min_level <= 1 {
+                existing.min_level = dd.min_level;
+                existing.max_level = dd.max_level.max(dd.min_level + 2);
+            }
+            continue;
+        }
+        if !seen_paths.insert(primary.clone()) {
+            continue;
+        }
+        let act = if primary.contains("maproom")
+            || primary.contains("phase_beast")
+            || primary.contains("phasebeast")
+            || primary.contains("tarroch")
+            || id_lc.contains("maproom")
+            || id_lc.contains("phase")
+        {
+            5
+        } else if dd.town_dungeon.contains("ACT4") || id_lc.starts_with("a4") {
+            4
+        } else if dd.town_dungeon.contains("ACT3") || id_lc.starts_with("a3") {
+            3
+        } else if dd.town_dungeon.contains("ACT2") || id_lc.starts_with("a2") {
+            2
+        } else if dd.town_dungeon.contains("ACT1") || id_lc.starts_with("a1") {
+            1
+        } else {
+            act_for_zone(&primary)
+        };
+        let is_boss = dd.dungeon_type.contains("BOSS")
+            || primary.contains("boss")
+            || id_lc.contains("boss")
+            || id_lc.contains("lair");
+        let display_en = if dd.display_name.is_empty() {
+            zone_display_name(&primary, false)
+        } else {
+            dd.display_name.clone()
+        };
+        let act_prefix_en = match act {
+            1 => "Act 1",
+            2 => "Act 2",
+            3 => "Act 3",
+            4 => "Act 4",
+            _ => "Endgame",
+        };
+        let act_prefix_zh = match act {
+            1 => "第一章",
+            2 => "第二章",
+            3 => "第三章",
+            4 => "第四章",
+            _ => "终局",
+        };
+        let name_en = format!("{act_prefix_en} · {display_en}");
+        let name_zh = format!("{act_prefix_zh} · {display_en}");
+        out.push(DungeonAtlasEntry {
+            name_en,
+            name_zh,
+            act,
+            min_level: dd.min_level.max(zone_recommended_level(&primary, 0)),
+            max_level: dd
+                .max_level
+                .max(dd.min_level + 2)
+                .max(zone_recommended_level(&primary, 0) + 2),
+            layout_path: primary,
+            floors: resolved_floors,
+            is_town: zone_is_town(&dd.dungeon_type),
+            is_boss,
+        });
+    }
+
+    out
+}
+
 /// Complete Act 1–4 + Endgame waypoint destinations for fast travel.
 pub const QUICK_ZONES: &[(&str, &str, &str)] = &[
     // ── Act 1: Vilderan ────────────────────────────────────────────────────
@@ -1009,7 +1225,12 @@ pub fn resolve_dungeon_target(vfs: &Vfs, target: &str) -> Option<(String, Option
         return None;
     }
     let norm = normalize_path(trimmed);
-    if norm.ends_with(".layout") && vfs.exists(&norm) {
+    if (norm.ends_with(".layout")
+        || norm.ends_with(".template")
+        || norm.ends_with(".levelset")
+        || norm.ends_with(".ruleset"))
+        && vfs.exists(&norm)
+    {
         return Some((norm, None));
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -2700,6 +2921,21 @@ fn finalize_world_spawn(
                 st,
                 world,
                 grounded,
+                &["jurick", "dissolv", "gem"],
+                "Jurick the Dissolver",
+                if vfs.exists("media/models/npcs/est_m/npc_esm_town_02.mesh") {
+                    "media/models/npcs/est_m/npc_esm_town_02.mesh"
+                } else {
+                    "media/models/npcs/est_m/npc_esm_town_01.mesh"
+                },
+                Vec3::new(-4.6, 0.0, -2.6),
+            );
+            spawn_town_service_npc_if_missing(
+                vfs,
+                pack,
+                st,
+                world,
+                grounded,
                 &["respec", "mystic"],
                 "Enclave Respec Mystic",
                 "media/models/npcs/est_f/npc_esf_town_02.mesh",
@@ -2759,16 +2995,38 @@ fn finalize_world_spawn(
     }
 }
 
-/// Apply zone-level HP and damage scaling uniformly to layout-spawned hostile monsters.
+/// Apply zone-level HP, damage, AI role, elemental armor, Champion affix & Boss profile scaling
+/// uniformly to layout-spawned hostile monsters.
 fn scale_existing_zone_monsters(world: &mut GameWorld, hp_scale: f32, dmg_scale: f32) {
-    if (hp_scale - 1.0).abs() <= 1e-3 && (dmg_scale - 1.0).abs() <= 1e-3 {
-        return;
-    }
+    let base_arm = ((hp_scale - 1.0) * 28.0).clamp(0.0, 160.0);
     for e in &mut world.entities {
         if e.kind == EntityKind::Monster && e.faction == Faction::Hostile {
-            e.max_hp = (e.max_hp * hp_scale).max(10.0);
-            e.hp = e.max_hp;
-            e.damage = (e.damage * dmg_scale).max(2.0);
+            if (hp_scale - 1.0).abs() > 1e-3 || (dmg_scale - 1.0).abs() > 1e-3 {
+                e.max_hp = (e.max_hp * hp_scale).max(10.0);
+                e.hp = e.max_hp;
+                e.damage = (e.damage * dmg_scale).max(2.0);
+            }
+            if e.ai_role == openrunic_world::MonsterAiRole::Melee {
+                e.ai_role = openrunic_world::MonsterAiRole::infer("", &e.name, &e.mesh_key);
+            }
+            if e.phys_armor <= 0.1 {
+                e.phys_armor = base_arm
+                    * if e.tier == MonsterTier::Boss {
+                        1.4
+                    } else {
+                        1.0
+                    };
+            }
+            if e.tier == MonsterTier::Champion && e.elite_affix.is_none() {
+                e.elite_affix = Some(openrunic_world::EliteAffix::from_seed(
+                    (e.id as u64).wrapping_mul(1103515245) ^ e.name.len() as u64,
+                ));
+            }
+            if e.tier == MonsterTier::Boss
+                && e.boss_profile == openrunic_world::BossProfile::Generic
+            {
+                e.boss_profile = openrunic_world::BossProfile::from_name(&e.name);
+            }
         }
     }
 }
@@ -3196,6 +3454,7 @@ fn populate_zone_encounters(
         let has_chest = world.scene.interactables.iter().any(|it| {
             !it.action.eq_ignore_ascii_case("LeaveArea")
                 && !it.action.eq_ignore_ascii_case("PhasePortal")
+                && !it.action.eq_ignore_ascii_case("PullLever")
         });
         if !has_chest {
             let cp = origin + Vec3::new(3.2, 0.0, 2.0);
@@ -3212,6 +3471,174 @@ fn populate_zone_encounters(
                     target: String::new(),
                     used: false,
                 });
+        }
+        // Dungeon Logic VM: Visible 3D Lever + Visible 3D Gate locked collider in regular dungeons!
+        // Only installs the gate collider when an actual visible gate mesh is present in VFS.
+        if is_dungeon && !is_boss_room && world.logic.doors.is_empty() {
+            let gate_mesh = [
+                "media/levelsets/catacomb/catacomb_wall_gate_01.mesh",
+                "media/levelsets/dragon/dragon_door_01.mesh",
+            ]
+            .into_iter()
+            .find(|p| vfs.exists(p));
+            let lever_mesh = [
+                "media/levelsets/props/catacomb_props/catacomb_lever_01.mesh",
+                "media/levelsets/dragon/dragon_floor_lever_01.mesh",
+            ]
+            .into_iter()
+            .find(|p| vfs.exists(p));
+            if let Some(gm_path) = gate_mesh {
+                let lever_id = 0x1E7E_0001u64;
+                let door_id = 0xD00D_0010u64;
+                let lp_pos = origin + Vec3::new(-3.2, 0.0, 3.0);
+                let lgy = world
+                    .collision
+                    .sample_ground_y_near(lp_pos.x, lp_pos.z, origin.y);
+                let dp_pos = origin + Vec3::new(0.0, 0.0, 6.2);
+                let dgy = world
+                    .collision
+                    .sample_ground_y_near(dp_pos.x, dp_pos.z, origin.y);
+                let gdir = gm_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if !world.meshes.contains_key(gm_path) {
+                    if let Ok(m) = load_mesh(vfs, pack, gm_path) {
+                        st.register_mesh_materials(vfs, world, gdir, &m);
+                        world.meshes.insert(gm_path.to_string(), m);
+                    }
+                }
+                if world.meshes.contains_key(gm_path) {
+                    let mut gate_ent = Entity::new(
+                        "Dungeon Vault Gate",
+                        EntityKind::Prop,
+                        Faction::Neutral,
+                        Vec3::new(dp_pos.x, dgy, dp_pos.z),
+                    );
+                    gate_ent.mesh_key = gm_path.to_string();
+                    gate_ent.layout_guid = door_id;
+                    gate_ent.invulnerable = true;
+                    gate_ent.shadow_radius = 1.2;
+                    world.spawn_entity(gate_ent);
+
+                    if let Some(lm_path) = lever_mesh {
+                        let ldir = lm_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                        if !world.meshes.contains_key(lm_path) {
+                            if let Ok(m) = load_mesh(vfs, pack, lm_path) {
+                                st.register_mesh_materials(vfs, world, ldir, &m);
+                                world.meshes.insert(lm_path.to_string(), m);
+                            }
+                        }
+                        if world.meshes.contains_key(lm_path) {
+                            let mut lev_ent = Entity::new(
+                                "Dungeon Gate Lever",
+                                EntityKind::Prop,
+                                Faction::Neutral,
+                                Vec3::new(lp_pos.x, lgy, lp_pos.z),
+                            );
+                            lev_ent.mesh_key = lm_path.to_string();
+                            lev_ent.layout_guid = lever_id;
+                            lev_ent.invulnerable = true;
+                            lev_ent.shadow_radius = 0.55;
+                            world.spawn_entity(lev_ent);
+                        }
+                    }
+
+                    world.collision.add_dynamic_aabb(
+                        door_id,
+                        dp_pos.x - 1.1,
+                        dp_pos.x + 1.1,
+                        dp_pos.z - 0.5,
+                        dp_pos.z + 0.5,
+                    );
+                    world.logic.doors.push(openrunic_world::LockedDoor {
+                        id: door_id,
+                        label: "Dungeon Vault Gate".into(),
+                        pos: Vec3::new(dp_pos.x, dgy, dp_pos.z),
+                        collider_id: door_id,
+                        locked: true,
+                        lever_id: Some(lever_id),
+                        unlock_on_wave_clear: false,
+                    });
+                    world
+                        .scene
+                        .interactables
+                        .push(openrunic_world::scene::Interactable {
+                            id: lever_id,
+                            position: Vec3::new(lp_pos.x, lgy, lp_pos.z),
+                            radius: 2.5,
+                            label: "Dungeon Gate Lever".into(),
+                            action: "PullLever".into(),
+                            target: String::new(),
+                            used: false,
+                        });
+                }
+            }
+        }
+        // Phase Beast challenge rooms: 2-wave WaveRoom arena + 45s timed survival trial!
+        if (lp.contains("phasebeast") || lp.contains("phase_beast"))
+            && world.logic.wave_rooms.is_empty()
+        {
+            world.logic.wave_rooms.push(openrunic_world::WaveRoom {
+                id: 0x9A5E_1001,
+                name: "Phase Beast Arena".into(),
+                center: origin,
+                radius: 8.5,
+                waves_total: 2,
+                waves_spawned: 0,
+                active: false,
+                cleared: false,
+                door_ids: Vec::new(),
+            });
+            world.logic.survival = Some(openrunic_world::SurvivalObjective {
+                id: 0x9A5E_2001,
+                label_en: "Phase Beast Survival Trial".into(),
+                label_zh: "相位兽秘境生存试炼".into(),
+                total_secs: 45.0,
+                remaining_secs: 45.0,
+                active: true,
+                completed: false,
+            });
+        }
+    }
+}
+
+/// If the loaded world is Floor 1 of a multi-floor dungeon in `atlas`, spawn a glowing
+/// `"Descend to Floor 2"` portal leading directly into the next floor!
+pub fn attach_multifloor_portal(world: &mut GameWorld, atlas: &[DungeonAtlasEntry]) {
+    let cur = normalize_path(&world.scene.source_path);
+    for entry in atlas {
+        if entry.floors.len() >= 2 {
+            if let Some(pos) = entry.floors.iter().position(|f| f == &cur) {
+                if let Some(next_floor) = entry.floors.get(pos + 1) {
+                    if world
+                        .scene
+                        .interactables
+                        .iter()
+                        .any(|it| normalize_path(&it.target) == *next_floor)
+                    {
+                        return;
+                    }
+                    let origin = world
+                        .player()
+                        .map(|p| p.transform.position)
+                        .unwrap_or(Vec3::ZERO);
+                    let ppos = origin + Vec3::new(4.2, 0.0, -3.6);
+                    let gy = world
+                        .collision
+                        .sample_ground_y_near(ppos.x, ppos.z, origin.y);
+                    world
+                        .scene
+                        .interactables
+                        .push(openrunic_world::scene::Interactable {
+                            id: 0xF100_0000 + (pos as u64 + 2),
+                            position: Vec3::new(ppos.x, gy, ppos.z),
+                            radius: 2.8,
+                            label: format!("Descend: Floor {}", pos + 2),
+                            action: "LeaveArea".into(),
+                            target: next_floor.clone(),
+                            used: false,
+                        });
+                    return;
+                }
+            }
         }
     }
 }
@@ -3303,8 +3730,68 @@ fn spawn_named_monster(
     mob.max_hp = hp;
     mob.damage = damage;
     mob.move_speed = 4.3;
+    mob.ai_role = openrunic_world::MonsterAiRole::infer("", name, mesh_path);
+    // Assign authentic 5-element armor profiles based on monster archetype & theme.
+    let base_arm = (hp * 0.14).clamp(6.0, 140.0);
+    let lc = format!(
+        "{} {}",
+        name.to_ascii_lowercase(),
+        mesh_path.to_ascii_lowercase()
+    );
+    mob.phys_armor = base_arm
+        * if mob.ai_role == openrunic_world::MonsterAiRole::Shielded {
+            1.45
+        } else {
+            1.0
+        };
+    mob.elem_armor = [
+        if lc.contains("fire")
+            || lc.contains("ember")
+            || lc.contains("warforge")
+            || lc.contains("nether")
+        {
+            base_arm * 1.4
+        } else {
+            base_arm * 0.45
+        },
+        if lc.contains("frost")
+            || lc.contains("ice")
+            || lc.contains("sturm")
+            || lc.contains("wraith")
+        {
+            base_arm * 1.4
+        } else {
+            base_arm * 0.45
+        },
+        if lc.contains("clockwork")
+            || lc.contains("automaton")
+            || lc.contains("alchemist")
+            || lc.contains("siege")
+        {
+            base_arm * 1.35
+        } else {
+            base_arm * 0.45
+        },
+        if lc.contains("blight")
+            || lc.contains("manticore")
+            || lc.contains("spider")
+            || lc.contains("undead")
+        {
+            base_arm * 1.4
+        } else {
+            base_arm * 0.45
+        },
+    ];
     if tier != MonsterTier::Normal {
         mob.promote_tier(tier);
+    }
+    if tier == MonsterTier::Champion {
+        let seed = (pos.x.to_bits() as u64).wrapping_mul(0x9e37_79b9)
+            ^ (pos.z.to_bits() as u64)
+            ^ (name.len() as u64);
+        mob.elite_affix = Some(openrunic_world::EliteAffix::from_seed(seed));
+    } else if tier == MonsterTier::Boss {
+        mob.boss_profile = openrunic_world::BossProfile::from_name(name);
     }
     let to_p = face_target - pos;
     mob.facing_yaw = to_p.x.atan2(to_p.z);
@@ -3534,6 +4021,44 @@ pub fn hydrate_world_quests(vfs: &Vfs, world: &mut GameWorld) {
                     .hydrate_from_dat(qid, &qd.title, dlg, qd.reward_xp, qd.reward_gold);
             }
         }
+    }
+}
+
+/// Hydrate playable dynamic sidequests from all 184 `MEDIA/QUESTS/*.DAT` files in `DATA.PAK`.
+pub fn hydrate_all_dat_quests(
+    vfs: &Vfs,
+    item_db: &mut openrunic_formats::rpg_data::ItemDatabase,
+    world: &mut GameWorld,
+) {
+    if !world.quests.dat_sidequests.is_empty() {
+        return;
+    }
+    let all_q = item_db.load_all_quests(vfs);
+    for qd in all_q {
+        if qd.id.is_empty()
+            || qd.title.trim().is_empty()
+            || qd.is_main
+            || qd.id.contains("test")
+            || qd.id.contains("debug")
+            || qd.id.contains("tutorial")
+        {
+            continue;
+        }
+        let hint = if !qd.objective_hint.is_empty() {
+            qd.objective_hint.as_str()
+        } else if !qd.summary.is_empty() {
+            qd.summary.as_str()
+        } else {
+            qd.title.as_str()
+        };
+        world.quests.register_dat_sidequest(
+            &qd.id,
+            &qd.title,
+            qd.act_hint,
+            qd.reward_xp,
+            qd.reward_gold,
+            hint,
+        );
     }
 }
 
@@ -4341,17 +4866,152 @@ pub fn spawn_skill_vfx(vfs: &Vfs, world: &mut GameWorld, skill_id: &str, pos: Ve
     }
 }
 
-/// Summon an animated Engineer Healing Bot (`media/models/pets/healbot/healbot.mesh`) beside the
-/// player for 22 seconds; replaces any older bot summon cleanly.
+/// Hydrate all 88 official `MEDIA/SETS/*.DAT` item sets + `MEDIA/AFFIXES/` bonuses into `world.sets`.
+pub fn hydrate_world_sets(
+    vfs: &Vfs,
+    item_db: &mut openrunic_formats::rpg_data::ItemDatabase,
+    world: &mut GameWorld,
+) {
+    if world.sets.sets.len() > 24 {
+        return;
+    }
+    let dat_sets = item_db.load_all_sets(vfs);
+    for ds in dat_sets {
+        if ds.id.is_empty() {
+            continue;
+        }
+        // Group raw `SetBonusTier`s by `pieces_required`.
+        let mut by_count: std::collections::BTreeMap<u8, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for bt in &ds.tiers {
+            by_count
+                .entry(bt.pieces_required.clamp(2, 8))
+                .or_default()
+                .push(bt.affix_name.clone());
+        }
+        let mut tiers: Vec<openrunic_world::RegisteredSetTier> = Vec::new();
+        for (req_count, affix_names) in by_count {
+            let mut tier = openrunic_world::RegisteredSetTier {
+                pieces_required: req_count,
+                ..Default::default()
+            };
+            let mut summary_parts: Vec<String> = Vec::new();
+            for aname in &affix_names {
+                if let Some(af) = item_db.get_affix(vfs, aname) {
+                    for ef in &af.effects {
+                        let val = ((ef.min + ef.max) * 0.5).max(ef.min);
+                        let ty = ef.effect_type.to_ascii_uppercase();
+                        if ty.contains("ARMOR") {
+                            let v = val.clamp(6.0, 220.0);
+                            tier.stats.push((openrunic_world::StatKind::Armor, v));
+                            summary_parts.push(format!("+{:.0} ARM", v));
+                        } else if ty.contains("HEALTH") || ty.contains("HP") {
+                            let v = val.clamp(15.0, 800.0);
+                            tier.stats.push((openrunic_world::StatKind::MaxHp, v));
+                            summary_parts.push(format!("+{:.0} HP", v));
+                        } else if ty.contains("MANA") || ty.contains("MP") {
+                            let v = val.clamp(10.0, 300.0);
+                            tier.stats.push((openrunic_world::StatKind::MaxMp, v));
+                            summary_parts.push(format!("+{:.0} MP", v));
+                        } else if ty.contains("CRITICAL") || ty.contains("CRIT") {
+                            let v = val.clamp(2.0, 18.0);
+                            tier.stats.push((openrunic_world::StatKind::CritChance, v));
+                            summary_parts.push(format!("+{:.0}% CRIT", v));
+                        } else if ty.contains("MAGIC FIND") || ty.contains("GOLD FIND") {
+                            let v = val.clamp(5.0, 50.0);
+                            tier.stats.push((openrunic_world::StatKind::GoldFind, v));
+                            summary_parts.push(format!("+{:.0}% GF", v));
+                        } else if ty.contains("STRENGTH") {
+                            let v = val.clamp(3.0, 40.0);
+                            tier.stats.push((openrunic_world::StatKind::Strength, v));
+                            summary_parts.push(format!("+{:.0} STR", v));
+                        } else if ty.contains("DEXTERITY") {
+                            let v = val.clamp(3.0, 40.0);
+                            tier.stats.push((openrunic_world::StatKind::Dexterity, v));
+                            summary_parts.push(format!("+{:.0} DEX", v));
+                        } else if ty.contains("FOCUS") || ty.contains("MAGIC") {
+                            let v = val.clamp(3.0, 40.0);
+                            tier.stats.push((openrunic_world::StatKind::Focus, v));
+                            summary_parts.push(format!("+{:.0} FOC", v));
+                        } else if ty.contains("VITALITY") || ty.contains("DEFENSE") {
+                            let v = val.clamp(3.0, 40.0);
+                            tier.stats.push((openrunic_world::StatKind::Vitality, v));
+                            summary_parts.push(format!("+{:.0} VIT", v));
+                        } else if ty.contains("BLOCK") {
+                            let v = val.clamp(3.0, 20.0);
+                            tier.block_pct += v;
+                            summary_parts.push(format!("+{:.0}% BLK", v));
+                        } else if ty.contains("DODGE") {
+                            let v = val.clamp(3.0, 20.0);
+                            tier.dodge_pct += v;
+                            summary_parts.push(format!("+{:.0}% DOD", v));
+                        } else if ty.contains("EXECUTE") {
+                            let v = val.clamp(4.0, 22.0);
+                            tier.execute_pct += v;
+                            summary_parts.push(format!("+{:.0}% EXE", v));
+                        } else if ty.contains("PERCENT DAMAGE") {
+                            let v = (val * 0.01).clamp(0.05, 0.35);
+                            tier.dmg_pct += v;
+                            summary_parts.push(format!("+{:.0}% DMG", v * 100.0));
+                        } else if ty.contains("DAMAGE") {
+                            let v = val.clamp(5.0, 140.0);
+                            if ef.damage_type.is_empty()
+                                || ef.damage_type.eq_ignore_ascii_case("PHYSICAL")
+                            {
+                                tier.stats.push((openrunic_world::StatKind::Damage, v));
+                                summary_parts.push(format!("+{:.0} DMG", v));
+                            } else {
+                                tier.stats.push((openrunic_world::StatKind::ElemDmg, v));
+                                summary_parts.push(format!("+{:.0} ELEM", v));
+                            }
+                        }
+                    }
+                }
+            }
+            // Guarantee meaningful scaling even if a set references an opaque hash-only affix.
+            if tier.stats.is_empty() && tier.dmg_pct <= 0.01 {
+                let pc = tier.pieces_required as f32;
+                tier.stats
+                    .push((openrunic_world::StatKind::Armor, pc * 10.0));
+                tier.stats
+                    .push((openrunic_world::StatKind::Damage, pc * 6.0));
+                tier.stats
+                    .push((openrunic_world::StatKind::MaxHp, pc * 22.0));
+                if tier.pieces_required >= 4 {
+                    tier.stats
+                        .push((openrunic_world::StatKind::CritChance, 6.0));
+                }
+                summary_parts.push(format!("+{:.0} DMG +{:.0} ARM", pc * 6.0, pc * 10.0));
+            }
+            summary_parts.truncate(3);
+            tier.summary = summary_parts.join(" ");
+            tiers.push(tier);
+        }
+        if !tiers.is_empty() {
+            world.sets.insert(openrunic_world::RegisteredSet {
+                id: ds.id.clone(),
+                name_en: ds.display_name.clone(),
+                name_zh: ds.display_name,
+                tiers,
+            });
+        }
+    }
+}
+
 /// Spawn any class summon (`healbot`, `spidermines`, `gunbot`, `sledgebot`, `wolfshade`,
-/// `astralally`, `shadowbrute`) beside `near_pos` using authentic `DATA.PAK` meshes.
+/// `astralally`, `shadowbrute`, `spell:skeleton`) scaled by skill `rank` using authentic `DATA.PAK` meshes.
 pub fn spawn_player_summon(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
     world: &mut GameWorld,
     skill_id: &str,
+    rank: u8,
     near_pos: Vec3,
 ) {
+    let tier = openrunic_world::skills::SkillDef::tier_level(rank.max(1));
+    let rank_dmg_scale = 1.0 + rank.saturating_sub(1) as f32 * 0.12;
+    let rank_ttl_bonus = rank.saturating_sub(1) as f32 * 1.5;
+    let is_ranged = matches!(skill_id, "gunbot" | "astralally");
     let (name, candidates, ttl, is_combat, explodes, dmg_mult, count): (
         &str,
         &[&str],
@@ -4364,7 +5024,7 @@ pub fn spawn_player_summon(
         "healbot" | "repairbot" => (
             "Healing Bot",
             &["media/models/pets/healbot/healbot.mesh"],
-            24.0,
+            24.0 + rank_ttl_bonus,
             false,
             false,
             0.0,
@@ -4376,11 +5036,11 @@ pub fn spawn_player_summon(
                 "media/models/monsters/crab/crab01.mesh",
                 "media/models/pets/healbot/healbot.mesh",
             ],
-            14.0,
+            14.0 + rank_ttl_bonus * 0.5,
             true,
             true,
-            1.45,
-            2,
+            1.45 * rank_dmg_scale,
+            (2 + (tier >= 1) as usize + (tier >= 3) as usize).min(4),
         ),
         "gunbot" => (
             "Gun Bot",
@@ -4388,10 +5048,10 @@ pub fn spawn_player_summon(
                 "media/models/monsters/automatons/gen1/automaton_gen1.mesh",
                 "media/models/pets/healbot/healbot.mesh",
             ],
-            22.0,
+            22.0 + rank_ttl_bonus,
             true,
             false,
-            0.95,
+            0.95 * rank_dmg_scale,
             1,
         ),
         "sledgebot" => (
@@ -4400,10 +5060,10 @@ pub fn spawn_player_summon(
                 "media/models/monsters/automatons/gen2/automaton_gen2.mesh",
                 "media/models/bosses/boss_robot/boss_robot.mesh",
             ],
-            26.0,
+            26.0 + rank_ttl_bonus,
             true,
             false,
-            1.55,
+            1.55 * rank_dmg_scale,
             1,
         ),
         "wolfshade" => (
@@ -4412,10 +5072,10 @@ pub fn spawn_player_summon(
                 "media/models/pets/wolf/wolf.mesh",
                 "media/models/pets/dog/dog.mesh",
             ],
-            22.0,
+            22.0 + rank_ttl_bonus,
             true,
             false,
-            1.30,
+            1.30 * rank_dmg_scale,
             1,
         ),
         "astralally" => (
@@ -4424,10 +5084,10 @@ pub fn spawn_player_summon(
                 "media/models/monsters/bone_golem/bone_golem_glow.mesh",
                 "media/models/monsters/cultists/caster/cultist_caster.mesh",
             ],
-            22.0,
+            22.0 + rank_ttl_bonus,
             true,
             false,
-            1.40,
+            1.40 * rank_dmg_scale,
             1,
         ),
         "shadowbrute" => (
@@ -4436,10 +5096,10 @@ pub fn spawn_player_summon(
                 "media/models/monsters/bone_golem/bone_golem.mesh",
                 "media/models/monsters/cultists/brute/cultist_brute.mesh",
             ],
-            24.0,
+            24.0 + rank_ttl_bonus,
             true,
             false,
-            1.45,
+            1.45 * rank_dmg_scale,
             1,
         ),
         "spell:skeleton" | "skeleton" => (
@@ -4448,10 +5108,10 @@ pub fn spawn_player_summon(
                 "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_melee.mesh",
                 "media/models/monsters/bone_golem/bone_golem.mesh",
             ],
-            26.0,
+            26.0 + rank_ttl_bonus,
             true,
             false,
-            1.30,
+            1.30 * rank_dmg_scale,
             1,
         ),
         _ => return,
@@ -4460,13 +5120,14 @@ pub fn spawn_player_summon(
     let Some(mesh_path) = candidates.iter().copied().find(|p| vfs.exists(p)) else {
         return;
     };
+    let max_active = if skill_id == "spidermines" { 5 } else { 4 };
     let mut existing_summons: Vec<u32> = world
         .entities
         .iter()
         .filter(|e| e.summon_ttl.is_some())
         .map(|e| e.id)
         .collect();
-    while existing_summons.len() + count > 3 {
+    while existing_summons.len() + count > max_active {
         if let Some(old_id) = existing_summons.first().copied() {
             world.entities.retain(|e| e.id != old_id);
             existing_summons.remove(0);
@@ -4506,6 +5167,7 @@ pub fn spawn_player_summon(
         bot.damage = (base_dmg * dmg_mult * pet_bonus).max(10.0);
         bot.summon_ttl = Some(ttl);
         bot.summon_is_combat = is_combat;
+        bot.summon_is_ranged = is_ranged;
         bot.summon_explodes = explodes;
         bot.heal_pulse_timer = if is_combat { 0.3 } else { 1.2 };
         if skill_id == "wolfshade" || skill_id == "astralally" {
@@ -4535,10 +5197,127 @@ pub fn spawn_healing_bot(
     world: &mut GameWorld,
     near_pos: Vec3,
 ) {
-    spawn_player_summon(vfs, pack, world, "healbot", near_pos);
+    spawn_player_summon(vfs, pack, world, "healbot", 1, near_pos);
 }
 
-/// Transform the hero's pet companion into a monster form from a caught fish (`ItemKind::Fish`).
+/// Roll a fish catch hydrated from the 48 official `MEDIA/UNITS/ITEMS/FISH/*.DAT` entries when available.
+pub fn roll_caught_fish(
+    vfs: &Vfs,
+    item_db: &mut openrunic_formats::rpg_data::ItemDatabase,
+    seed: u64,
+    uid: u64,
+) -> openrunic_world::ItemInstance {
+    let mut item = openrunic_world::roll_caught_fish(seed, uid);
+    if !item_db.fish_items.is_empty() {
+        let idx = (seed as usize) % item_db.fish_items.len();
+        if let Some(fdef) = item_db.load_fish_at(vfs, idx) {
+            let name_lc = fdef.id.to_ascii_lowercase();
+            let form_id = if fdef.is_return_fish || name_lc.contains("dog") {
+                openrunic_world::FISH_RETURN_FORM_ID
+            } else if fdef.transform_unit.is_none() && !fdef.stat_buffs.is_empty() {
+                let bt = fdef.stat_buffs[0].0.to_ascii_uppercase();
+                // Align with `fish_form_info`: 12=Crit, 13=Armor, 14=Gold Find, 15=Speed.
+                if bt.contains("CRIT") {
+                    12
+                } else if bt.contains("ARMOR") || bt.contains("DEFENSE") || bt.contains("RESIST") {
+                    13
+                } else if bt.contains("GOLD") || bt.contains("MAGIC") {
+                    14
+                } else {
+                    15
+                }
+            } else {
+                // Map parsed `transform_unit` onto the exact matching runtime monster form (`0..=11`),
+                // falling back to hash only for species not yet in the 12-form roster.
+                let unit_lc = fdef
+                    .transform_unit
+                    .as_deref()
+                    .unwrap_or(&name_lc)
+                    .to_ascii_lowercase();
+                if unit_lc.contains("crab") {
+                    2
+                } else if unit_lc.contains("spider") || unit_lc.contains("widow") {
+                    6
+                } else if unit_lc.contains("basilisk")
+                    || unit_lc.contains("lizard")
+                    || unit_lc.contains("vark")
+                {
+                    1
+                } else if unit_lc.contains("sturm")
+                    || unit_lc.contains("beorn")
+                    || unit_lc.contains("troll")
+                    || unit_lc.contains("warsnout")
+                {
+                    0
+                } else if unit_lc.contains("fire") && unit_lc.contains("bat")
+                    || unit_lc.contains("ember")
+                {
+                    3
+                } else if unit_lc.contains("bat")
+                    || unit_lc.contains("wraith")
+                    || unit_lc.contains("ghost")
+                {
+                    7
+                } else if unit_lc.contains("golem")
+                    || unit_lc.contains("bone")
+                    || unit_lc.contains("mimic")
+                {
+                    4
+                } else if unit_lc.contains("automaton")
+                    || unit_lc.contains("robot")
+                    || unit_lc.contains("clockwork")
+                {
+                    5
+                } else if unit_lc.contains("slug")
+                    || unit_lc.contains("blight")
+                    || unit_lc.contains("gel")
+                {
+                    8
+                } else if unit_lc.contains("assassin")
+                    || unit_lc.contains("shadow")
+                    || unit_lc.contains("stalker")
+                {
+                    10
+                } else if unit_lc.contains("brute") || unit_lc.contains("cultist") {
+                    9
+                } else if unit_lc.contains("chakawary")
+                    || unit_lc.contains("bird")
+                    || unit_lc.contains("strider")
+                {
+                    11
+                } else {
+                    let mut h = 0usize;
+                    for b in unit_lc.bytes() {
+                        h = h.wrapping_mul(31).wrapping_add(b as usize);
+                    }
+                    (h % 12) as u8
+                }
+            };
+            let is_perm = fdef.permanent || (!fdef.is_return_fish && seed.is_multiple_of(7));
+            item.kind = openrunic_world::ItemKind::Fish {
+                form_id,
+                permanent: is_perm
+                    && !openrunic_world::fish_is_stat_boost(form_id)
+                    && form_id != openrunic_world::FISH_RETURN_FORM_ID,
+            };
+            if !fdef.display_name.is_empty() {
+                item.name = fdef.display_name;
+            }
+            if !fdef.icon.is_empty() {
+                item.icon = fdef.icon;
+            }
+            if fdef.value > 0 {
+                item.value = fdef.value;
+            }
+        }
+    }
+    item
+}
+
+/// Apply a caught fish (`ItemKind::Fish`):
+/// - `form_id == FISH_RETURN_FORM_ID` (Dogfish): reverts pet back to its original species even if permanently transformed!
+/// - `form_id in 12..=15`: grants a 3-minute hero combat buff (`world.fish_buff`).
+/// - `form_id in 0..=11`: transforms the pet companion into that monster form (timed or permanent).
 pub fn apply_pet_fish_transform(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
@@ -4546,7 +5325,48 @@ pub fn apply_pet_fish_transform(
     form_id: u8,
     permanent: bool,
 ) -> Option<(&'static str, &'static str)> {
+    // 1. Specialty hero stat-boost fish (`12..=15`)!
+    if openrunic_world::fish_is_stat_boost(form_id) {
+        let (en, cn, _, _, _) = openrunic_world::fish_form_info(form_id);
+        world.fish_buff = Some((form_id, 180.0));
+        if let Some(pp) = world.player().map(|p| p.transform.position) {
+            world.particles.spawn_burst(
+                pp + Vec3::new(0.0, 1.0, 0.0),
+                22,
+                [1.0, 0.84, 0.28, 1.0],
+                4.8,
+            );
+            world.push_floating_text(pp + Vec3::new(0.0, 2.3, 0.0), en, [1.0, 0.86, 0.30, 1.0]);
+        }
+        return Some((en, cn));
+    }
+
     let pid = world.pet_id?;
+    // 2. Dogfish (`FISH_RETURN_FORM_ID = 255`): reverts pet even if permanently transformed!
+    if form_id == openrunic_world::FISH_RETURN_FORM_ID {
+        let mut burst_pos = None;
+        if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pid) {
+            if let Some(tf) = pet.pet_transform.take() {
+                if !tf.orig_mesh_key.is_empty() {
+                    pet.mesh_key = tf.orig_mesh_key;
+                }
+                pet.skeleton_key = tf.orig_skeleton_key;
+                pet.anim.play("Idle", true, 0.0);
+            }
+            burst_pos = Some(pet.transform.position);
+        }
+        if let Some(bp) = burst_pos {
+            world.particles.spawn_burst(
+                bp + Vec3::new(0.0, 0.9, 0.0),
+                20,
+                [0.65, 0.92, 1.0, 1.0],
+                4.2,
+            );
+        }
+        return Some(("Original Form", "恢复原貌"));
+    }
+
+    // 3. Monster transform fish (`0..=11`)!
     let (en, cn, mesh_path, dmg_mult, speed_mult) = openrunic_world::fish_form_info(form_id);
     if vfs.exists(mesh_path) && !world.meshes.contains_key(mesh_path) {
         if let Ok(mesh) = load_mesh(vfs, pack, mesh_path) {
@@ -4591,7 +5411,7 @@ pub fn apply_pet_fish_transform(
             orig_skeleton_key,
             dmg_mult,
             speed_mult,
-            remaining: if permanent { None } else { Some(120.0) },
+            remaining: if permanent { None } else { Some(180.0) },
         });
         burst_pos = Some(pet.transform.position);
     }
@@ -4787,5 +5607,48 @@ mod tests {
         scale_existing_zone_monsters(&mut world2, hp_s, dmg_s);
         let lm_after = world2.entities.iter().find(|e| e.id == lmid).unwrap();
         assert!(lm_after.max_hp > 300.0 && lm_after.damage > 45.0);
+    }
+
+    #[test]
+    #[ignore = "requires OPENRUNIC_DATA pointing at a local Torchlight II install"]
+    fn q1_q3_pak_hydration_sets_fish_dungeons_and_quests() {
+        let Some(root) = std::env::var_os("OPENRUNIC_DATA") else {
+            return;
+        };
+        let vfs = Vfs::open_game_dir(std::path::Path::new(&root)).unwrap();
+        let mut db = openrunic_formats::rpg_data::ItemDatabase::index(&vfs);
+        let mut world = GameWorld::new();
+        hydrate_world_sets(&vfs, &mut db, &mut world);
+        eprintln!(
+            "[q1-q3-test] sets={} fish_files={} dungeon_files={} quest_files={}",
+            world.sets.sets.len(),
+            db.fish_items.len(),
+            db.dungeons.len(),
+            db.quests.len()
+        );
+        assert!(
+            world.sets.sets.len() >= 80,
+            "expected >= 80 hydrated item sets, got {}",
+            world.sets.sets.len()
+        );
+        assert!(
+            db.fish_items.len() >= 40,
+            "expected >= 40 fish .DAT entries, got {}",
+            db.fish_items.len()
+        );
+        let atlas = build_dungeon_atlas(&vfs, &mut db);
+        eprintln!("[q1-q3-test] playable atlas entries={}", atlas.len());
+        assert!(
+            atlas.len() >= 45,
+            "expected >= 45 playable World Atlas dungeons/overworlds, got {}",
+            atlas.len()
+        );
+        hydrate_all_dat_quests(&vfs, &mut db, &mut world);
+        let side_n = world.quests.available_sidequests(0).len();
+        eprintln!("[q1-q3-test] playable sidequests={side_n}");
+        assert!(
+            side_n >= 50,
+            "expected >= 50 playable sidequests (30 curated + DAT-hydrated), got {side_n}"
+        );
     }
 }
