@@ -113,6 +113,47 @@ impl WeaponAnimStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PetStance {
+    #[default]
+    Aggressive,
+    Defensive,
+    Passive,
+}
+
+impl PetStance {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Aggressive => Self::Defensive,
+            Self::Defensive => Self::Passive,
+            Self::Passive => Self::Aggressive,
+        }
+    }
+
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::Aggressive, false) => "Aggressive",
+            (Self::Defensive, false) => "Defensive",
+            (Self::Passive, false) => "Passive",
+            (Self::Aggressive, true) => "主动攻击",
+            (Self::Defensive, true) => "防御护主",
+            (Self::Passive, true) => "被动跟随",
+        }
+    }
+}
+
+/// Active fish transformation on the player's pet companion (Torchlight II classic feature!).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PetTransform {
+    pub form_name_en: String,
+    pub form_name_zh: String,
+    pub mesh_key: String,
+    pub dmg_mult: f32,
+    pub speed_mult: f32,
+    /// `None` = permanent transformation (Giant/Permanent fish), `Some(secs)` = timed.
+    pub remaining: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum PetState {
     #[default]
@@ -329,10 +370,18 @@ pub struct Entity {
     /// Skinned overlay meshes (TL2 wardrobe heads & per-slot armor sets) sharing this entity's pose.
     pub modular_parts: Vec<ModularPart>,
     pub attachments: Vec<BoneAttachment>,
-    /// Remaining lifetime for temporary player summons (e.g. Engineer Healing Bot); `None` = permanent.
+    /// Remaining lifetime for temporary player summons (e.g. Healing Bot, Gun Bot, Wolf Shade); `None` = permanent.
     pub summon_ttl: Option<f32>,
-    /// Periodic pulse timer for support summons (e.g. Healing Bot aura).
+    /// True when this summon attacks hostile enemies (Gun Bot, Spider Mines, Sledgebot, Wolf Shade, Astral Ally, Shadowling).
+    pub summon_is_combat: bool,
+    /// True when this summon detonates on contact (Spider Mines).
+    pub summon_explodes: bool,
+    /// Periodic pulse timer for support summons (Healing Bot aura) or attack cooldown for combat summons.
     pub heal_pulse_timer: f32,
+    /// Pet combat stance (`Aggressive` / `Defensive` / `Passive`).
+    pub pet_stance: PetStance,
+    /// Active fish transformation on the player's pet (if fed a transformation fish).
+    pub pet_transform: Option<PetTransform>,
     /// Subtle RGB appearance tint (used for hero style/gear variants and elite/champion shading).
     pub tint: [f32; 3],
     pub template: Option<UnitTemplate>,
@@ -389,7 +438,11 @@ impl Entity {
             modular_parts: Vec::new(),
             attachments: Vec::new(),
             summon_ttl: None,
+            summon_is_combat: false,
+            summon_explodes: false,
             heal_pulse_timer: 0.0,
+            pet_stance: PetStance::Aggressive,
+            pet_transform: None,
             tint: [1.0; 3],
             template: None,
             anim: AnimController::default(),

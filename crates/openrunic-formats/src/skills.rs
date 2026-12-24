@@ -15,12 +15,16 @@ pub struct SkillTemplate {
     pub id: String,
     pub display_name: String,
     pub description: String,
+    pub tier1_desc: String,
+    pub tier2_desc: String,
+    pub tier3_desc: String,
     pub icon: String,
     pub animation: String,
     pub range: f32,
     pub mana_cost: f32,
     pub cooldown: f32,
     pub max_level: u8,
+    pub is_passive: bool,
 }
 
 impl SkillTemplate {
@@ -41,6 +45,21 @@ impl SkillTemplate {
             .filter(|s| !s.trim().is_empty())
             .map(|s| strip_tl2_color_codes(s.trim()))
             .unwrap_or_default();
+        let tier1_desc = root
+            .prop_str("TIER1_DESCRIPTION")
+            .or_else(|| root.prop_str("0x2BC58545"))
+            .map(|s| strip_tl2_color_codes(s.trim()))
+            .unwrap_or_default();
+        let tier2_desc = root
+            .prop_str("TIER2_DESCRIPTION")
+            .or_else(|| root.prop_str("0x1BC58545"))
+            .map(|s| strip_tl2_color_codes(s.trim()))
+            .unwrap_or_default();
+        let tier3_desc = root
+            .prop_str("TIER3_DESCRIPTION")
+            .or_else(|| root.prop_str("0x0BC58545"))
+            .map(|s| strip_tl2_color_codes(s.trim()))
+            .unwrap_or_default();
         let icon = root
             .prop_str("SKILL_ICON")
             .or_else(|| root.prop_str("0x9DF7ACF5"))
@@ -56,9 +75,9 @@ impl SkillTemplate {
             .to_ascii_uppercase();
         let mana_cost = if mana_tag.contains("VERYHIGH") {
             34.0
-        } else if mana_tag.contains("HIGH") {
-            26.0
-        } else if mana_tag.contains("LOW") {
+        } else if mana_tag.contains("HIGH") || mana_tag.contains("BIG") {
+            24.0
+        } else if mana_tag.contains("LOW") || mana_tag.contains("SMALL") {
             10.0
         } else if mana_tag.contains("NONE") || mana_tag.contains("ZERO") {
             0.0
@@ -77,16 +96,24 @@ impl SkillTemplate {
             .or_else(|| root.prop_i64("0x6F432F94"))
             .unwrap_or(15)
             .clamp(1, 15) as u8;
+        let is_passive = root
+            .prop_str("0x3C0B70DD")
+            .or_else(|| root.prop_str("PASSIVE"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("PASSIVE"));
         Some(Self {
             id,
             display_name,
             description,
+            tier1_desc,
+            tier2_desc,
+            tier3_desc,
             icon,
             animation,
             range,
             mana_cost,
             cooldown,
             max_level,
+            is_passive,
         })
     }
 }
@@ -101,7 +128,7 @@ pub fn skill_dir_for_class(class_id: u8) -> &'static str {
     }
 }
 
-/// Load primary skill `.DAT` templates for a single hero class (`media/skills/<cls>/<dir>/<dir>.dat`).
+/// Load primary skill `.DAT` templates for a single hero class (`media/skills/<cls>/*/*.dat`).
 pub fn load_class_skills(vfs: &Vfs, class_id: u8) -> HashMap<String, SkillTemplate> {
     let prefix = format!("media/skills/{}/", skill_dir_for_class(class_id));
     let mut out = HashMap::new();
@@ -127,6 +154,33 @@ pub fn load_class_skills(vfs: &Vfs, class_id: u8) -> HashMap<String, SkillTempla
                 };
                 out.entry(tpl.id.clone()).or_insert_with(|| tpl.clone());
                 out.entry(key).or_insert(tpl);
+            }
+        }
+    }
+    out
+}
+
+/// Load universal Spell Scroll `.DAT` templates under `media/skills/shared/`.
+pub fn load_shared_spells(vfs: &Vfs) -> HashMap<String, SkillTemplate> {
+    let prefix = "media/skills/shared/";
+    let mut out = HashMap::new();
+    for path in vfs.filter_suffixes(&[".dat"]) {
+        let Some(rest) = path.strip_prefix(prefix) else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() != 2 {
+            continue;
+        }
+        let dir = parts[0];
+        let stem = parts[1].trim_end_matches(".dat");
+        if dir != stem {
+            continue;
+        }
+        if let Ok(raw) = vfs.read(&path) {
+            if let Some(tpl) = SkillTemplate::parse_bytes(&raw) {
+                out.entry(tpl.id.clone()).or_insert_with(|| tpl.clone());
+                out.entry(dir.to_string()).or_insert(tpl);
             }
         }
     }

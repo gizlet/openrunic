@@ -4087,62 +4087,187 @@ pub fn spawn_skill_vfx(vfs: &Vfs, world: &mut GameWorld, skill_id: &str, pos: Ve
 
 /// Summon an animated Engineer Healing Bot (`media/models/pets/healbot/healbot.mesh`) beside the
 /// player for 22 seconds; replaces any older bot summon cleanly.
-pub fn spawn_healing_bot(
+/// Spawn any class summon (`healbot`, `spidermines`, `gunbot`, `sledgebot`, `wolfshade`,
+/// `astralally`, `shadowbrute`) beside `near_pos` using authentic `DATA.PAK` meshes.
+pub fn spawn_player_summon(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
     world: &mut GameWorld,
+    skill_id: &str,
     near_pos: Vec3,
 ) {
-    world.entities.retain(|e| e.summon_ttl.is_none());
-    let mesh_path = "media/models/pets/healbot/healbot.mesh";
-    if !vfs.exists(mesh_path) {
+    let (name, candidates, ttl, is_combat, explodes, dmg_mult, count): (
+        &str,
+        &[&str],
+        f32,
+        bool,
+        bool,
+        f32,
+        usize,
+    ) = match skill_id {
+        "healbot" | "repairbot" => (
+            "Healing Bot",
+            &["media/models/pets/healbot/healbot.mesh"],
+            24.0,
+            false,
+            false,
+            0.0,
+            1,
+        ),
+        "spidermines" => (
+            "Spider Mine",
+            &[
+                "media/models/monsters/crab/crab01.mesh",
+                "media/models/pets/healbot/healbot.mesh",
+            ],
+            14.0,
+            true,
+            true,
+            1.45,
+            2,
+        ),
+        "gunbot" => (
+            "Gun Bot",
+            &[
+                "media/models/monsters/automatons/gen1/automaton_gen1.mesh",
+                "media/models/pets/healbot/healbot.mesh",
+            ],
+            22.0,
+            true,
+            false,
+            0.95,
+            1,
+        ),
+        "sledgebot" => (
+            "Sledgebot",
+            &[
+                "media/models/monsters/automatons/gen2/automaton_gen2.mesh",
+                "media/models/bosses/boss_robot/boss_robot.mesh",
+            ],
+            26.0,
+            true,
+            false,
+            1.55,
+            1,
+        ),
+        "wolfshade" => (
+            "Wolf Shade",
+            &[
+                "media/models/pets/wolf/wolf.mesh",
+                "media/models/pets/dog/dog.mesh",
+            ],
+            22.0,
+            true,
+            false,
+            1.30,
+            1,
+        ),
+        "astralally" => (
+            "Astral Ally",
+            &[
+                "media/models/monsters/bone_golem/bone_golem_glow.mesh",
+                "media/models/monsters/cultists/caster/cultist_caster.mesh",
+            ],
+            22.0,
+            true,
+            false,
+            1.40,
+            1,
+        ),
+        "shadowbrute" => (
+            "Shadowling Brute",
+            &[
+                "media/models/monsters/bone_golem/bone_golem.mesh",
+                "media/models/monsters/cultists/brute/cultist_brute.mesh",
+            ],
+            24.0,
+            true,
+            false,
+            1.45,
+            1,
+        ),
+        _ => return,
+    };
+
+    let Some(mesh_path) = candidates.iter().copied().find(|p| vfs.exists(p)) else {
         return;
+    };
+    let mut existing_summons: Vec<u32> = world
+        .entities
+        .iter()
+        .filter(|e| e.summon_ttl.is_some())
+        .map(|e| e.id)
+        .collect();
+    while existing_summons.len() + count > 3 {
+        if let Some(old_id) = existing_summons.first().copied() {
+            world.entities.retain(|e| e.id != old_id);
+            existing_summons.remove(0);
+        } else {
+            break;
+        }
     }
+
+    let dir = mesh_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let mut st = LoaderState::new(vfs);
     if !world.meshes.contains_key(mesh_path) {
         let Ok(mesh) = load_mesh(vfs, pack, mesh_path) else {
             return;
         };
-        st.register_mesh_materials(vfs, world, "media/models/pets/healbot", &mesh);
+        st.register_mesh_materials(vfs, world, dir, &mesh);
         world.meshes.insert(mesh_path.to_string(), mesh);
     }
     let skel_ref = world
         .meshes
         .get(mesh_path)
         .and_then(|m| m.skeleton_name.clone());
-    let skel_key = attach_entity_skeleton(
-        vfs,
-        world,
-        "media/models/pets/healbot",
-        skel_ref.as_deref(),
-        None,
-        false,
-    );
-    let raw = near_pos + Vec3::new(-1.1, 0.0, -0.9);
-    let pos = world.collision.move_and_slide(raw, [0.0, 0.0], 0.35);
-    let mut bot = Entity::new("Healing Bot", EntityKind::Pet, Faction::Player, pos);
-    bot.mesh_key = mesh_path.to_string();
-    bot.skeleton_key = skel_key.clone();
-    bot.invulnerable = true;
-    bot.radius = 0.35;
-    bot.shadow_radius = 0.55;
-    bot.move_speed = 7.4;
-    bot.summon_ttl = Some(22.0);
-    bot.heal_pulse_timer = 1.2;
-    if let Some(ref sk) = skel_key {
-        if let Some(skel) = world.skeletons.get(sk) {
-            if let Some(idx) = skel.find_animation("Idle") {
-                bot.anim.play(&skel.animations[idx].name, true, 0.0);
+    let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None, false);
+    let base_dmg = world.player().map(|p| p.damage).unwrap_or(24.0);
+    let pet_bonus = 1.0 + world.skills.all_passive_bonuses().pet_dmg_pct;
+
+    for i in 0..count {
+        let ang = (i as f32) * 1.4 - 0.7;
+        let raw = near_pos + Vec3::new(ang.cos() * 1.3, 0.0, ang.sin() * 1.3);
+        let pos = world.collision.move_and_slide(raw, [0.0, 0.0], 0.38);
+        let mut bot = Entity::new(name, EntityKind::Pet, Faction::Player, pos);
+        bot.mesh_key = mesh_path.to_string();
+        bot.skeleton_key = skel_key.clone();
+        bot.invulnerable = true;
+        bot.radius = 0.38;
+        bot.shadow_radius = 0.58;
+        bot.move_speed = if explodes { 8.4 } else { 7.4 };
+        bot.damage = (base_dmg * dmg_mult * pet_bonus).max(10.0);
+        bot.summon_ttl = Some(ttl);
+        bot.summon_is_combat = is_combat;
+        bot.summon_explodes = explodes;
+        bot.heal_pulse_timer = if is_combat { 0.3 } else { 1.2 };
+        if skill_id == "wolfshade" || skill_id == "astralally" {
+            bot.tint = [0.55, 0.85, 1.0];
+        }
+        if let Some(ref sk) = skel_key {
+            if let Some(skel) = world.skeletons.get(sk) {
+                if let Some(idx) = skel.find_animation("Idle") {
+                    bot.anim.play(&skel.animations[idx].name, true, 0.0);
+                }
             }
         }
+        world.particles.spawn_burst(
+            pos + Vec3::new(0.0, 0.85, 0.0),
+            18,
+            [0.32, 0.98, 0.58, 1.0],
+            4.2,
+        );
+        world.spawn_entity(bot);
     }
-    world.particles.spawn_burst(
-        pos + Vec3::new(0.0, 0.85, 0.0),
-        18,
-        [0.32, 0.98, 0.58, 1.0],
-        4.2,
-    );
-    world.spawn_entity(bot);
+}
+
+#[allow(dead_code)]
+pub fn spawn_healing_bot(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    world: &mut GameWorld,
+    near_pos: Vec3,
+) {
+    spawn_player_summon(vfs, pack, world, "healbot", near_pos);
 }
 
 fn probe_anim_hit_time(vfs: &Vfs, mesh_dir: &str, clip: &str) -> Option<f32> {

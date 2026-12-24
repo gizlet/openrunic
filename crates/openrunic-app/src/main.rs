@@ -717,6 +717,7 @@ fn build_save_data(world: &GameWorld) -> SaveData {
         pet_id: prof.pet_id,
         pet_name: prof.pet_name.clone(),
         difficulty: prof.difficulty,
+        ng_plus: prof.ng_plus,
         hardcore: prof.hardcore,
         dead: prof.dead,
         layout: world.scene.source_path.clone(),
@@ -750,6 +751,8 @@ fn build_save_data(world: &GameWorld) -> SaveData {
         skill_points: world.skills.skill_points,
         learned_skills: world.skills.encode_ranks(),
         hotbar: world.skills.encode_hotbar(),
+        hero_spells: world.skills.hero_spells.clone(),
+        pet_spells: world.skills.pet_spells.clone(),
         saved_epoch_secs: SaveData::now_epoch_secs(),
     }
 }
@@ -766,6 +769,7 @@ fn profile_from_save(save: &SaveData) -> PlayerProfile {
         pet_id: save.pet_id,
         pet_name: save.pet_name.clone(),
         difficulty: save.difficulty,
+        ng_plus: save.ng_plus,
         hardcore: save.hardcore,
         dead: save.dead,
         weapon_name: cls.weapon_name.to_string(),
@@ -814,6 +818,8 @@ fn apply_save_to_world(
         &save.learned_skills,
         &save.hotbar,
     );
+    world.skills.hero_spells = save.hero_spells.clone();
+    world.skills.pet_spells = save.pet_spells.clone();
     if let Some(v) = vfs {
         loader::hydrate_world_skills(v, world);
         loader::hydrate_world_quests(v, world);
@@ -939,6 +945,7 @@ fn make_new_profile(
         pet_id,
         pet_name: pet_name.to_string(),
         difficulty: difficulty.min(3),
+        ng_plus: 0,
         hardcore,
         dead: false,
         weapon_name: cls.weapon_name.to_string(),
@@ -4745,8 +4752,24 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     play_bank_sfx(&mut audio, "SwordSwing", SFX_SWING, 1.0, Some(pos));
                     if let Some(ref v) = vfs {
                         loader::spawn_skill_vfx(v, &mut world, &skill_id, pos);
-                        if skill_id == "repairbot" {
-                            loader::spawn_healing_bot(v, pack.as_ref(), &mut world, pos);
+                        if matches!(
+                            skill_id.as_str(),
+                            "healbot"
+                                | "repairbot"
+                                | "spidermines"
+                                | "gunbot"
+                                | "sledgebot"
+                                | "wolfshade"
+                                | "astralally"
+                                | "shadowbrute"
+                        ) {
+                            loader::spawn_player_summon(
+                                v,
+                                pack.as_ref(),
+                                &mut world,
+                                &skill_id,
+                                pos,
+                            );
                         }
                     }
                 }

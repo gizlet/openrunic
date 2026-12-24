@@ -2785,6 +2785,8 @@ fn draw_inventory(
         if let Some(it) = item {
             let sp = art.icon(&it.icon).or(match it.kind {
                 ItemKind::Gem { .. } => art.icon_ember,
+                ItemKind::Fish { .. } => art.icon_hp_potion,
+                ItemKind::SpellScroll { .. } => art.icon_mp_potion,
                 _ => None,
             });
             if let Some(sp) = sp {
@@ -3150,8 +3152,9 @@ fn draw_skill_tree(
             Some(2) => " [5]",
             _ => "",
         };
+        let tier_tag = openrunic_world::SkillDef::tier_badge(rank);
         let hdr = format!(
-            "{} ({}/{}){bind_tag}",
+            "{} ({}/{}){tier_tag}{bind_tag}",
             def.display_name(zh),
             rank,
             def.max_level

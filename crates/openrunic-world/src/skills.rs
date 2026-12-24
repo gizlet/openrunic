@@ -1,5 +1,6 @@
-//! Torchlight II 4-class × 3-tree skill book, elemental buffs/debuffs, class Charge Bar /
-//! Frenzy overcharge, passive stat bonuses, and monster rank tiers.
+//! Torchlight II full 4-class × 3-tree × 10-skill (120 skills) skill book, Tier 5/10/15
+//! milestones, elemental buffs/debuffs, authentic 4-class Charge Bar mechanics, passive stat
+//! bonuses, and monster rank tiers.
 
 use std::collections::HashMap;
 
@@ -54,6 +55,12 @@ pub enum SkillKind {
     Nova,
     Buff,
     Passive,
+    /// Dash / teleport / leap skill that moves the hero before triggering its burst.
+    Blink,
+    /// Summons a combat or support companion (Healing Bot, Gun Bot, Spider Mines, Wolf Shade, Astral Ally, Shadowling).
+    Summon,
+    /// Drops a persistent pulsing elemental zone or allied pact aura on the ground.
+    Hazard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +115,24 @@ pub struct ActiveBuff {
     pub tick_accum: f32,
 }
 
+/// Aggregated bonuses from all 36 class passive skills across the 4 Torchlight II classes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PassiveBonuses {
+    pub dmg_pct: f32,
+    pub armor_pct: f32,
+    pub crit_pct: f32,
+    pub crit_dmg_pct: f32,
+    pub dodge_pct: f32,
+    pub block_pct: f32,
+    pub execute_pct: f32,
+    pub elem_dmg_pct: f32,
+    pub move_speed_pct: f32,
+    pub life_on_crit_pct: f32,
+    pub charge_rate_mult: f32,
+    pub pet_dmg_pct: f32,
+    pub poison_burst_chance: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct SkillDef {
     pub id: String,
@@ -117,6 +142,9 @@ pub struct SkillDef {
     pub name_zh: String,
     pub desc_en: String,
     pub desc_zh: String,
+    pub tier1_desc: String,
+    pub tier2_desc: String,
+    pub tier3_desc: String,
     pub icon: String,
     pub kind: SkillKind,
     pub element: Element,
@@ -148,24 +176,91 @@ impl SkillDef {
         }
     }
 
+    /// Torchlight II Tier milestone reached at ranks 5 (Tier 1), 10 (Tier 2), and 15 (Tier 3).
+    pub fn tier_level(rank: u8) -> u8 {
+        if rank >= 15 {
+            3
+        } else if rank >= 10 {
+            2
+        } else if rank >= 5 {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn tier_badge(rank: u8) -> &'static str {
+        match Self::tier_level(rank) {
+            3 => " [T3]",
+            2 => " [T2]",
+            1 => " [T1]",
+            _ => "",
+        }
+    }
+
     pub fn scaled_mult(&self, rank: u8) -> f32 {
-        self.dmg_mult * (1.0 + rank.saturating_sub(1) as f32 * 0.14)
+        let tier_bonus = match Self::tier_level(rank) {
+            3 => 1.55,
+            2 => 1.32,
+            1 => 1.16,
+            _ => 1.0,
+        };
+        self.dmg_mult * (1.0 + rank.saturating_sub(1) as f32 * 0.12) * tier_bonus
+    }
+
+    pub fn scaled_radius(&self, rank: u8) -> f32 {
+        let mult = match Self::tier_level(rank) {
+            3 => 1.48,
+            2 => 1.30,
+            1 => 1.15,
+            _ => 1.0,
+        };
+        self.radius * mult
+    }
+
+    pub fn scaled_count(&self, rank: u8) -> u8 {
+        self.count.saturating_add(Self::tier_level(rank)).min(9)
+    }
+
+    pub fn scaled_cooldown(&self, rank: u8) -> f32 {
+        let cdr = match Self::tier_level(rank) {
+            3 => 0.76,
+            2 => 0.84,
+            1 => 0.92,
+            _ => 1.0,
+        };
+        (self.cooldown * cdr).max(0.25)
     }
 
     pub fn scaled_mana(&self, rank: u8) -> f32 {
         if self.mana_cost <= 0.0 {
             0.0
         } else {
-            self.mana_cost + rank.saturating_sub(1) as f32 * 1.5
+            self.mana_cost + rank.saturating_sub(1) as f32 * 1.4
         }
     }
 
-    pub fn aoe_is_piercing(&self) -> bool {
-        self.radius <= 0.05
-            && matches!(
-                self.id.as_str(),
-                "magmaspear" | "arcbeam" | "snipershot" | "stormhatchet"
-            )
+    pub fn aoe_is_piercing(&self, rank: u8) -> bool {
+        Self::tier_level(rank) >= 3
+            || (self.radius <= 0.05
+                && matches!(
+                    self.id.as_str(),
+                    "magmaspear"
+                        | "arcbeam"
+                        | "snipershot"
+                        | "stormhatchet"
+                        | "blastcannon"
+                        | "glaivethrow"
+                        | "shadowshot"
+                ))
+    }
+
+    /// True if Engineer consumes 1 Charge Orb on cast for +45% empowered blast/shield.
+    pub fn consumes_engineer_charge(&self) -> bool {
+        matches!(
+            self.id.as_str(),
+            "flamehammer" | "emberhammer" | "forcefield" | "overload" | "tremor" | "emberquake"
+        )
     }
 }
 
@@ -198,6 +293,9 @@ fn mk(
         name_zh: name_zh.into(),
         desc_en: desc_en.into(),
         desc_zh: desc_zh.into(),
+        tier1_desc: String::new(),
+        tier2_desc: String::new(),
+        tier3_desc: String::new(),
         icon: icon.into(),
         kind,
         element,
@@ -213,995 +311,209 @@ fn mk(
     }
 }
 
+fn psv(
+    id: &str,
+    dat_key: &str,
+    tree_idx: usize,
+    name_en: &str,
+    name_zh: &str,
+    desc_en: &str,
+    desc_zh: &str,
+    icon: &str,
+    element: Element,
+) -> SkillDef {
+    mk(
+        id,
+        dat_key,
+        tree_idx,
+        name_en,
+        name_zh,
+        desc_en,
+        desc_zh,
+        icon,
+        SkillKind::Passive,
+        element,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0,
+        None,
+        0.0,
+    )
+}
+
 pub fn tree_names(class_id: u8) -> [(&'static str, &'static str); 3] {
     match class_id {
-        0 => [
-            ("Blitz", "突击"),
-            ("Construction", "构造"),
-            ("Aegis", "神盾"),
-        ],
-        1 => [("Warfare", "战技"), ("Lore", "秘术"), ("Sigil", "印记")],
-        2 => [("Inferno", "烈焰"), ("Frost", "冰霜"), ("Storm", "风暴")],
-        _ => [("Hunter", "猎手"), ("Tundra", "苔原"), ("Shadow", "暗影")],
+        0 => [("Blitz", "闪电强攻"), ("Construction", "机械构造"), ("Aegis", "神盾防御")],
+        1 => [("Warfare", "枪械战技"), ("Lore", "秘术回旋"), ("Sigil", "暗影符印")],
+        2 => [("Inferno", "烈焰炼狱"), ("Frost", "极寒霜冻"), ("Storm", "雷霆风暴")],
+        _ => [("Hunter", "狂猎撕裂"), ("Tundra", "冻原寒霜"), ("Shadow", "暗影狼魂")],
     }
 }
 
+/// Complete 120 Torchlight II class skills (4 classes × 3 trees × 10 skills = 30 per class:
+/// 7 active + 3 passive per tree).
 pub fn default_class_skills(class_id: u8) -> Vec<SkillDef> {
     use BuffKind::{ArmorUp, DamageUp, Haste};
     use Element::*;
     use SkillKind::*;
     match class_id {
-        // Engineer (railman)
+        // ═══════════════════════════════════════════════════════════════════
+        // 0: ENGINEER (railman) — 30 skills
+        // ═══════════════════════════════════════════════════════════════════
         0 => vec![
-            mk(
-                "flamehammer",
-                "flamehammer",
-                0,
-                "Flame Hammer",
-                "烈焰之锤",
-                "Smash the ground in a fiery arc.",
-                "重锤砸地释放扇形烈焰冲击。",
-                "skillicon_flamehammer",
-                MeleeArc,
-                Fire,
-                14.0,
-                1.4,
-                3.4,
-                2.2,
-                1.65,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "seismicslam",
-                "seismicslam",
-                0,
-                "Seismic Slam",
-                "震地猛击",
-                "Shatter the earth around you, burning foes.",
-                "震裂四周地面并灼烧敌人。",
-                "skillicon_seismicslam",
-                Nova,
-                Fire,
-                20.0,
-                3.5,
-                0.0,
-                4.4,
-                1.85,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "onslaught",
-                "onslaught",
-                0,
-                "Onslaught",
-                "猛攻",
-                "Strike ahead and trigger a shockwave.",
-                "猛烈前击并引发范围震荡。",
-                "skillicon_onslaught",
-                AoE,
-                Electric,
-                18.0,
-                2.8,
-                3.8,
-                2.8,
-                1.75,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "quake",
-                "quake",
-                0,
-                "Emberquake",
-                "余烬地震",
-                "Release 5 blazing fissures forward.",
-                "向前释放五道灼热裂隙。",
-                "skillicon_emberquake",
-                MultiShot,
-                Fire,
-                26.0,
-                4.5,
-                10.0,
-                1.6,
-                1.35,
-                5,
-                None,
-                0.0,
-            ),
-            mk(
-                "repairbot",
-                "repairbot",
-                1,
-                "Healing Bot",
-                "治疗机器人",
-                "Restore HP and boost armor briefly.",
-                "回复生命并在短时间内提升护甲。",
-                "skillicon_repairbot",
-                Buff,
-                Physical,
-                22.0,
-                8.0,
-                0.0,
-                0.0,
-                0.0,
-                1,
-                Some((ArmorUp, 8.0, 0.30)),
-                0.32,
-            ),
-            mk(
-                "blastcannon",
-                "blastcannon",
-                1,
-                "Blast Cannon",
-                "爆裂火炮",
-                "Fire a heavy explosive ember shell.",
-                "发射高爆余烬炮弹造成范围伤害。",
-                "skillicon_blastcannon",
-                Projectile,
-                Fire,
-                18.0,
-                2.2,
-                13.0,
-                2.4,
-                1.95,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "fusillade",
-                "fusillade",
-                1,
-                "Fusillade",
-                "齐射火箭",
-                "Launch a 3-rocket incendiary salvo.",
-                "发射三枚燃烧火箭弹幕。",
-                "skillicon_fusillade",
-                MultiShot,
-                Fire,
-                22.0,
-                3.2,
-                12.0,
-                1.4,
-                1.25,
-                3,
-                None,
-                0.0,
-            ),
-            mk(
-                "bulwark",
-                "bulwark",
-                1,
-                "Bulwark",
-                "壁垒 (被动)",
-                "Passive: +12% Armor per rank.",
-                "被动：每级提升 12% 护甲。",
-                "skillicon_bulwark",
-                Passive,
-                Physical,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0,
-                None,
-                0.0,
-            ),
-            mk(
-                "forcefield",
-                "forcefield",
-                2,
-                "Forcefield",
-                "力场护盾",
-                "Project a barrier reducing incoming damage.",
-                "展开能量护盾大幅降低所受伤害。",
-                "skillicon_forcefield",
-                Buff,
-                Electric,
-                24.0,
-                9.0,
-                0.0,
-                0.0,
-                0.0,
-                1,
-                Some((ArmorUp, 10.0, 0.38)),
-                0.0,
-            ),
-            mk(
-                "shieldbash",
-                "shieldbash",
-                2,
-                "Shield Bash",
-                "盾牌猛击",
-                "Bash enemies forward with heavy knockback.",
-                "用盾牌猛击前方敌人并击退。",
-                "skillicon_shieldbash",
-                MeleeArc,
-                Physical,
-                12.0,
-                2.0,
-                2.8,
-                1.8,
-                1.45,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "overload",
-                "overload",
-                2,
-                "Overload",
-                "过载爆发",
-                "Discharge an electric nova around you.",
-                "向四周释放强力雷电冲击波。",
-                "skillicon_overload",
-                Nova,
-                Electric,
-                24.0,
-                4.0,
-                0.0,
-                4.8,
-                2.05,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "emberhammer",
-                "emberhammer",
-                2,
-                "Ember Hammer",
-                "余烬重锤",
-                "Wide electrical arc sweep that shocks.",
-                "大范围雷电横扫并附加感电。",
-                "skillicon_emberhammer",
-                MeleeArc,
-                Electric,
-                16.0,
-                1.8,
-                3.6,
-                2.2,
-                1.70,
-                1,
-                None,
-                0.0,
-            ),
+            // Tree 0: Blitz (7 active + 3 passive)
+            mk("flamehammer", "flamehammer", 0, "Flame Hammer", "烈焰之锤", "Fiery overhead smash; consumes 1 Charge for extra splinters.", "重锤砸地释放扇形烈焰；消耗1格能量爆发额外火浪。", "skillicon_flamehammer", MeleeArc, Fire, 14.0, 1.3, 3.6, 2.4, 1.70, 1, None, 0.0),
+            mk("seismicslam", "seismicslam", 0, "Seismic Slam", "震地猛击", "Stomp the earth to ignite and stun surrounding enemies.", "震裂四周地面，灼烧并震慑周围敌人。", "skillicon_seismicslam", Nova, Fire, 18.0, 2.6, 0.0, 4.4, 1.45, 1, None, 0.0),
+            mk("onslaught", "onslaught", 0, "Onslaught", "雷霆突袭", "Leap into enemies with a heavy shockwave slam.", "腾空突进砸击目标并释放范围冲击波。", "skillicon_onslaught", Blink, Physical, 16.0, 3.0, 5.5, 3.2, 1.65, 1, None, 0.0),
+            mk("emberhammer", "emberhammer", 0, "Ember Hammer", "灰烬重锤", "Wide shield-breaking arc; Charge boosts damage by 45%.", "破盾大弧挥击，消耗能量大幅提升伤害。", "skillicon_emberhammer", MeleeArc, Physical, 15.0, 1.1, 3.8, 2.8, 1.60, 1, None, 0.0),
+            mk("stormburst", "shockdash", 0, "Storm Burst", "风暴突刺", "Jetpack dash firing lightning bolts and restoring HP.", "推进冲刺并释放闪电箭矢，命中恢复少量生命。", "skillicon_stormburst", Blink, Electric, 18.0, 2.8, 6.0, 2.6, 1.40, 3, None, 0.06),
+            mk("emberreach", "pull", 0, "Ember Reach", "灰烬之握", "Yank distant enemies into melee range with shock damage.", "将远处的敌人拉拽至身前并造成电击伤害。", "skillicon_emberreach", AoE, Electric, 14.0, 2.4, 8.5, 2.6, 1.15, 1, None, 0.0),
+            mk("emberquake", "quake", 0, "Emberquake", "灰烬地裂", "Unleash 8 flaming magma fissures radiating outward.", "砸击大地释放8道向外扩散的炽热熔岩裂隙。", "skillicon_emberquake", MultiShot, Fire, 28.0, 3.4, 9.5, 1.4, 1.35, 6, None, 0.0),
+            psv("heavylifting", "passives", 0, "Heavy Lifting", "重武器专精", "Boosts melee attack speed and stun chance.", "被动：提升近战重武器攻速与物理伤害。", "skillicon_heavylifting", Physical),
+            psv("supercharge", "weaponcharge", 0, "Supercharge", "超级充能", "Weapon hits generate faster Charge and bonus damage.", "被动：普攻充能速率提升并附带过载伤害。", "skillicon_supercharge", Electric),
+            psv("coupdegrace", "passives", 0, "Coup de Grace", "致命一击", "Stunned/shocked foes take heavy bonus electric damage.", "被动：提升暴击伤害与感电追加伤害。", "skillicon_coupdegrace", Electric),
+            // Tree 1: Construction (7 active + 3 passive)
+            mk("healbot", "repairbot", 1, "Healing Bot", "治疗机器人", "Deploy an autonomous Healing Bot pulsing HP & MP waves.", "部署治疗机器人伴随左右，周期恢复生命与法力。", "skillicon_healbot", Summon, Physical, 18.0, 8.0, 0.0, 0.0, 0.0, 1, Some((ArmorUp, 8.0, 14.0)), 0.16),
+            mk("blastcannon", "blastcannon", 1, "Blast Cannon", "爆裂加农炮", "Fire a piercing incendiary shell that shreds armor.", "发射穿透火焰炮弹并削弱敌人护甲。", "skillicon_blastcannon", Projectile, Fire, 16.0, 1.2, 12.5, 1.6, 1.75, 1, None, 0.0),
+            mk("spidermines", "spidermines", 1, "Spider Mines", "机械蜘蛛雷", "Release seeking explosive spider mines that hunt foes.", "释放机械蜘蛛雷自动寻敌并引爆火焰冲击。", "skillicon_spidermines", Summon, Fire, 20.0, 4.5, 0.0, 2.6, 1.40, 2, None, 0.0),
+            mk("gunbot", "machinegunbot", 1, "Gun Bot", "机枪机器人", "Deploy a combat Gun Bot firing rapid salvos at hostiles.", "部署自动机枪机器人，持续扫射周围敌人。", "skillicon_gunbot", Summon, Physical, 24.0, 10.0, 0.0, 0.0, 0.95, 1, None, 0.0),
+            mk("shockgrenade", "grenades", 1, "Shock Grenade", "震荡手雷", "Lob electric grenades that burst in an area shockwave.", "投掷感电手雷群，范围电击并减速敌人。", "skillicon_shockgrenade", MultiShot, Electric, 17.0, 2.0, 9.5, 2.0, 1.20, 3, None, 0.0),
+            mk("fusillade", "fusillade", 1, "Fusillade", "火箭齐射", "Launch a homing barrage of explosive fire rockets.", "发射多枚追踪火焰火箭覆盖前方区域。", "skillicon_fusillade", MultiShot, Fire, 22.0, 2.2, 12.0, 1.5, 1.15, 5, None, 0.0),
+            mk("sledgebot", "hammerbot", 1, "Sledgebot", "重锤机甲", "Summon a giant clockwork Sledgebot to crush foes.", "召唤重型发条战锤机甲协助碾压敌人。", "skillicon_sledgebot", Summon, Physical, 32.0, 14.0, 0.0, 0.0, 1.55, 1, None, 0.0),
+            psv("bulwark", "passives", 1, "Bulwark", "钢铁壁垒", "Permanently increases physical armor & damage reduction.", "被动：永久大幅提升物理护甲与减伤。", "skillicon_bulwark", Physical),
+            psv("fireandspark", "passives", 1, "Fire and Spark", "烈焰与火花", "Increases all Fire and Electric damage dealt.", "被动：永久提升全部火焰与闪电伤害。", "skillicon_fireandspark", Fire),
+            psv("chargedomin", "charges", 1, "Charge Domination", "能量主宰", "Slaying foes has a chance to instantly fill Charge.", "被动：击杀敌人加速充能并提升伤害。", "skillicon_chargedomination", Electric),
+            // Tree 2: Aegis (7 active + 3 passive)
+            mk("shieldbash", "shieldbash", 2, "Shield Bash", "盾牌猛击", "Slam forward with your shield, building Charge rapidly.", "持盾猛撞击退前方敌人并快速获取充能。", "skillicon_shieldbash", MeleeArc, Physical, 12.0, 1.5, 3.4, 2.6, 1.35, 1, Some((ArmorUp, 5.0, 18.0)), 0.0),
+            mk("forcefield", "forcefield", 2, "Forcefield", "力场护盾", "Project a protective energy barrier absorbing heavy hits.", "展开力场护盾，大幅提升护甲与生存能力。", "skillicon_forcefield", Buff, Electric, 20.0, 6.0, 0.0, 0.0, 0.0, 1, Some((ArmorUp, 12.0, 42.0)), 0.14),
+            mk("overload", "overload", 2, "Overload", "过载电涌", "Discharge a massive ring of crackling electric bolts.", "释放大范围过载电流新星，消耗能量伤害翻倍。", "skillicon_overload", Nova, Electric, 24.0, 3.6, 0.0, 5.6, 1.85, 1, None, 0.0),
+            mk("dynamofield", "vortex field", 2, "Dynamo Field", "磁力充能场", "Drop a crackling field that shocks foes and builds Charge.", "在脚下展开脉冲电场，持续电击敌人并充能。", "skillicon_dynamofield", Hazard, Electric, 16.0, 4.0, 0.0, 4.4, 0.72, 1, None, 0.0),
+            mk("tremor", "tremor", 2, "Tremor", "地震波", "Shockwave that weakens enemy damage and knocks foes back.", "释放广域地震波，击退并削弱周围敌人。", "skillicon_tremor", Nova, Physical, 22.0, 5.0, 0.0, 6.2, 1.50, 1, None, 0.0),
+            mk("immobcopter", "slowcopter", 2, "Immobilization Copter", "减速旋翼机", "Hovering drone slows and zaps enemies in range.", "部署减速旋翼机，持续电击并迟缓范围内敌人。", "skillicon_immobcopter", Hazard, Electric, 18.0, 7.0, 0.0, 5.0, 0.65, 1, None, 0.0),
+            mk("aegisoffate", "electrifiedshield", 2, "Aegis of Fate", "命运神盾", "Invoke divine armor surge and lightning retaliation.", "触发命运神盾护体，恢复生命并强化护甲与战意。", "skillicon_aegisoffate", Buff, Electric, 24.0, 9.0, 0.0, 0.0, 0.0, 1, Some((DamageUp, 10.0, 0.25)), 0.22),
+            psv("chargerecon", "armorcharge", 2, "Charge Reconstitution", "能量重构", "Spending Charge restores health over time.", "被动：提升暴击回血与防御护甲。", "skillicon_chargerecon", Electric),
+            psv("aegispassive", "tremorarmor", 2, "Aegis Mastery", "神盾专精", "Boosts shield block chance and damage mitigation.", "被动：永久提升盾牌格挡率与护甲。", "skillicon_aegis", Physical),
+            psv("swordandboard", "passives", 2, "Sword and Board", "剑盾合一", "Adds a percentage of shield armor to melee strikes.", "被动：提升近战伤害与格挡收益。", "skillicon_swordandboard", Physical),
         ],
-        // Outlander (wanderer)
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 1: OUTLANDER (wanderer) — 30 skills
+        // ═══════════════════════════════════════════════════════════════════
         1 => vec![
-            mk(
-                "rapidshot",
-                "rapidshot",
-                0,
-                "Rapid Fire",
-                "急速射击",
-                "Fire a 3-round volley in a tight spread.",
-                "快速射出三发扇形弹药。",
-                "skillicon_rapidfire",
-                MultiShot,
-                Physical,
-                12.0,
-                1.3,
-                13.0,
-                0.0,
-                0.95,
-                3,
-                None,
-                0.0,
-            ),
-            mk(
-                "chaosshot",
-                "chaosshot",
-                0,
-                "Chaos Burst",
-                "混沌连射",
-                "Spray 5 erratic bolts across a wide cone.",
-                "向宽广扇形区域倾泻五枚弹矢。",
-                "skillicon_chaosburst",
-                MultiShot,
-                Electric,
-                18.0,
-                2.4,
-                12.0,
-                0.0,
-                0.90,
-                5,
-                None,
-                0.0,
-            ),
-            mk(
-                "plaguedart",
-                "plaguedart",
-                0,
-                "Venomous Hail",
-                "剧毒箭雨",
-                "Call down a caustic blast ahead.",
-                "在前方降下剧毒爆炸伤害敌人。",
-                "skillicon_venomoushail",
-                AoE,
-                Poison,
-                22.0,
-                3.8,
-                8.0,
-                3.2,
-                1.90,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "snipershot",
-                "snipershot",
-                0,
-                "Sniper Shot",
-                "狙击射击",
-                "High-velocity piercing shot.",
-                "高威力穿透射击。",
-                "skillicon_snipershot",
-                Projectile,
-                Physical,
-                16.0,
-                2.0,
-                16.0,
-                0.0,
-                2.20,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "glaivethrow",
-                "glaivethrow",
-                1,
-                "Glaive Throw",
-                "回旋飞刃",
-                "Hurl a toxic glaive that pierces foes.",
-                "掷出一枚剧毒飞刃穿透敌人。",
-                "skillicon_glaivethrow",
-                Projectile,
-                Poison,
-                14.0,
-                1.2,
-                12.0,
-                1.2,
-                1.65,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "dartfan",
-                "dartfan",
-                1,
-                "Cursed Daggers",
-                "诅咒飞刀",
-                "Throw a fan of 5 poisoned daggers.",
-                "扇形掷出五把淬毒飞刀。",
-                "skillicon_curseddaggers",
-                MultiShot,
-                Poison,
-                18.0,
-                2.8,
-                10.0,
-                0.0,
-                0.92,
-                5,
-                None,
-                0.0,
-            ),
-            mk(
-                "tanglingshot",
-                "tanglingshot",
-                1,
-                "Tangling Shot",
-                "缠绕射击",
-                "Frost-snaring bolt that slows a pack.",
-                "发射冰寒缠绕箭矢减速敌群。",
-                "skillicon_tanglingshot",
-                Projectile,
-                Ice,
-                16.0,
-                2.6,
-                13.0,
-                2.4,
-                1.45,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "sandstorm",
-                "sandstorm",
-                1,
-                "Sandstorm",
-                "沙暴旋风",
-                "Unleash a whirling tempest around you.",
-                "在周围卷起撕裂敌人的风暴。",
-                "skillicon_sandstorm",
-                Nova,
-                Physical,
-                22.0,
-                4.2,
-                0.0,
-                4.5,
-                1.80,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "dash",
-                "dash",
-                2,
-                "Rune Vault",
-                "符文翻跃",
-                "Gain a burst of speed and shock nearby foes.",
-                "爆发移速并震慑周围敌人。",
-                "skillicon_runevault",
-                Buff,
-                Electric,
-                14.0,
-                4.5,
-                0.0,
-                0.0,
-                0.0,
-                1,
-                Some((Haste, 5.0, 0.30)),
-                0.0,
-            ),
-            mk(
-                "pacts",
-                "pacts",
-                2,
-                "Blade Pact",
-                "利刃契约",
-                "Empower attack damage & speed.",
-                "缔结契约大幅提升攻击力。",
-                "skillicon_bladepact",
-                Buff,
-                Physical,
-                20.0,
-                8.0,
-                0.0,
-                0.0,
-                0.0,
-                1,
-                Some((DamageUp, 8.0, 0.28)),
-                0.0,
-            ),
-            mk(
-                "repulsion",
-                "repulsion",
-                2,
-                "Repulsion Hex",
-                "排斥咒印",
-                "Blast enemies back with arcane force.",
-                "释放奥术脉冲震退周围敌人。",
-                "skillicon_repulsionhex",
-                Nova,
-                Ice,
-                18.0,
-                3.6,
-                0.0,
-                4.0,
-                1.50,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "sharethewealth",
-                "sharethewealth",
-                2,
-                "Share the Wealth",
-                "有福同享 (被动)",
-                "Passive: +4% DMG & +2% Crit per rank.",
-                "被动：每级 +4% 伤害与 +2% 暴击。",
-                "skillicon_sharethewealth",
-                Passive,
-                Physical,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0,
-                None,
-                0.0,
-            ),
+            // Tree 0: Warfare (7 active + 3 passive)
+            mk("rapidshot", "rapidshot", 0, "Rapid Fire", "疾风连射", "Spray a fan of armor-shredding high-velocity shots.", "扇形高速连射，击退并撕裂前方敌阵。", "skillicon_rapidfire", MultiShot, Physical, 13.0, 1.1, 12.0, 0.0, 0.88, 3, None, 0.0),
+            mk("dash", "dash", 0, "Rune Vault", "符文后跃", "Backflip away while leaving a blinding arcane blast.", "向后腾跃拉开身位并在原地引爆符文冲击。", "skillicon_runevault", Blink, Physical, 12.0, 2.2, 4.5, 3.0, 1.15, 1, Some((Haste, 3.5, 0.30)), 0.0),
+            mk("chaosshot", "chaosshot", 0, "Chaos Burst", "混沌散射", "Fire ricocheting elemental bolts in a wide spread.", "发射四散弹射的混沌能量箭矢。", "skillicon_chaosburst", MultiShot, Electric, 16.0, 1.4, 11.5, 0.0, 0.92, 5, None, 0.0),
+            mk("curseddaggers", "dartfan", 0, "Cursed Daggers", "诅咒飞刃", "Hurl a fan of poisoned daggers that weaken enemies.", "掷出扇形毒刃，造成剧毒伤害并削弱目标。", "skillicon_curseddaggers", MultiShot, Poison, 15.0, 1.6, 10.0, 0.0, 0.95, 5, None, 0.0),
+            mk("shatteringglaive", "explodingglaive", 0, "Shattering Glaive", "碎裂战轮", "Throw a heavy glaive that detonates into shrapnel.", "投出重型战轮，命中后剧烈爆裂溅射周围。", "skillicon_shatteringglaive", Projectile, Physical, 18.0, 1.8, 12.0, 2.4, 1.75, 1, None, 0.0),
+            mk("venomoushail", "plaguedart", 0, "Venomous Hail", "剧毒箭雨", "Call down waves of poisonous arrows over target area.", "召唤铺天盖地的剧毒箭雨覆盖前方区域。", "skillicon_venomoushail", Hazard, Poison, 24.0, 4.5, 9.0, 4.5, 0.85, 1, None, 0.0),
+            mk("snipershot", "snipershot", 0, "Vortex Shot", "狙击穿心", "Deadly piercing rifle shot with massive crit power.", "蓄力穿透射击，对直线目标造成毁灭伤害。", "skillicon_snipershot", Projectile, Physical, 16.0, 1.5, 14.0, 0.0, 2.15, 1, None, 0.0),
+            psv("longrange", "passives", 0, "Long Range Mastery", "远程专精", "Boosts ranged weapon damage and range.", "被动：永久提升远程武器伤害与暴击率。", "skillicon_longrangemastery", Physical),
+            psv("akimbo", "passives", 0, "Akimbo", "双枪大师", "Increases dual-wield execute chance and pistol damage.", "被动：大幅提升双持处决率与攻击伤害。", "skillicon_akimbo", Physical),
+            psv("dodgemastery", "passives", 0, "Dodge Mastery", "闪避大师", "Permanently increases dodge chance against all attacks.", "被动：永久大幅提升闪避几率。", "skillicon_dodgemastery", Physical),
+            // Tree 1: Lore (7 active + 3 passive)
+            mk("glaivethrow", "glaivethrow", 1, "Glaive Throw", "回旋战轮", "Hurl a toxic bouncing glaive that pierces foes.", "掷出剧毒回旋战轮，穿透并腐蚀沿途敌人。", "skillicon_glaivethrow", Projectile, Poison, 12.0, 0.85, 12.5, 0.8, 1.55, 1, None, 0.0),
+            mk("glaivesweep", "glaivesweep", 1, "Glaive Sweep", "战轮横扫", "360-degree spinning glaive slash knocking back all foes.", "360度高速战轮横扫，击退并重创四周敌人。", "skillicon_glaivesweep", Nova, Physical, 15.0, 1.9, 0.0, 4.2, 1.50, 1, None, 0.0),
+            mk("tanglingshot", "tanglingshot", 1, "Tangling Shot", "缠绕射击", "Ensnare enemies in venomous roots that slow and poison.", "射出剧毒藤蔓矢，束缚并持续毒伤范围敌人。", "skillicon_tanglingshot", AoE, Poison, 15.0, 2.4, 10.5, 3.4, 1.25, 1, None, 0.0),
+            mk("sandstorm", "sandstorm", 1, "Sandstorm", "狂暴沙尘", "Launch a whirling desert vortex knocking enemies skyward.", "召唤呼啸沙暴向前推进并撕裂敌人。", "skillicon_sandstorm", Projectile, Physical, 20.0, 2.8, 11.5, 2.5, 1.60, 1, None, 0.0),
+            mk("burningleap", "phantomflip", 1, "Burning Leap", "烈焰腾跃", "Vault forward in a fiery arc scorching everything below.", "化作烈焰弧光向前突进并灼烧落点敌人。", "skillicon_burningleap", Blink, Fire, 16.0, 2.6, 5.5, 3.0, 1.55, 1, None, 0.0),
+            mk("flamingglaives", "orbitglaive", 1, "Flaming Glaives", "烈焰环轮", "Orbiting flaming glaives incinerate nearby enemies.", "召唤环绕周身的炽热战轮，猛烈灼烧近身敌人。", "skillicon_flamingglaives", Nova, Fire, 20.0, 2.4, 0.0, 4.8, 1.75, 1, None, 0.0),
+            mk("bramblewall", "rootwall", 1, "Bramble Wall", "荆棘之墙", "Erupt toxic brambles that damage and slow foes.", "召唤剧毒荆棘屏障，持续割裂与毒害区域内敌人。", "skillicon_bramblewall", Hazard, Poison, 18.0, 4.5, 7.0, 3.8, 0.80, 1, None, 0.0),
+            psv("masterelements", "passives", 1, "Master of the Elements", "元素主宰", "Boosts Poison, Fire, Ice and Electric damage.", "被动：大幅提升全元素（毒/火/冰/电）伤害。", "skillicon_masteroftheelements", Poison),
+            psv("sharethewealth", "sharethewealth", 1, "Share the Wealth", "共享荣光", "Charge benefits extend to pet and boost crit & damage.", "被动：放大充能与宠物伤害，提升暴击率。", "skillicon_sharethewealth", Physical),
+            psv("poisonburst", "plague", 1, "Poison Burst", "剧毒爆裂", "Slain enemies have a chance to explode in a toxic cloud.", "被动：击杀敌人时有几率引发剧毒爆炸波及周围。", "skillicon_poisonburst", Poison),
+            // Tree 2: Sigil (7 active + 3 passive)
+            mk("shadowshot", "shadowshot", 2, "Shadowshot", "暗影魔弹", "Splits into seeking shadow bolts upon impact.", "射出暗影魔弹，命中后分裂追踪周边目标。", "skillicon_shadowshot", MultiShot, Poison, 16.0, 1.3, 12.5, 0.9, 1.05, 4, None, 0.0),
+            mk("banebreath", "zombiedust", 2, "Bane Breath", "灾厄吐息", "Cone of cursed mist that poisons and raises shadowlings.", "喷吐诅咒毒雾，造成剧毒伤害并唤醒暗影仆从。", "skillicon_banebreath", MeleeArc, Poison, 15.0, 1.8, 5.5, 3.2, 1.45, 1, None, 0.0),
+            mk("repulsionhex", "repulsion", 2, "Repulsion Hex", "斥力巫术", "Arcane ward knocking back any enemy who approaches.", "施加斥力护印，震退并电击试图靠近的敌人。", "skillicon_repulsionhex", Nova, Electric, 16.0, 3.4, 0.0, 4.6, 1.15, 1, Some((ArmorUp, 6.0, 16.0)), 0.0),
+            mk("stonepact", "pacts", 2, "Stone Pact", "磐石契约", "Inscribe a protective sigil granting armor & HP regen.", "在地面刻画磐石契约法阵，强化防御并持续回复。", "skillicon_stonepact", Buff, Physical, 18.0, 6.5, 0.0, 0.0, 0.0, 1, Some((ArmorUp, 11.0, 34.0)), 0.16),
+            mk("shadowmantle", "shadowmantle", 2, "Shadowmantle", "暗影披风", "Cloak in darkness for blazing haste and reflected shots.", "披覆暗影斗篷，提升移速攻速并增幅攻击力。", "skillicon_shadowmantle", Buff, Poison, 18.0, 7.0, 0.0, 0.0, 0.0, 1, Some((Haste, 9.0, 0.35)), 0.0),
+            mk("bladepact", "hexdeck", 2, "Blade Pact", "利刃契约", "Inscribe a lethal sigil empowering speed and armor shred.", "刻画利刃符印，爆发攻速与暴击输出。", "skillicon_bladepact", Buff, Physical, 18.0, 7.0, 0.0, 0.0, 0.0, 1, Some((DamageUp, 10.0, 0.30)), 0.0),
+            mk("shadowbrute", "summonbrute", 2, "Shadowling Brute", "暗影巨兽", "Summon a hulking Shadowling Brute to smash enemies.", "召唤狂暴的暗影巨兽为你冲锋陷阵。", "skillicon_shadowlingbrute", Summon, Poison, 28.0, 12.0, 0.0, 0.0, 1.45, 1, None, 0.0),
+            psv("shadowammo", "zombiepassive", 2, "Shadowling Ammo", "暗影弹药", "Adds poison damage and boosts summoned ally damage.", "被动：提升宠物与召唤物伤害及元素伤害。", "skillicon_shadowlingammo", Poison),
+            psv("deathritual", "deathspiral", 2, "Death Ritual", "死亡仪式", "Extends summon power and boosts critical strike damage.", "被动：强化暴击伤害与召唤物战力。", "skillicon_deathritual", Poison),
+            psv("shotgonne", "passives", 2, "Shotgonne Mastery", "霰弹枪专精", "Amplifies physical damage and crit chance.", "被动：提升武器伤害与暴击几率。", "skillicon_shotgonne", Physical),
         ],
-        // Embermage (arbiter)
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 2: EMBERMAGE (arbiter) — 30 skills
+        // ═══════════════════════════════════════════════════════════════════
         2 => vec![
-            mk(
-                "magmaspear",
-                "magmaspear",
-                0,
-                "Magma Spear",
-                "岩浆长矛",
-                "Launch a piercing spear of molten rock.",
-                "发射穿透敌人的炽热岩浆长矛。",
-                "skillicon_magmaspear",
-                Projectile,
-                Fire,
-                14.0,
-                1.1,
-                14.0,
-                0.0,
-                1.80,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "blazingpillar",
-                "blazingpillar",
-                0,
-                "Blazing Pillar",
-                "烈焰之柱",
-                "Erupt a fiery pillar at range.",
-                "在前方召唤喷涌的烈焰火柱。",
-                "skillicon_blazingpillar",
-                AoE,
-                Fire,
-                20.0,
-                3.0,
-                8.5,
-                3.0,
-                2.05,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "firenova",
-                "firenova",
-                0,
-                "Infernal Collapse",
-                "炼狱崩塌",
-                "Detonate a massive ring of flames.",
-                "在周身引爆炽热火焰冲击环。",
-                "skillicon_infernalcollapse",
-                Nova,
-                Fire,
-                22.0,
-                3.8,
-                0.0,
-                4.6,
-                1.95,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "firestorm",
-                "firestorm",
-                0,
-                "Firestorm",
-                "火焰风暴",
-                "Unleash 5 blazing bolts across the field.",
-                "释放五道烈焰冲击席卷战场。",
-                "skillicon_firestorm",
-                MultiShot,
-                Fire,
-                26.0,
-                4.5,
-                12.0,
-                1.6,
-                1.25,
-                5,
-                None,
-                0.0,
-            ),
-            mk(
-                "hailstones",
-                "hailstones",
-                1,
-                "Hailstorm",
-                "冰雹风暴",
-                "Drop freezing shards onto a target zone.",
-                "在目标区域降下冰雹冻结敌人。",
-                "skillicon_hailstorm",
-                AoE,
-                Ice,
-                18.0,
-                2.8,
-                9.0,
-                3.4,
-                1.75,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "icewave",
-                "icewave",
-                1,
-                "Frost Wave",
-                "寒霜冲击波",
-                "Send 3 piercing waves of ice forward.",
-                "向前释放三道穿透寒霜波。",
-                "skillicon_frostwave",
-                MultiShot,
-                Ice,
-                20.0,
-                2.6,
-                12.0,
-                0.0,
-                1.20,
-                3,
-                None,
-                0.0,
-            ),
-            mk(
-                "iceblast",
-                "iceblast",
-                1,
-                "Icy Blast",
-                "冰霜爆裂",
-                "Fire a dense bolt of chilling ember.",
-                "发射一枚强力寒冰爆裂弹。",
-                "skillicon_icyblast",
-                Projectile,
-                Ice,
-                14.0,
-                1.4,
-                13.0,
-                2.0,
-                1.70,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "frostbite",
-                "frostbite",
-                1,
-                "Frozen Fate",
-                "冰封宿命",
-                "Chill everything nearby & gain haste.",
-                "冻结四周敌人并短暂加速。",
-                "skillicon_frozenfate",
-                Nova,
-                Ice,
-                20.0,
-                4.5,
-                0.0,
-                4.2,
-                1.50,
-                1,
-                Some((Haste, 4.0, 0.25)),
-                0.0,
-            ),
-            mk(
-                "prismaticbolt",
-                "prismaticbolt",
-                2,
-                "Prismatic Bolt",
-                "棱光弹",
-                "Fire a dazzling burst of 5 arcane bolts.",
-                "发射五枚耀眼的奥术棱光弹。",
-                "skillicon_prismaticbolt",
-                MultiShot,
-                Electric,
-                14.0,
-                1.2,
-                14.0,
-                0.0,
-                0.92,
-                5,
-                None,
-                0.0,
-            ),
-            mk(
-                "shockbolt",
-                "shockbolt",
-                2,
-                "Shockbolts",
-                "闪电矢",
-                "Crackling triple lightning bolts.",
-                "释放三道跳跃闪电矢。",
-                "skillicon_shockbolts",
-                MultiShot,
-                Electric,
-                16.0,
-                1.8,
-                12.0,
-                0.0,
-                1.15,
-                3,
-                None,
-                0.0,
-            ),
-            mk(
-                "arcbeam",
-                "arcbeam",
-                2,
-                "Arc Beam",
-                "电弧射线",
-                "Piercing lance of high-voltage lightning.",
-                "发射高压穿透雷电射线。",
-                "skillicon_arcbeam",
-                Projectile,
-                Electric,
-                20.0,
-                2.2,
-                15.0,
-                0.0,
-                2.25,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "elementalboon",
-                "elementalboon",
-                2,
-                "Elemental Boon",
-                "元素赐福",
-                "Boost spell damage & armor.",
-                "全面提升元素伤害与护甲。",
-                "skillicon_elementalboon",
-                Buff,
-                Electric,
-                24.0,
-                9.0,
-                0.0,
-                0.0,
-                0.0,
-                1,
-                Some((DamageUp, 9.0, 0.32)),
-                0.0,
-            ),
+            // Tree 0: Inferno (7 active + 3 passive)
+            mk("magmaspear", "magmaspear", 0, "Magma Spear", "熔岩长矛", "Piercing lance of molten rock that burns enemies.", "发射穿透敌阵的炽热熔岩长矛并附带灼烧。", "skillicon_magmaspear", Projectile, Fire, 13.0, 0.9, 13.0, 0.0, 1.65, 1, None, 0.0),
+            mk("magmamace", "magmamace", 0, "Magma Mace", "熔岩重锤", "Conjure a giant fiery mace to smash foes in front.", "具现巨型熔岩战锤重击前方扇形敌人。", "skillicon_magmamace", MeleeArc, Fire, 16.0, 1.4, 3.8, 2.8, 1.80, 1, None, 0.0),
+            mk("firebombs", "firebomb", 0, "Firebombs", "烈焰炸弹", "Hurl exploding firebombs that leave burning embers.", "投掷爆裂火弹，范围引爆并灼烧目标。", "skillicon_firebombs", AoE, Fire, 17.0, 1.7, 10.0, 3.2, 1.60, 1, None, 0.0),
+            mk("blazingpillar", "blazingpillar", 0, "Blazing Pillar", "烈焰火柱", "Raise seeking pillars of flame that incinerate foes.", "召唤灼热火柱群持续焚烧区域内的敌人。", "skillicon_blazingpillar", Hazard, Fire, 22.0, 4.2, 8.5, 3.8, 0.90, 1, None, 0.0),
+            mk("infernalcollapse", "firenova", 0, "Infernal Collapse", "炼狱崩塌", "Detonate a massive fiery implosion at target point.", "在目标区域引爆炼狱火球，造成毁灭性火焰伤害。", "skillicon_infernalcollapse", AoE, Fire, 24.0, 3.2, 10.5, 4.2, 2.15, 1, None, 0.0),
+            mk("immolationaura", "flameaura", 0, "Immolation Aura", "献祭光环", "Cloak yourself in protective flames reducing damage taken.", "烈焰护体，大幅提升护甲与火焰反伤。", "skillicon_immolationaura", Buff, Fire, 18.0, 7.0, 0.0, 0.0, 0.0, 1, Some((ArmorUp, 12.0, 32.0)), 0.08),
+            mk("firestorm", "firestorm", 0, "Firestorm", "火焰风暴", "Rain down meteors that make enemies vulnerable to fire.", "召唤漫天火雨持续轰击并易伤大片敌人。", "skillicon_firestorm", Hazard, Fire, 28.0, 5.5, 9.5, 5.2, 1.05, 1, None, 0.0),
+            psv("chargemastery", "passives", 0, "Charge Mastery", "充能专精", "Skills fill the Embermage Charge bar much faster.", "被动：施法充能速度大幅提升，更快进入零蓝过载。", "skillicon_chargemastery", Fire),
+            psv("elemattune", "passives", 0, "Elemental Attunement", "元素调和", "Extends elemental burn/freeze/shock duration and damage.", "被动：永久提升全元素伤害与异常状态威力。", "skillicon_elemattune", Fire),
+            psv("firebrand", "passives", 0, "Fire Brand", "火焰烙印", "Deal heavy bonus fire damage against burning foes.", "被动：对燃烧敌人造成额外火焰伤害并提升暴击。", "skillicon_firebrand", Fire),
+            // Tree 1: Frost (7 active + 3 passive)
+            mk("hailstorm", "hailstones", 1, "Hailstorm", "冰雹风暴", "Call down freezing ice shards to chill and shatter foes.", "召唤冰雹倾泻目标区域，冻结并重创敌人。", "skillicon_hailstorm", AoE, Ice, 20.0, 2.5, 10.5, 3.8, 1.70, 1, None, 0.0),
+            mk("frostphase", "teleport", 1, "Frost Phase", "冰霜闪现", "Instantly teleport forward in a chilling burst of ice.", "瞬间向目标方向闪现并在落点引发寒冰爆裂。", "skillicon_frostphase", Blink, Ice, 12.0, 1.8, 6.8, 2.8, 1.15, 1, Some((Haste, 2.5, 0.25)), 0.0),
+            mk("elementalboon", "elementalboon", 1, "Elemental Boon", "元素恩赐", "Surge elemental power, armor and haste.", "全面激发元素魔力、防御与移速。", "skillicon_elementalboon", Buff, Ice, 20.0, 8.0, 0.0, 0.0, 0.0, 1, Some((DamageUp, 12.0, 0.30)), 0.12),
+            mk("frostwave", "icewave", 1, "Frost Wave", "寒冰冲击波", "Unleash a freezing glacier wave tearing through lines.", "释放多道寒冰裂浪，冻结并贯穿前方敌阵。", "skillicon_frostwave", MultiShot, Ice, 20.0, 1.8, 11.5, 1.2, 1.25, 3, None, 0.0),
+            mk("iceprison", "iceprison", 1, "Ice Prison", "寒冰牢笼", "Encase enemies in a ring of razor-sharp frost pillars.", "升起寒冰牢笼环绕敌人并造成持续冰霜伤害。", "skillicon_iceprison", Hazard, Ice, 22.0, 4.5, 9.0, 3.6, 0.85, 1, None, 0.0),
+            mk("astralally", "iceelemental", 1, "Astral Ally", "星界盟友", "Summon an arcane duplicate that casts elemental spells.", "召唤星界元素分身，自动施法轰击敌人。", "skillicon_astralally", Summon, Ice, 28.0, 12.0, 0.0, 0.0, 1.40, 1, None, 0.0),
+            mk("icyblast", "iceblast", 1, "Icy Blast", "寒冰齐射", "Fire a dense volley of 5 piercing ice spikes.", "扇形喷射5枚穿透冰锥，造成高额冰冻伤害。", "skillicon_icyblast", MultiShot, Ice, 15.0, 1.2, 11.0, 0.0, 0.90, 5, None, 0.0),
+            psv("staffmastery", "passives", 1, "Staff Mastery", "法杖专精", "Boosts elemental penetration and weapon damage.", "被动：提升法术与法杖基础伤害。", "skillicon_staffmastery", Ice),
+            psv("frozenfate", "frozen soul", 1, "Frozen Fate", "冰封宿命", "Slaying enemies freezes nearby foes and boosts armor.", "被动：提升护甲与冰霜控制伤害。", "skillicon_frozenfate", Ice),
+            psv("icebrand", "passives", 1, "Ice Brand", "寒冰烙印", "Deal heavy bonus frost damage against frozen foes.", "被动：对冻结敌人造成额外寒冰与暴击伤害。", "skillicon_icebrand", Ice),
+            // Tree 2: Storm (7 active + 3 passive)
+            mk("prismaticbolt", "prismaticbolt", 2, "Prismatic Bolt", "棱镜魔箭", "Fire 5 homing elemental bolts of Fire, Ice, Shock & Poison.", "发射5枚四系追踪棱镜魔箭，触发全元素异常。", "skillicon_prismaticbolt", MultiShot, Electric, 15.0, 1.1, 13.0, 0.0, 0.85, 5, None, 0.0),
+            mk("shockingburst", "shock", 2, "Shocking Burst", "电击爆发", "Channel crackling arcs of lightning in a forward cone.", "向正前方释放狂暴雷电弧光并触发感电。", "skillicon_shockingburst", MeleeArc, Electric, 14.0, 1.0, 5.2, 3.0, 1.55, 1, None, 0.0),
+            mk("thunderlocus", "storm", 2, "Thunder Locus", "雷霆之眼", "Summon a stationary storm orb striking nearby foes.", "召唤雷霆法球悬空持续降下连锁闪电。", "skillicon_thunderlocus", Hazard, Electric, 22.0, 5.0, 9.0, 4.8, 0.95, 1, None, 0.0),
+            mk("arcbeam", "arcbeam", 2, "Arc Beam", "电弧射线", "Piercing beam of pure lightning that chains on kill.", "发射高压贯穿电弧光束，造成极高闪电伤害。", "skillicon_arcbeam", Projectile, Electric, 18.0, 1.4, 13.5, 0.0, 1.95, 1, None, 0.0),
+            mk("shockbolts", "shockbolt", 2, "Shockbolts", "电弧弹幕", "Release erratic bouncing electric orbs along the ground.", "释放多枚贴地弹跳的高压电球轰击前方。", "skillicon_shockbolts", MultiShot, Electric, 17.0, 1.5, 11.5, 0.8, 0.95, 4, None, 0.0),
+            mk("deathsbounty", "rejuvenatingkill", 2, "Death's Bounty", "死神赏赐", "Curse enemies so hits drain life and mana back to you.", "诅咒前方敌人，造成伤害并恢复自身生命。", "skillicon_deathsbounty", AoE, Electric, 16.0, 3.2, 9.5, 3.6, 1.30, 1, None, 0.14),
+            mk("shockingorb", "shockorb", 2, "Shocking Orb", "雷霆法球", "Slow-moving orb that radiates lightning bolts as it travels.", "发射缓慢推进的巨型雷球，沿途轰击周围敌人。", "skillicon_shockingorb", Projectile, Electric, 22.0, 2.2, 13.0, 2.8, 1.90, 1, None, 0.0),
+            psv("prismaticrift", "portal", 2, "Prismatic Rift", "棱镜裂隙", "Boosts dodge chance and arcane teleport resilience.", "被动：提升闪避率与移动速度。", "skillicon_prismaticrift", Electric),
+            psv("wandchaos", "wandchaos", 2, "Wand Chaos", "魔杖混沌", "Basic attacks & skills gain bonus elemental crit power.", "被动：提升元素伤害与暴击几率。", "skillicon_wandchaos", Electric),
+            psv("lightningbrand", "passives", 2, "Lightning Brand", "雷霆烙印", "Deal heavy bonus lightning damage against shocked foes.", "被动：对感电敌人追加雷霆伤害并强化暴击伤害。", "skillicon_lightningbrand", Electric),
         ],
-        // Berserker
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 3: BERSERKER (berserker) — 30 skills
+        // ═══════════════════════════════════════════════════════════════════
         _ => vec![
-            mk(
-                "eviscerate",
-                "eviscerate",
-                0,
-                "Eviscerate",
-                "开膛破肚",
-                "Tear into foes in a wide melee arc.",
-                "在宽广扇形内撕裂前方敌人。",
-                "skillicon_eviscerate",
-                MeleeArc,
-                Physical,
-                12.0,
-                1.2,
-                3.3,
-                2.0,
-                1.75,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "howl",
-                "howl",
-                0,
-                "Howl",
-                "野性咆哮",
-                "Unleash a terrifying roar & chill nearby foes.",
-                "发出震耳咆哮震慑并减速敌人。",
-                "skillicon_howl",
-                Nova,
-                Ice,
-                16.0,
-                4.0,
-                0.0,
-                4.6,
-                1.20,
-                1,
-                Some((DamageUp, 6.0, 0.20)),
-                0.0,
-            ),
-            mk(
-                "bigstrike",
-                "bigstrike",
-                0,
-                "Raze",
-                "重劈",
-                "A crushing single-arc finisher.",
-                "蓄力发出毁灭性的致命重击。",
-                "skillicon_raze",
-                MeleeArc,
-                Physical,
-                18.0,
-                2.0,
-                3.0,
-                1.8,
-                2.30,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "battlerage",
-                "battlerage",
-                0,
-                "Battle Rage",
-                "战斗狂怒",
-                "Surge with raw damage & speed.",
-                "激发出狂暴的攻击力与移速。",
-                "skillicon_battlerage",
-                Buff,
-                Physical,
-                22.0,
-                8.5,
-                0.0,
-                0.0,
-                0.0,
-                1,
-                Some((DamageUp, 8.0, 0.35)),
-                0.0,
-            ),
-            mk(
-                "icebreath",
-                "icebreath",
-                1,
-                "Frost Breath",
-                "寒冰吐息",
-                "Exhale a cone of 3 freezing shards.",
-                "向前吐出三道刺骨寒冰锥。",
-                "skillicon_frostbreath",
-                MultiShot,
-                Ice,
-                14.0,
-                1.8,
-                8.5,
-                0.0,
-                1.15,
-                3,
-                None,
-                0.0,
-            ),
-            mk(
-                "stormhatchet",
-                "stormhatchet",
-                1,
-                "Storm Hatchet",
-                "风暴战斧",
-                "Hurl a piercing spectral lightning axe.",
-                "掷出一把穿透敌人的雷电灵斧。",
-                "skillicon_stormhatchet",
-                Projectile,
-                Electric,
-                14.0,
-                1.5,
-                12.0,
-                0.0,
-                1.70,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "shatter",
-                "shatter",
-                1,
-                "Northern Rage",
-                "北境之怒",
-                "Erupt in a devastating icy nova.",
-                "爆发毁灭性的寒冰新星。",
-                "skillicon_northernrage",
-                Nova,
-                Ice,
-                24.0,
-                4.2,
-                0.0,
-                4.8,
-                2.05,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "permafrost",
-                "permafrost",
-                1,
-                "Permafrost",
-                "永冻寒潮",
-                "Blast a frozen zone ahead.",
-                "在前方引爆永冻寒潮。",
-                "skillicon_permafrost",
-                AoE,
-                Ice,
-                20.0,
-                3.5,
-                7.0,
-                3.6,
-                1.80,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "shadowleap",
-                "shadowleap",
-                2,
-                "Shadow Burst",
-                "暗影突袭",
-                "Heal slightly and surge with haste.",
-                "回复少量生命并爆发移速。",
-                "skillicon_shadowburst",
-                Buff,
-                Electric,
-                16.0,
-                4.5,
-                0.0,
-                0.0,
-                0.0,
-                1,
-                Some((Haste, 4.5, 0.32)),
-                0.18,
-            ),
-            mk(
-                "battlestandard",
-                "battlestandard",
-                2,
-                "Battle Standard",
-                "战旗",
-                "Plant a spirit banner boosting armor.",
-                "插下战旗大幅提升自身护甲。",
-                "skillicon_battlestandard",
-                Buff,
-                Electric,
-                24.0,
-                9.0,
-                0.0,
-                0.0,
-                0.0,
-                1,
-                Some((ArmorUp, 10.0, 0.35)),
-                0.0,
-            ),
-            mk(
-                "shadowbind",
-                "shadowbind",
-                2,
-                "Shadowbind",
-                "暗影锁链",
-                "Shock nearby foes in a wide pulse.",
-                "释放暗影雷电脉冲震击四周。",
-                "skillicon_shadowbind",
-                Nova,
-                Electric,
-                20.0,
-                3.8,
-                0.0,
-                4.4,
-                1.75,
-                1,
-                None,
-                0.0,
-            ),
-            mk(
-                "redwolf",
-                "redwolf",
-                2,
-                "Red Wolf",
-                "赤狼之魂 (被动)",
-                "Passive: +6% DMG per rank.",
-                "被动：每级提升 6% 伤害。",
-                "skillicon_redwolf",
-                Passive,
-                Physical,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0,
-                None,
-                0.0,
-            ),
+            // Tree 0: Hunter (7 active + 3 passive)
+            mk("eviscerate", "eviscerate", 0, "Eviscerate", "开膛破肚", "Vicious claw cleave tearing through all enemies ahead.", "狂野利爪扇形撕裂，造成极高近战爆发。", "skillicon_eviscerate", MeleeArc, Physical, 12.0, 1.1, 3.5, 2.5, 1.72, 1, None, 0.0),
+            mk("howl", "howl", 0, "Howl", "野性战嚎", "Terrifying roar that slows foes and boosts attack power.", "震慑四周敌人并激发自身狂暴攻击力。", "skillicon_howl", Nova, Physical, 14.0, 4.0, 0.0, 5.2, 0.85, 1, Some((DamageUp, 8.0, 0.28)), 0.0),
+            mk("raze", "bigstrike", 0, "Raze", "重拳破击", "Focused uppercut delivering massive single-target burst.", "蓄力猛击造成超高单体爆发与击飞。", "skillicon_raze", MeleeArc, Physical, 14.0, 1.0, 3.2, 1.8, 2.15, 1, None, 0.0),
+            mk("wolfstrike", "wolfstrike", 0, "Wolfstrike", "孤狼突袭", "Lunge forward with spectral jaws shredding enemies.", "化身幽灵巨狼向前猛扑撕碎沿途敌人。", "skillicon_wolfstrike", Blink, Physical, 16.0, 2.4, 5.8, 2.6, 1.75, 1, None, 0.0),
+            mk("battlerage", "battlerage", 0, "Battle Rage", "战斗怒火", "Enter a furious stance scaling damage & armor with foes.", "激发战斗怒意，大幅提升伤害与护甲。", "skillicon_battlerage", Buff, Physical, 18.0, 7.5, 0.0, 0.0, 0.0, 1, Some((DamageUp, 12.0, 0.34)), 0.0),
+            mk("rupture", "implodingstrike", 0, "Rupture", "血肉爆裂", "Impale a target so they violently explode in flames.", "重击目标并引爆烈焰冲击波及周边。", "skillicon_rupture", AoE, Fire, 18.0, 2.2, 4.0, 3.4, 1.95, 1, None, 0.0),
+            mk("executioner", "slaughter", 0, "Ravage", "狂乱屠戮", "Unleash a furious storm of twin-claw strikes all around.", "向四周发动狂风暴雨般的双爪连斩。", "skillicon_ravage", Nova, Physical, 22.0, 2.6, 0.0, 4.4, 1.90, 1, None, 0.0),
+            psv("bloodhunger", "lifeleech", 0, "Blood Hunger", "嗜血渴望", "Critical hits restore a percentage of your maximum HP.", "被动：每次暴击立即回复生命值，续航神技。", "skillicon_bloodhunger", Physical),
+            psv("execprecision", "passives", 0, "Executioner", "处决者", "Greatly boosts dual-wield Execute chance & Charge gain.", "被动：大幅提升双持处决几率与充能速率。", "skillicon_executioner", Physical),
+            psv("rampage", "berserkerrage", 0, "Rampage", "狂暴连杀", "Boosts movement speed, attack speed, and melee damage.", "被动：提升移速、攻速与物理伤害。", "skillicon_rampage", Physical),
+            // Tree 1: Tundra (7 active + 3 passive)
+            mk("frostbreath", "icebreath", 1, "Frost Breath", "寒霜吐息", "Exhale a cone of biting frost chilling and weakening foes.", "喷吐极寒冰雾，冻结并使敌人易伤。", "skillicon_frostbreath", MeleeArc, Ice, 15.0, 1.8, 5.2, 3.2, 1.50, 1, None, 0.0),
+            mk("stormclaw", "stormclaw", 1, "Stormclaw", "风暴利爪", "Charge your weapons with chaining lightning arcs.", "以风暴雷电附魔武器，提升战意并触发连锁电击。", "skillicon_stormclaw", Buff, Electric, 18.0, 8.0, 0.0, 0.0, 0.0, 1, Some((Haste, 10.0, 0.32)), 0.0),
+            mk("stormhatchet", "stormhatchet", 1, "Storm Hatchet", "风暴飞斧", "Hurl a piercing electric hatchet that rapidly builds Charge.", "掷出贯穿雷电飞斧，远程打击并快速充能。", "skillicon_stormhatchet", Projectile, Electric, 14.0, 1.0, 12.5, 0.0, 1.65, 1, None, 0.0),
+            mk("northernrage", "geysers", 1, "Northern Rage", "北境之怒", "Erupt icy geysers in a ring shattering nearby foes.", "引爆环状极寒喷泉，冻结并重创周围所有敌人。", "skillicon_northernrage", Nova, Ice, 22.0, 3.0, 0.0, 5.2, 1.80, 1, None, 0.0),
+            mk("iceshield", "iceshield", 1, "Ice Shield", "寒冰护盾", "Surround yourself in frost armor reflecting projectiles.", "凝聚坚固冰盾，大幅提升护甲与抗性。", "skillicon_iceshield", Buff, Ice, 18.0, 7.0, 0.0, 0.0, 0.0, 1, Some((ArmorUp, 11.0, 38.0)), 0.08),
+            mk("permafrost", "permafrost", 1, "Permafrost", "永恒冻土", "Blanket the battlefield in freezing mist dealing DoT.", "在战场上铺开永恒冰雾，持续冻结并杀伤敌人。", "skillicon_permafrost", Hazard, Ice, 24.0, 5.0, 0.0, 5.5, 0.90, 1, None, 0.0),
+            mk("glacialshatter", "glacialspike", 1, "Glacial Shatter", "冰川崩裂", "Erupt explosive glacial spikes beneath target enemies.", "在目标脚下召唤爆裂冰川尖刺造成巨额冰伤。", "skillicon_glacialshatter", AoE, Ice, 22.0, 2.6, 9.0, 3.8, 2.05, 1, None, 0.0),
+            psv("coldsteel", "passives", 1, "Cold Steel Mastery", "寒钢专精", "Boosts both Physical and Ice damage permanently.", "被动：永久提升物理与寒冰双系伤害。", "skillicon_coldsteel", Ice),
+            psv("shatterstorm", "shatter", 1, "Shatter Storm", "碎冰风暴", "Frozen kills trigger chilling bursts & boost elem dmg.", "被动：大幅提升冰霜/雷霆元素伤害与暴击。", "skillicon_shatterstorm", Ice),
+            psv("rageretaliate", "retaliate", 1, "Rage Retaliation", "怒火反击", "Counterattack nearby foes and boost armor & crit dmg.", "被动：提升护甲与暴击伤害。", "skillicon_rageretaliate", Physical),
+            // Tree 2: Shadow (7 active + 3 passive)
+            mk("shadowburst", "shadowleap", 2, "Shadowburst", "暗影突袭", "Transform into a spectral wolf, dashing through foes and healing.", "化作暗影狼疾驰穿敌，造成伤害并回复生命。", "skillicon_shadowburst", Blink, Physical, 15.0, 2.2, 5.6, 2.6, 1.45, 1, None, 0.14),
+            mk("wolfshade", "wolfshade", 2, "Wolf Shade", "幽冥狼影", "Summon a spectral Wolf Shade that hunts foes & heals you.", "召唤幽冥狼影自动追猎敌人并为你汲取生命。", "skillicon_wolfshade", Summon, Ice, 24.0, 10.0, 0.0, 0.0, 1.30, 1, None, 0.10),
+            mk("shadowbind", "shadowbind", 2, "Shadowbind", "暗影链接", "Link enemies in shadow chains sharing damage between them.", "以暗影锁链链接范围敌人并造成暗影震爆。", "skillicon_shadowbind", AoE, Electric, 16.0, 3.2, 8.5, 4.2, 1.35, 1, None, 0.0),
+            mk("savagerush", "dash", 2, "Savage Rush", "野蛮冲撞", "Sprint furiously forward trampling everything in your path.", "狂暴冲锋践踏沿途所有敌人并赋予加速。", "skillicon_savagerush", Blink, Physical, 16.0, 2.5, 6.2, 2.8, 1.60, 1, Some((Haste, 3.0, 0.30)), 0.0),
+            mk("chainsnare", "pull", 2, "Chain Snare", "锁链拉拽", "Drag surrounding enemies inward into claw range.", "甩出寒铁锁链将四周敌人拉至身前重击。", "skillicon_chainsnare", Nova, Physical, 16.0, 3.2, 0.0, 5.8, 1.25, 1, None, 0.0),
+            mk("battlestandard", "battlestandard", 2, "Battle Standard", "战魂军旗", "Plant a totem boosting dodge, charge gain, and armor.", "插下战魂军旗，持续强化闪避、充能与伤害。", "skillicon_battlestandard", Hazard, Physical, 22.0, 9.0, 0.0, 5.2, 0.65, 1, Some((ArmorUp, 12.0, 28.0)), 0.0),
+            mk("wolfpack", "wolfpack", 2, "Wolfpack", "群狼奔袭", "Unleash 5 spectral wolves homing in on all nearby foes.", "召唤5头追踪幽灵狼扑杀前方所有敌人。", "skillicon_wolfpack", MultiShot, Physical, 24.0, 2.0, 12.0, 0.8, 1.15, 5, None, 0.0),
+            psv("redwolf", "redwolf", 2, "Red Wolf", "赤狼之魂", "Critical hits unleash a spectral wolf for heavy bonus dmg.", "被动：大幅提升攻击伤害与暴击伤害。", "skillicon_redwolf", Physical),
+            psv("frenzymastery", "passives", 2, "Frenzy Mastery", "狂暴专精", "Extends Blood Frenzy duration and accelerates Charge.", "被动：加速狂暴充能并提升暴击率。", "skillicon_frenzymastery", Physical),
+            psv("shredarmor", "passives", 2, "Shred Armor", "撕裂护甲", "Melee strikes shred enemy armor and bolster your own.", "被动：提升破甲伤害与自身护甲。", "skillicon_shredarmor", Physical),
         ],
     }
 }
@@ -1210,28 +522,38 @@ pub fn default_class_skills(class_id: u8) -> Vec<SkillDef> {
 pub struct SkillBook {
     pub class_id: u8,
     pub defs: Vec<SkillDef>,
-    pub skill_points: u32,
     pub ranks: HashMap<String, u8>,
     pub cooldowns: HashMap<String, f32>,
-    /// Hotbar slots: `[0] = Y / 3`, `[1] = B / 4`, `[2] = 5`.
+    /// 3 quick-cast skill slots mapped to `Y`, `B`, `R1+Y` / keyboard `3`, `4`, `5`.
     pub hotbar: [String; 3],
-    /// Class Charge Bar (`0.0..=100.0`).
+    pub skill_points: u32,
+    /// Class Charge Bar `0.0..=100.0`.
+    /// - Engineer (0): 5 discrete Charge orbs (20 charge each); consumed on Blitz/Aegis skills.
+    /// - Outlander (1): continuous meter granting passive +atk/cast speed, crit, and dodge.
+    /// - Embermage (2): at 100 triggers 6s Elemental Overcharge (0 mana cost +25% dmg).
+    /// - Berserker (3): at 100 triggers 6s Blood Frenzy (100% crit +25% speed + life leech).
     pub charge: f32,
-    /// Active Frenzy / Overcharge duration (`> 0` grants +35% DMG, +25% Crit, +15% Speed).
+    /// Remaining seconds of Overcharge (Embermage) / Blood Frenzy (Berserker).
     pub frenzy_timer: f32,
+    /// Learned universal Spell Scrolls (up to 4 hero slots, e.g. `fireball`, `frostball`, `healall`, `haste`).
+    pub hero_spells: Vec<String>,
+    /// Learned universal Spell Scrolls on the Pet (up to 4 pet slots; auto-cast by pet!).
+    pub pet_spells: Vec<String>,
 }
 
 impl Default for SkillBook {
     fn default() -> Self {
         let mut sb = Self {
-            class_id: 255,
+            class_id: 3,
             defs: Vec::new(),
-            skill_points: 1,
             ranks: HashMap::new(),
             cooldowns: HashMap::new(),
             hotbar: Default::default(),
+            skill_points: 1,
             charge: 0.0,
             frenzy_timer: 0.0,
+            hero_spells: Vec::new(),
+            pet_spells: Vec::new(),
         };
         sb.ensure_class(3);
         sb
@@ -1248,40 +570,37 @@ impl SkillBook {
         self.ranks.clear();
         self.cooldowns.clear();
         self.hotbar = Default::default();
-        self.charge = 0.0;
-        self.frenzy_timer = 0.0;
-        // Grant the iconic starter active skill at rank 1 on slot 0 (`Y`) and second tree starter on slot 1 (`B`) if learned later.
         if let Some(first) = self.defs.first() {
-            let id = first.id.clone();
-            self.ranks.insert(id.clone(), 1);
-            self.hotbar[0] = id;
+            self.ranks.insert(first.id.clone(), 1);
+            self.hotbar[0] = first.id.clone();
         }
     }
 
-    pub fn hydrate_from_templates(&mut self, templates: &HashMap<String, SkillTemplate>) {
+    /// Overlay real Torchlight II `.DAT` display names, descriptions, Tier 1/2/3 texts, and icons
+    /// from `media/skills/<cls>/`.
+    pub fn hydrate_from_templates(&mut self, tpls: &HashMap<String, SkillTemplate>) {
         for def in &mut self.defs {
-            let tpl = templates
-                .get(&def.dat_key)
-                .or_else(|| templates.get(&def.id));
-            if let Some(t) = tpl {
+            let hit = tpls.get(&def.dat_key).or_else(|| tpls.get(&def.id));
+            if let Some(t) = hit {
                 if !t.display_name.is_empty() {
                     def.name_en = t.display_name.clone();
                 }
                 if !t.description.is_empty() {
-                    def.desc_en = t
-                        .description
-                        .lines()
-                        .next()
-                        .unwrap_or(&t.description)
-                        .to_string();
+                    def.desc_en = t.description.clone();
+                }
+                if !t.tier1_desc.is_empty() {
+                    def.tier1_desc = t.tier1_desc.clone();
+                }
+                if !t.tier2_desc.is_empty() {
+                    def.tier2_desc = t.tier2_desc.clone();
+                }
+                if !t.tier3_desc.is_empty() {
+                    def.tier3_desc = t.tier3_desc.clone();
                 }
                 if !t.icon.is_empty() {
                     def.icon = t.icon.clone();
                 }
-                if t.range > 1.0 && def.kind == SkillKind::MeleeArc {
-                    def.range = t.range.clamp(2.4, 4.8);
-                }
-                def.max_level = t.max_level.clamp(1, 15);
+                def.max_level = t.max_level.max(1);
             }
         }
     }
@@ -1312,7 +631,7 @@ impl SkillBook {
         if self.skill_points == 0 {
             return false;
         }
-        let Some(def) = self.defs.iter().find(|d| d.id == id).cloned() else {
+        let Some(def) = self.get_def(id).cloned() else {
             return false;
         };
         let cur = self.rank(id);
@@ -1321,8 +640,7 @@ impl SkillBook {
         }
         self.skill_points -= 1;
         self.ranks.insert(id.to_string(), cur + 1);
-        // Auto-bind newly learned active skill into the first free hotbar slot.
-        if cur == 0 && def.kind != SkillKind::Passive && !self.hotbar.iter().any(|s| s == id) {
+        if def.kind != SkillKind::Passive && !self.hotbar.iter().any(|s| s == id) {
             if let Some(slot) = self.hotbar.iter_mut().find(|s| s.is_empty()) {
                 *slot = id.to_string();
             }
@@ -1334,10 +652,10 @@ impl SkillBook {
         if slot >= self.hotbar.len() || self.rank(id) == 0 {
             return false;
         }
-        let Some(def) = self.get_def(id) else {
-            return false;
-        };
-        if def.kind == SkillKind::Passive {
+        if self
+            .get_def(id)
+            .is_none_or(|d| d.kind == SkillKind::Passive)
+        {
             return false;
         }
         for s in &mut self.hotbar {
@@ -1353,40 +671,82 @@ impl SkillBook {
         self.hotbar.iter().position(|s| s == id)
     }
 
-    /// Number of invested skill ranks that can be refunded (keeps 1 free starter rank).
     pub fn respec_refundable_points(&self) -> u32 {
-        let total: u32 = self.ranks.values().map(|&r| r as u32).sum();
-        total.saturating_sub(1)
+        let starter_id = self.defs.first().map(|d| d.id.as_str());
+        self.ranks
+            .iter()
+            .map(|(id, &r)| {
+                let keep = if Some(id.as_str()) == starter_id {
+                    1
+                } else {
+                    0
+                };
+                (r as u32).saturating_sub(keep)
+            })
+            .sum()
     }
 
-    /// Gold cost to respec spent skill points (free for Lv.1-3 novices, modest gold afterwards).
-    pub fn respec_cost(&self, level: u32) -> u32 {
-        let pts = self.respec_refundable_points();
-        if pts == 0 || level <= 3 {
+    pub fn respec_cost(&self, hero_level: u32) -> u32 {
+        let refundable = self.respec_refundable_points();
+        if refundable == 0 || hero_level <= 3 {
             0
         } else {
-            pts * 45
+            (refundable * (25 + hero_level * 8)).min(2500)
         }
     }
 
-    /// Refund all non-starter skill ranks back into `skill_points` and reset hotbar to starter.
-    /// Returns the number of refunded skill points.
     pub fn respec(&mut self) -> u32 {
-        let refundable = self.respec_refundable_points();
-        if refundable == 0 {
+        let refunded = self.respec_refundable_points();
+        if refunded == 0 {
             return 0;
         }
+        self.skill_points += refunded;
         self.ranks.clear();
         self.cooldowns.clear();
         self.hotbar = Default::default();
         if let Some(first) = self.defs.first() {
             self.ranks.insert(first.id.clone(), 1);
-            if first.kind != SkillKind::Passive {
-                self.hotbar[0] = first.id.clone();
-            }
+            self.hotbar[0] = first.id.clone();
         }
-        self.skill_points = self.skill_points.saturating_add(refundable);
-        refundable
+        refunded
+    }
+
+    /// Engineer discrete Charge Orbs (`0..=5`, each worth 20 charge).
+    pub fn engineer_charge_orbs(&self) -> u8 {
+        if self.class_id == 0 {
+            (self.charge / 20.0).floor().clamp(0.0, 5.0) as u8
+        } else {
+            0
+        }
+    }
+
+    /// Consume 1 Engineer Charge Orb (20 charge). Returns `true` if empowered.
+    pub fn consume_engineer_orb(&mut self) -> bool {
+        if self.class_id == 0 && self.charge >= 20.0 {
+            self.charge = (self.charge - 20.0).max(0.0);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Outlander continuous Charge scaling: `(speed_pct, crit_pct, dodge_pct)`.
+    pub fn outlander_charge_bonuses(&self) -> (f32, f32, f32) {
+        if self.class_id != 1 {
+            return (0.0, 0.0, 0.0);
+        }
+        let frac = (self.charge / 100.0).clamp(0.0, 1.0);
+        (frac * 0.15, frac * 10.0, frac * 10.0)
+    }
+
+    /// True when Embermage Elemental Overcharge makes skills cost 0 MP (+25% dmg).
+    pub fn embermage_overcharged(&self) -> bool {
+        self.class_id == 2 && self.frenzy_timer > 0.0
+    }
+
+    /// True when Berserker Blood Frenzy guarantees 100% critical strikes.
+    pub fn berserker_frenzied(&self) -> bool {
+        self.class_id == 3 && self.frenzy_timer > 0.0
     }
 
     pub fn tick(&mut self, dt: f32) {
@@ -1396,48 +756,199 @@ impl SkillBook {
         });
         if self.frenzy_timer > 0.0 {
             self.frenzy_timer = (self.frenzy_timer - dt).max(0.0);
-            self.charge = (self.frenzy_timer / 6.0 * 100.0).clamp(0.0, 100.0);
+            let max_dur = 6.0 + self.rank("frenzymastery") as f32 * 0.35;
+            self.charge = (self.frenzy_timer / max_dur * 100.0).clamp(0.0, 100.0);
         } else if self.charge > 0.0 {
-            // Gentle out-of-combat decay.
-            self.charge = (self.charge - dt * 1.4).max(0.0);
+            // Engineer Charge orbs decay much more slowly so players can bank them between packs.
+            let decay = if self.class_id == 0 { 0.45 } else { 1.4 };
+            self.charge = (self.charge - dt * decay).max(0.0);
         }
     }
 
-    /// Add charge points; returns `true` when Frenzy / Overcharge just triggered.
+    /// Add charge points; returns `true` when Frenzy / Overcharge just triggered (or Engineer hits full 5 orbs).
     pub fn add_charge(&mut self, amount: f32) -> bool {
-        if self.frenzy_timer > 0.0 || amount <= 0.0 {
+        if amount <= 0.0 {
             return false;
         }
-        self.charge = (self.charge + amount).min(100.0);
+        let pb = self.all_passive_bonuses();
+        let scaled = amount * (1.0 + pb.charge_rate_mult);
+        if self.class_id == 0 || self.class_id == 1 {
+            // Engineer banks up to 5 orbs (100); Outlander maintains continuous 0..100 bar.
+            let was_full = self.charge >= 100.0;
+            self.charge = (self.charge + scaled).min(100.0);
+            return !was_full && self.charge >= 100.0;
+        }
+        if self.frenzy_timer > 0.0 {
+            return false;
+        }
+        self.charge = (self.charge + scaled).min(100.0);
         if self.charge >= 100.0 {
-            self.frenzy_timer = 6.0;
+            self.frenzy_timer = 6.0 + self.rank("frenzymastery") as f32 * 0.35;
             return true;
         }
         false
     }
 
     pub fn is_frenzied(&self) -> bool {
-        self.frenzy_timer > 0.0
+        self.frenzy_timer > 0.0 || (self.class_id == 0 && self.charge >= 100.0)
     }
 
-    /// Returns `(dmg_pct_bonus, armor_pct_bonus, crit_pct_bonus)` from learned passives.
-    pub fn passive_bonuses(&self) -> (f32, f32, f32) {
-        let mut dmg = 0.0;
-        let mut arm = 0.0;
-        let mut crit = 0.0;
+    /// Learn a universal Spell Scroll into the hero's or pet's 4-slot spellbook.
+    pub fn learn_spell_scroll(&mut self, spell_id: &str, for_pet: bool) -> bool {
+        let slots = if for_pet {
+            &mut self.pet_spells
+        } else {
+            &mut self.hero_spells
+        };
+        let norm = spell_id.to_ascii_lowercase();
+        if slots.iter().any(|s| s == &norm) {
+            return false;
+        }
+        if slots.len() >= 4 {
+            slots.remove(0);
+        }
+        slots.push(norm);
+        true
+    }
+
+    /// Compute full aggregated passive bonuses across all 36 Torchlight II class passives.
+    pub fn all_passive_bonuses(&self) -> PassiveBonuses {
+        let mut p = PassiveBonuses::default();
         for (id, &r) in &self.ranks {
             let rf = r as f32;
             match id.as_str() {
-                "bulwark" => arm += rf * 0.12,
-                "sharethewealth" => {
-                    dmg += rf * 0.04;
-                    crit += rf * 2.0;
+                // Engineer passives
+                "heavylifting" => {
+                    p.dmg_pct += rf * 0.04;
+                    p.move_speed_pct += rf * 0.01;
                 }
-                "redwolf" => dmg += rf * 0.06,
+                "supercharge" => {
+                    p.charge_rate_mult += rf * 0.06;
+                    p.dmg_pct += rf * 0.03;
+                }
+                "coupdegrace" => {
+                    p.crit_dmg_pct += rf * 0.05;
+                    p.elem_dmg_pct += rf * 0.03;
+                }
+                "bulwark" => p.armor_pct += rf * 0.12,
+                "fireandspark" => p.elem_dmg_pct += rf * 0.06,
+                "chargedomin" => {
+                    p.charge_rate_mult += rf * 0.08;
+                    p.dmg_pct += rf * 0.025;
+                }
+                "chargerecon" => {
+                    p.armor_pct += rf * 0.04;
+                    p.life_on_crit_pct += rf * 0.008;
+                }
+                "aegispassive" => {
+                    p.block_pct += rf * 2.5;
+                    p.armor_pct += rf * 0.06;
+                }
+                "swordandboard" => {
+                    p.dmg_pct += rf * 0.045;
+                    p.block_pct += rf * 1.5;
+                }
+                // Outlander passives
+                "longrange" => {
+                    p.dmg_pct += rf * 0.05;
+                    p.crit_pct += rf * 1.0;
+                }
+                "akimbo" => {
+                    p.execute_pct += rf * 3.0;
+                    p.dmg_pct += rf * 0.03;
+                }
+                "dodgemastery" => p.dodge_pct += rf * 3.0,
+                "masterelements" => p.elem_dmg_pct += rf * 0.07,
+                "sharethewealth" => {
+                    p.dmg_pct += rf * 0.04;
+                    p.crit_pct += rf * 2.0;
+                    p.pet_dmg_pct += rf * 0.06;
+                }
+                "poisonburst" => p.poison_burst_chance += (rf * 0.06).min(0.85),
+                "shadowammo" => {
+                    p.elem_dmg_pct += rf * 0.04;
+                    p.pet_dmg_pct += rf * 0.08;
+                }
+                "deathritual" => {
+                    p.crit_dmg_pct += rf * 0.06;
+                    p.pet_dmg_pct += rf * 0.06;
+                }
+                "shotgonne" => {
+                    p.dmg_pct += rf * 0.05;
+                    p.crit_pct += rf * 1.5;
+                }
+                // Embermage passives
+                "chargemastery" => p.charge_rate_mult += rf * 0.10,
+                "elemattune" => p.elem_dmg_pct += rf * 0.06,
+                "firebrand" => {
+                    p.elem_dmg_pct += rf * 0.05;
+                    p.crit_pct += rf * 1.2;
+                }
+                "staffmastery" => p.dmg_pct += rf * 0.05,
+                "frozenfate" => {
+                    p.armor_pct += rf * 0.06;
+                    p.elem_dmg_pct += rf * 0.04;
+                }
+                "icebrand" => {
+                    p.elem_dmg_pct += rf * 0.05;
+                    p.crit_dmg_pct += rf * 0.05;
+                }
+                "prismaticrift" => {
+                    p.dodge_pct += rf * 2.5;
+                    p.move_speed_pct += rf * 0.015;
+                }
+                "wandchaos" => {
+                    p.elem_dmg_pct += rf * 0.05;
+                    p.crit_pct += rf * 1.5;
+                }
+                "lightningbrand" => {
+                    p.elem_dmg_pct += rf * 0.05;
+                    p.crit_dmg_pct += rf * 0.05;
+                }
+                // Berserker passives
+                "bloodhunger" => p.life_on_crit_pct += rf * 0.012,
+                "execprecision" => {
+                    p.execute_pct += rf * 3.5;
+                    p.charge_rate_mult += rf * 0.05;
+                }
+                "rampage" => {
+                    p.move_speed_pct += rf * 0.02;
+                    p.dmg_pct += rf * 0.04;
+                }
+                "coldsteel" => {
+                    p.dmg_pct += rf * 0.045;
+                    p.elem_dmg_pct += rf * 0.045;
+                }
+                "shatterstorm" => {
+                    p.elem_dmg_pct += rf * 0.06;
+                    p.crit_pct += rf * 1.2;
+                }
+                "rageretaliate" => {
+                    p.armor_pct += rf * 0.06;
+                    p.crit_dmg_pct += rf * 0.05;
+                }
+                "redwolf" => {
+                    p.dmg_pct += rf * 0.06;
+                    p.crit_dmg_pct += rf * 0.05;
+                }
+                "frenzymastery" => {
+                    p.charge_rate_mult += rf * 0.08;
+                    p.crit_pct += rf * 1.5;
+                }
+                "shredarmor" => {
+                    p.dmg_pct += rf * 0.04;
+                    p.armor_pct += rf * 0.07;
+                }
                 _ => {}
             }
         }
-        (dmg, arm, crit)
+        p
+    }
+
+    /// Backwards-compatible summary `(dmg_pct_bonus, armor_pct_bonus, crit_pct_bonus)`.
+    pub fn passive_bonuses(&self) -> (f32, f32, f32) {
+        let p = self.all_passive_bonuses();
+        (p.dmg_pct, p.armor_pct, p.crit_pct)
     }
 
     pub fn encode_ranks(&self) -> Vec<String> {
@@ -1502,6 +1013,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn all_four_classes_have_30_authentic_skills_and_tier_scaling() {
+        for cls in 0..4u8 {
+            let defs = default_class_skills(cls);
+            assert_eq!(defs.len(), 30, "class {cls} should have 30 skills");
+            for tree in 0..3 {
+                let in_tree: Vec<_> = defs.iter().filter(|d| d.tree_idx == tree).collect();
+                assert_eq!(in_tree.len(), 10, "class {cls} tree {tree} should have 10 skills");
+                let passives = in_tree.iter().filter(|d| d.kind == SkillKind::Passive).count();
+                assert_eq!(passives, 3, "class {cls} tree {tree} should have 3 passives");
+            }
+        }
+        assert_eq!(SkillDef::tier_level(1), 0);
+        assert_eq!(SkillDef::tier_level(5), 1);
+        assert_eq!(SkillDef::tier_level(10), 2);
+        assert_eq!(SkillDef::tier_level(15), 3);
+    }
+
+    #[test]
     fn skill_book_learn_bind_charge_and_roundtrip() {
         let mut sb = SkillBook::default();
         sb.ensure_class(0); // Engineer
@@ -1518,11 +1047,26 @@ mod tests {
         let (_, arm, _) = sb.passive_bonuses();
         assert!((arm - 0.12).abs() < 1e-4);
 
+        // Engineer Charge orbs (5 × 20 charge)
         assert!(!sb.add_charge(60.0));
-        assert!(sb.add_charge(45.0));
+        assert_eq!(sb.engineer_charge_orbs(), 3);
+        assert!(sb.consume_engineer_orb());
+        assert_eq!(sb.engineer_charge_orbs(), 2);
+        assert!(sb.add_charge(60.0));
         assert!(sb.is_frenzied());
-        sb.tick(6.5);
-        assert!(!sb.is_frenzied());
+
+        // Berserker Blood Frenzy triggers at 100 charge
+        let mut sb_b = SkillBook::default();
+        sb_b.ensure_class(3);
+        assert!(!sb_b.add_charge(60.0));
+        assert!(sb_b.add_charge(45.0));
+        assert!(sb_b.berserker_frenzied());
+        sb_b.tick(6.5);
+        assert!(!sb_b.berserker_frenzied());
+
+        // Spell scrolls (4 slots)
+        assert!(sb.learn_spell_scroll("fireball", false));
+        assert!(sb.learn_spell_scroll("healall", true));
 
         let enc = sb.encode_ranks();
         let hb = sb.encode_hotbar();
@@ -1531,10 +1075,9 @@ mod tests {
         assert_eq!(sb2.rank("seismicslam"), 1);
         assert_eq!(sb2.hotbar[1], "seismicslam");
 
-        // Respec refunds all non-starter ranks and resets hotbar cleanly.
         assert_eq!(sb2.respec_refundable_points(), 2);
         assert_eq!(sb2.respec_cost(2), 0);
-        assert_eq!(sb2.respec_cost(6), 90);
+        assert_eq!(sb2.respec_cost(6), 146);
         let refunded = sb2.respec();
         assert_eq!(refunded, 2);
         assert_eq!(sb2.rank("flamehammer"), 1);

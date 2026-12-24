@@ -29,14 +29,15 @@ pub use camera::ArpgCamera;
 pub use collision::CollisionWorld;
 pub use entity::{
     wardrobe_slot, AnimController, BoneAttachment, Entity, EntityKind, EntityState, Faction,
-    ModularPart, PetState, WeaponAnimStyle,
+    ModularPart, PetStance, PetState, PetTransform, WeaponAnimStyle,
 };
 pub use fog::FogOfWar;
 pub use gameplay::{InteractTarget, SimEvent, SimInput};
 pub use items::{
-    pick_loot_slot_tag, roll_gamble_item, roll_loot_item, roll_random_affix, upgrade_gem_tier,
-    DerivedStats, EquipSlot, GroundLoot, ItemInstance, ItemKind, PlayerInventory, Rarity,
-    RolledAffix, StatKind, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
+    fish_form_info, pick_loot_slot_tag, roll_caught_fish, roll_gamble_item, roll_loot_item,
+    roll_random_affix, roll_spell_scroll, set_display_and_bonuses, spell_scroll_info,
+    upgrade_gem_tier, DerivedStats, EquipSlot, GroundLoot, ItemInstance, ItemKind,
+    PlayerInventory, Rarity, RolledAffix, StatKind, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
 };
 pub use logic::{
     Affix, DestructibleProp, LogicGroup, LogicOp, LogicRuntime, LogicWire, SkillEvent, Timeline,
@@ -49,9 +50,22 @@ pub use scene::{
     WorldScene,
 };
 pub use skills::{
-    tree_names as skill_tree_names, ActiveBuff, BuffKind, Element, MonsterTier, SkillBook,
-    SkillDef, SkillKind,
+    tree_names as skill_tree_names, ActiveBuff, BuffKind, Element, MonsterTier, PassiveBonuses,
+    SkillBook, SkillDef, SkillKind,
 };
+
+/// Persistent ground elemental hazard or allied pact zone (`SkillKind::Hazard`).
+#[derive(Clone, Debug)]
+pub struct GroundHazard {
+    pub owner: u32,
+    pub pos: Vec3,
+    pub radius: f32,
+    pub remaining: f32,
+    pub tick_accum: f32,
+    pub damage: f32,
+    pub element: Element,
+    pub color: [f32; 4],
+}
 
 /// Active physical/magical projectile simulated in [`GameWorld`].
 #[derive(Clone, Debug)]
@@ -94,6 +108,8 @@ pub struct PlayerProfile {
     pub pet_id: u8,
     pub pet_name: String,
     pub difficulty: u8, // 0 = Casual, 1 = Normal, 2 = Veteran, 3 = Elite
+    /// New Game+ cycle (`0` = NG, `1` = NG+, ..., `5` = NG+++++).
+    pub ng_plus: u8,
     pub hardcore: bool,
     pub dead: bool,
     pub weapon_name: String,
@@ -125,6 +141,7 @@ impl Default for PlayerProfile {
             pet_id: 0,
             pet_name: "Fang".into(),
             difficulty: 1,
+            ng_plus: 0,
             hardcore: false,
             dead: false,
             weapon_name: "Iron Axe".into(),
@@ -169,13 +186,27 @@ impl PlayerProfile {
         }
     }
 
+    pub fn ng_plus_label(&self) -> &'static str {
+        match self.ng_plus {
+            0 => "",
+            1 => "NG+",
+            2 => "NG++",
+            3 => "NG+++",
+            4 => "NG++++",
+            _ => "NG+++++",
+        }
+    }
+
     pub fn difficulty_multipliers(&self) -> (f32, f32) {
-        match self.difficulty {
+        let (hp, dmg) = match self.difficulty {
             0 => (0.75, 0.70),
             1 => (1.00, 1.00),
             2 => (1.35, 1.35),
             _ => (1.85, 1.80),
-        }
+        };
+        let ng_hp = 1.0 + self.ng_plus as f32 * 0.65;
+        let ng_dmg = 1.0 + self.ng_plus as f32 * 0.45;
+        (hp * ng_hp, dmg * ng_dmg)
     }
 
     pub fn add_xp(&mut self, amount: u32) -> bool {
@@ -233,6 +264,7 @@ pub struct GameWorld {
     pub entities: Vec<Entity>,
     pub projectiles: Vec<Projectile>,
     pub telegraphs: Vec<AoETelegraph>,
+    pub hazards: Vec<GroundHazard>,
     pub ground_loot: Vec<GroundLoot>,
     pub town_portal: Option<TownPortal>,
     /// Remembered `(field_layout, field_pos)` when player warped into town via Town Portal.
@@ -281,6 +313,7 @@ impl GameWorld {
             entities: Vec::new(),
             projectiles: Vec::new(),
             telegraphs: Vec::new(),
+            hazards: Vec::new(),
             ground_loot: Vec::new(),
             town_portal: None,
             town_portal_return: None,
@@ -383,11 +416,23 @@ impl GameWorld {
             base_dmg + lv_bonus * 2.5,
             base_spd,
         );
-        let (p_dmg, p_arm, p_crit) = self.skills.passive_bonuses();
-        d.min_dmg *= 1.0 + p_dmg;
-        d.max_dmg *= 1.0 + p_dmg;
-        d.armor *= 1.0 + p_arm;
-        d.crit_chance = (d.crit_chance + p_crit).clamp(5.0, 70.0);
+        let pb = self.skills.all_passive_bonuses();
+        let (out_spd, out_crit, out_dodge) = self.skills.outlander_charge_bonuses();
+        d.min_dmg *= 1.0 + pb.dmg_pct;
+        d.max_dmg *= 1.0 + pb.dmg_pct;
+        d.armor *= 1.0 + pb.armor_pct;
+        d.crit_chance = (d.crit_chance + pb.crit_pct + out_crit).clamp(5.0, 80.0);
+        d.crit_mult = (d.crit_mult + pb.crit_dmg_pct).clamp(1.5, 4.5);
+        d.dodge_chance = (d.dodge_chance + pb.dodge_pct + out_dodge).clamp(0.0, 75.0);
+        if d.has_shield {
+            d.block_chance = (d.block_chance + pb.block_pct).clamp(0.0, 75.0);
+        }
+        if d.dual_wielding {
+            d.execute_chance = (d.execute_chance + pb.execute_pct).clamp(0.0, 90.0);
+        }
+        d.elem_bonus += pb.elem_dmg_pct * 100.0;
+        d.life_steal = (d.life_steal + pb.life_on_crit_pct).clamp(0.0, 0.25);
+        d.move_speed *= 1.0 + pb.move_speed_pct + out_spd;
         if let Some(mh) = self.inventory.get_equipped(EquipSlot::MainHand) {
             self.profile.weapon_name = mh.name.clone();
         }

@@ -27,6 +27,7 @@ pub struct SaveData {
     pub pet_id: u8,
     pub pet_name: String,
     pub difficulty: u8,
+    pub ng_plus: u8,
     pub hardcore: bool,
     pub dead: bool,
     pub layout: String,
@@ -60,6 +61,8 @@ pub struct SaveData {
     pub skill_points: u32,
     pub learned_skills: Vec<String>,
     pub hotbar: Vec<String>,
+    pub hero_spells: Vec<String>,
+    pub pet_spells: Vec<String>,
     pub saved_epoch_secs: u64,
 }
 
@@ -217,6 +220,7 @@ impl SaveData {
         field("pet_id", self.pet_id.to_string(), true);
         field("pet_name", json_str(&self.pet_name), true);
         field("difficulty", self.difficulty.to_string(), true);
+        field("ng_plus", self.ng_plus.to_string(), true);
         field("hardcore", self.hardcore.to_string(), true);
         field("dead", self.dead.to_string(), true);
         field("layout", json_str(&self.layout), true);
@@ -257,6 +261,8 @@ impl SaveData {
         field("skill_points", self.skill_points.to_string(), true);
         field("learned_skills", str_arr(&self.learned_skills), true);
         field("hotbar", str_arr(&self.hotbar), true);
+        field("hero_spells", str_arr(&self.hero_spells), true);
+        field("pet_spells", str_arr(&self.pet_spells), true);
         field("saved_epoch_secs", self.saved_epoch_secs.to_string(), false);
         s.push_str("}\n");
         s
@@ -293,6 +299,7 @@ impl SaveData {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Fang".into()),
             difficulty: get("difficulty").and_then(|v| v.parse().ok()).unwrap_or(1),
+            ng_plus: get("ng_plus").and_then(|v| v.parse().ok()).unwrap_or(0),
             hardcore: get("hardcore").is_some_and(|v| v == "true"),
             dead: get("dead").is_some_and(|v| v == "true"),
             layout: map.get("layout").cloned().unwrap_or_default(),
@@ -344,6 +351,8 @@ impl SaveData {
                 .map(parse_str_array)
                 .unwrap_or_default(),
             hotbar: get("hotbar").map(parse_str_array).unwrap_or_default(),
+            hero_spells: get("hero_spells").map(parse_str_array).unwrap_or_default(),
+            pet_spells: get("pet_spells").map(parse_str_array).unwrap_or_default(),
             saved_epoch_secs: get("saved_epoch_secs")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
