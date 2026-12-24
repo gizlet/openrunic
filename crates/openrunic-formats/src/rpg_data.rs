@@ -441,13 +441,256 @@ impl QuestDef {
     }
 }
 
-/// Lazy path index over `media/units/items/`, `media/spawnclasses/`, and `media/quests/`.
+/// One tier bonus in a Torchlight II item set (`MEDIA/SETS/*.DAT`).
+#[derive(Clone, Debug)]
+pub struct SetBonusTier {
+    pub pieces_required: u8,
+    pub affix_name: String,
+    pub level: u32,
+}
+
+/// Parsed item set definition (`MEDIA/SETS/*.DAT`).
+#[derive(Clone, Debug)]
+pub struct SetDef {
+    pub id: String,
+    pub display_name: String,
+    pub tiers: Vec<SetBonusTier>,
+}
+
+impl SetDef {
+    pub fn parse_bytes(bytes: &[u8]) -> Option<Self> {
+        let root = dat::parse_auto(bytes, Some(HashDict::builtin())).ok()?;
+        let id = root.prop_str("NAME")?.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            return None;
+        }
+        let display_name = root
+            .prop_str("DISPLAYNAME")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| strip_tl2_color_codes(s.trim()))
+            .unwrap_or_else(|| id.clone());
+        let mut tiers = Vec::new();
+        for ch in &root.children {
+            if let Some(affix) = ch.prop_str("AFFIX").filter(|s| !s.trim().is_empty()) {
+                let count = ch
+                    .prop_i64("COUNT")
+                    .or_else(|| ch.prop_i64("0x0E16DD94"))
+                    .unwrap_or(2)
+                    .clamp(2, 10) as u8;
+                let level = ch
+                    .prop_i64("LEVEL")
+                    .or_else(|| ch.prop_i64("0xF4C3B4CE"))
+                    .unwrap_or(1)
+                    .clamp(1, 105) as u32;
+                tiers.push(SetBonusTier {
+                    pieces_required: count,
+                    affix_name: affix.trim().to_ascii_lowercase(),
+                    level,
+                });
+            }
+        }
+        tiers.sort_by_key(|t| t.pieces_required);
+        Some(Self {
+            id,
+            display_name,
+            tiers,
+        })
+    }
+}
+
+/// Parsed Transmuter recipe (`MEDIA/RECIPES/*.DAT`).
+#[derive(Clone, Debug)]
+pub struct RecipeDef {
+    pub id: String,
+    pub output_title: String,
+    pub output_spawnclass: String,
+    pub ingredient_type: String,
+    pub ingredient_count: u8,
+}
+
+impl RecipeDef {
+    pub fn parse_bytes(bytes: &[u8]) -> Option<Self> {
+        let root = dat::parse_auto(bytes, Some(HashDict::builtin())).ok()?;
+        let id = root.prop_str("NAME")?.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            return None;
+        }
+        let output_title = root
+            .prop_str("OUTPUT")
+            .or_else(|| root.prop_str("0x2078DDD5"))
+            .or_else(|| root.prop_str("DISPLAYNAME"))
+            .map(|s| strip_tl2_color_codes(s.trim()))
+            .unwrap_or_else(|| id.clone());
+        let mut ingredient_type = String::new();
+        let mut ingredient_count = 2u8;
+        let mut output_spawnclass = String::new();
+        for ch in &root.children {
+            if let Some(ut) = ch.prop_str("UNITTYPE").filter(|s| !s.trim().is_empty()) {
+                ingredient_type = ut.trim().to_ascii_lowercase();
+                ingredient_count = ch
+                    .prop_i64("COUNT")
+                    .or_else(|| ch.prop_i64("0x0E16DD94"))
+                    .unwrap_or(2)
+                    .clamp(1, 6) as u8;
+            }
+            if let Some(sc) = ch
+                .prop_str("SPAWNCLASS")
+                .or_else(|| ch.prop_str("0x58353C2E"))
+                .filter(|s| !s.trim().is_empty())
+            {
+                output_spawnclass = sc.trim().to_ascii_lowercase();
+            }
+        }
+        Some(Self {
+            id,
+            output_title,
+            output_spawnclass,
+            ingredient_type,
+            ingredient_count,
+        })
+    }
+}
+
+/// Piecewise linear scaling curve parsed from `MEDIA/GRAPHS/STATS/*.DAT`.
+#[derive(Clone, Debug, Default)]
+pub struct GraphCurve {
+    pub name: String,
+    pub points: Vec<(f32, f32)>,
+}
+
+impl GraphCurve {
+    pub fn parse_bytes(bytes: &[u8]) -> Option<Self> {
+        let root = dat::parse_auto(bytes, Some(HashDict::builtin())).ok()?;
+        let name = root
+            .prop_str("NAME")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut points = Vec::new();
+        for ch in &root.children {
+            let x = ch.prop_f32("X").or_else(|| ch.prop_f32("0x00000078"));
+            let y = ch.prop_f32("Y").or_else(|| ch.prop_f32("0x00000079"));
+            if let (Some(xv), Some(yv)) = (x, y) {
+                points.push((xv, yv));
+            }
+        }
+        if points.is_empty() {
+            return None;
+        }
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Some(Self { name, points })
+    }
+
+    /// Linearly interpolate `y(x)` clamped to curve endpoints.
+    pub fn sample(&self, x: f32) -> f32 {
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        if self.points.len() == 1 || x <= self.points[0].0 {
+            return self.points[0].1;
+        }
+        let last = self.points.len() - 1;
+        if x >= self.points[last].0 {
+            return self.points[last].1;
+        }
+        let mut hi = 1;
+        while hi < last && self.points[hi].0 < x {
+            hi += 1;
+        }
+        let (x0, y0) = self.points[hi - 1];
+        let (x1, y1) = self.points[hi];
+        let t = ((x - x0) / (x1 - x0).max(1e-6)).clamp(0.0, 1.0);
+        y0 + (y1 - y0) * t
+    }
+}
+
+/// Parsed dungeon metadata (`MEDIA/DUNGEONS/*.DAT`).
+#[derive(Clone, Debug)]
+pub struct DungeonDef {
+    pub id: String,
+    pub display_name: String,
+    pub dungeon_type: String,
+    pub region: String,
+    pub min_level: u32,
+    pub max_level: u32,
+    pub ruleset: Option<String>,
+}
+
+impl DungeonDef {
+    pub fn parse_bytes(bytes: &[u8]) -> Option<Self> {
+        let root = dat::parse_auto(bytes, Some(HashDict::builtin())).ok()?;
+        let id = root.prop_str("NAME")?.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            return None;
+        }
+        let display_name = root
+            .prop_str("DISPLAYNAME")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| strip_tl2_color_codes(s.trim()))
+            .unwrap_or_else(|| id.clone());
+        let dungeon_type = root
+            .prop_str("TYPE")
+            .unwrap_or("DUNGEON")
+            .trim()
+            .to_ascii_uppercase();
+        let region = root
+            .prop_str("REGION")
+            .or_else(|| root.prop_str("0x29134695"))
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let min_level = root
+            .prop_i64("MINLEVEL")
+            .or_else(|| root.prop_i64("0x50EE2F20"))
+            .unwrap_or(1)
+            .clamp(1, 105) as u32;
+        let max_level = root
+            .prop_i64("MAXLEVEL")
+            .or_else(|| root.prop_i64("0x50EE2E36"))
+            .unwrap_or(min_level as i64 + 3)
+            .clamp(min_level as i64, 120) as u32;
+        let mut ruleset = None;
+        for ch in &root.children {
+            for p in &ch.props {
+                if let Some(s) = p.value.as_str() {
+                    let norm = normalize_path(s);
+                    if norm.ends_with(".template") || norm.ends_with(".layout") {
+                        ruleset = Some(norm);
+                        break;
+                    }
+                }
+            }
+            if ruleset.is_some() {
+                break;
+            }
+        }
+        Some(Self {
+            id,
+            display_name,
+            dungeon_type,
+            region,
+            min_level,
+            max_level,
+            ruleset,
+        })
+    }
+}
+
+/// Lazy path index over `media/units/items/`, `media/spawnclasses/`, `media/sets/`,
+/// `media/recipes/`, `media/dungeons/`, and `media/graphs/stats/`.
 #[derive(Clone, Debug, Default)]
 pub struct ItemDatabase {
     buckets: HashMap<ItemSlotTag, Vec<String>>,
     by_name: HashMap<String, String>,
     cache: HashMap<String, Option<ItemTemplate>>,
+    set_cache: HashMap<String, Option<SetDef>>,
     pub spawnclasses: HashMap<String, String>,
+    pub sets: HashMap<String, String>,
+    pub recipes: HashMap<String, String>,
+    pub dungeons: HashMap<String, String>,
+    pub fish_items: Vec<String>,
+    pub spell_scrolls: Vec<String>,
+    pub stat_graphs: HashMap<String, String>,
     pub total_indexed: usize,
 }
 
@@ -465,6 +708,11 @@ impl ItemDatabase {
                 if stem.starts_with("base") || stem.contains("test") || stem.contains("nospawn") {
                     continue;
                 }
+                if path.starts_with("media/units/items/fish/") {
+                    db.fish_items.push(path.clone());
+                } else if path.contains("/spells/") || stem.contains("spell_") {
+                    db.spell_scrolls.push(path.clone());
+                }
                 db.by_name.insert(stem, path.clone());
                 if let Some(slot) = ItemSlotTag::from_hint(&path, "") {
                     db.buckets.entry(slot).or_default().push(path);
@@ -478,9 +726,75 @@ impl ItemDatabase {
                     .trim_end_matches(".dat")
                     .to_string();
                 db.spawnclasses.insert(stem, path);
+            } else if path.starts_with("media/sets/") {
+                let stem = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".dat")
+                    .to_string();
+                db.sets.insert(stem, path);
+            } else if path.starts_with("media/recipes/") {
+                let stem = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".dat")
+                    .to_string();
+                db.recipes.insert(stem, path);
+            } else if path.starts_with("media/dungeons/") {
+                let stem = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".dat")
+                    .to_string();
+                db.dungeons.insert(stem, path);
+            } else if path.starts_with("media/graphs/stats/") {
+                let stem = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".dat")
+                    .to_string();
+                db.stat_graphs.insert(stem, path);
             }
         }
+        db.fish_items.sort();
+        db.spell_scrolls.sort();
         db
+    }
+
+    pub fn get_set(&mut self, vfs: &Vfs, set_id: &str) -> Option<SetDef> {
+        let key = set_id.to_ascii_lowercase();
+        if let Some(hit) = self.set_cache.get(&key) {
+            return hit.clone();
+        }
+        let path = self.sets.get(&key)?.clone();
+        let parsed = vfs.read(&path).ok().and_then(|b| SetDef::parse_bytes(&b));
+        if self.set_cache.len() > 64 {
+            self.set_cache.clear();
+        }
+        self.set_cache.insert(key, parsed.clone());
+        parsed
+    }
+
+    pub fn load_graph(&self, vfs: &Vfs, name: &str) -> Option<GraphCurve> {
+        let path = self.stat_graphs.get(&name.to_ascii_lowercase())?;
+        let raw = vfs.read(path).ok()?;
+        GraphCurve::parse_bytes(&raw)
+    }
+
+    pub fn load_dungeon(&self, vfs: &Vfs, name: &str) -> Option<DungeonDef> {
+        let path = self.dungeons.get(&name.to_ascii_lowercase())?;
+        let raw = vfs.read(path).ok()?;
+        DungeonDef::parse_bytes(&raw)
+    }
+
+    pub fn load_recipe(&self, vfs: &Vfs, name: &str) -> Option<RecipeDef> {
+        let path = self.recipes.get(&name.to_ascii_lowercase())?;
+        let raw = vfs.read(path).ok()?;
+        RecipeDef::parse_bytes(&raw)
     }
 
     pub fn get_by_path(&mut self, vfs: &Vfs, path: &str) -> Option<ItemTemplate> {
@@ -578,6 +892,27 @@ mod tests {
         .unwrap();
         assert_eq!(q.title, "Hunt Grell");
         assert_eq!(q.reward_gold, 75);
+
+        let set = SetDef::parse_bytes(
+            b"[SET]\n<STRING>NAME:BLOOD_TEST\n<TRANSLATE>DISPLAYNAME:Blood Leather\n[AFFIX]\n<INTEGER>COUNT:2\n<INTEGER>LEVEL:25\n<STRING>AFFIX:UNIQUE_CRIT_CHANCE3\n[/AFFIX]\n[/SET]",
+        )
+        .unwrap();
+        assert_eq!(set.display_name, "Blood Leather");
+        assert_eq!(set.tiers.len(), 1);
+        assert_eq!(set.tiers[0].pieces_required, 2);
+
+        let curve = GraphCurve::parse_bytes(
+            b"[GRAPH]\n<STRING>NAME:armor_test\n[POINT]\n<FLOAT>X:1\n<FLOAT>Y:10\n[/POINT]\n[POINT]\n<FLOAT>X:5\n<FLOAT>Y:50\n[/POINT]\n[/GRAPH]",
+        )
+        .unwrap();
+        assert!((curve.sample(3.0) - 30.0).abs() < 1e-3);
+
+        let dng = DungeonDef::parse_bytes(
+            b"[DUNGEON]\n<STRING>NAME:Mapworks\n<TRANSLATE>DISPLAYNAME:The Mapworks\n<STRING>TYPE:TOWN\n<INTEGER>MINLEVEL:51\n<INTEGER>MAXLEVEL:100\n[/DUNGEON]",
+        )
+        .unwrap();
+        assert_eq!(dng.display_name, "The Mapworks");
+        assert_eq!(dng.min_level, 51);
 
         let _ = fs::remove_dir_all(&dir);
     }

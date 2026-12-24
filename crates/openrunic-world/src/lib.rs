@@ -38,7 +38,10 @@ pub use items::{
     DerivedStats, EquipSlot, GroundLoot, ItemInstance, ItemKind, PlayerInventory, Rarity,
     RolledAffix, StatKind, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
 };
-pub use logic::{Affix, LogicGroup, LogicRuntime, LogicWire, SkillEvent, Timeline, TriggerBox};
+pub use logic::{
+    Affix, DestructibleProp, LogicGroup, LogicOp, LogicRuntime, LogicWire, SkillEvent, Timeline,
+    TriggerBox, WorldTrap,
+};
 pub use particles::{Particle, ParticleEmitter, ParticleSystem};
 pub use quest::{QuestLog, QuestObjective, QuestState, TutorialTip};
 pub use scene::{
