@@ -18,10 +18,22 @@ pub struct TriggerBox {
 pub enum LogicOp {
     Relay,
     Once,
-    Counter { target: u32, current: u32 },
-    Delay { seconds: f32, remaining: f32, armed: bool },
-    Random { chance: f32, seed: u64 },
-    Gate { open: bool },
+    Counter {
+        target: u32,
+        current: u32,
+    },
+    Delay {
+        seconds: f32,
+        remaining: f32,
+        armed: bool,
+    },
+    Random {
+        chance: f32,
+        seed: u64,
+    },
+    Gate {
+        open: bool,
+    },
 }
 
 /// Periodic environmental dungeon hazard (floor spikes, poison vent, flame jet).

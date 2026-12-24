@@ -1,6 +1,6 @@
 id = "io.gizlet.openrunic"
 name = "OpenRunic Runtime"
-version = "0.7.2"
+version = "0.8.0"
 kind = "runtime"
 description = "Clean-room pure-Rust Runic/OGRE isometric ARPG engine runtime for Gizlet OS (powered by game-kit v0.3.1 RHI). Runs Torchlight II and compatible Runic game data mounted via Schema 5 local asset slots; zero copyrighted game assets are bundled."
 color = "#d9822b"

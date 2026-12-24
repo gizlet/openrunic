@@ -517,8 +517,16 @@ pub const LOADING_TIPS: &[(&str, &str)] = &[
 /// Complete Act 1–4 + Endgame waypoint destinations for fast travel.
 pub const QUICK_ZONES: &[(&str, &str, &str)] = &[
     // ── Act 1: Vilderan ────────────────────────────────────────────────────
-    ("Act 1 · Echo Pass", "第一章 · 回声隘口（开场）", OPENING_LAYOUT),
-    ("Act 1 · Estherian Enclave (Town)", "第一章 · 埃斯特里亚飞地（主城）", TOWN_ACT1_LAYOUT),
+    (
+        "Act 1 · Echo Pass",
+        "第一章 · 回声隘口（开场）",
+        OPENING_LAYOUT,
+    ),
+    (
+        "Act 1 · Estherian Enclave (Town)",
+        "第一章 · 埃斯特里亚飞地（主城）",
+        TOWN_ACT1_LAYOUT,
+    ),
     (
         "Act 1 · Temple Steppes",
         "第一章 · 神殿阶地（野外）",
@@ -545,7 +553,11 @@ pub const QUICK_ZONES: &[(&str, &str, &str)] = &[
         "media/layouts/esthshrine/rules.template",
     ),
     // ── Act 2: Mana Wastes ─────────────────────────────────────────────────
-    ("Act 2 · Zeryphesh (Town)", "第二章 · 泽拉菲什（主城）", TOWN_ACT2_LAYOUT),
+    (
+        "Act 2 · Zeryphesh (Town)",
+        "第二章 · 泽拉菲什（主城）",
+        TOWN_ACT2_LAYOUT,
+    ),
     (
         "Act 2 · Ossean Wastes",
         "第二章 · 奥赛安荒原（沙漠）",
@@ -572,7 +584,11 @@ pub const QUICK_ZONES: &[(&str, &str, &str)] = &[
         "media/layouts/act2_caves/1x1single_room_boss/vaultofsouls_pb_a.layout",
     ),
     // ── Act 3: Grunnheim ───────────────────────────────────────────────────
-    ("Act 3 · Imperial Camp (Town)", "第三章 · 帝国营地（主城）", TOWN_ACT3_LAYOUT),
+    (
+        "Act 3 · Imperial Camp (Town)",
+        "第三章 · 帝国营地（主城）",
+        TOWN_ACT3_LAYOUT,
+    ),
     (
         "Act 3 · Blightbogs",
         "第三章 · 疫病沼泽（野外）",
@@ -599,7 +615,11 @@ pub const QUICK_ZONES: &[(&str, &str, &str)] = &[
         "media/layouts/dwarvenlab/1x1single_room_boss/alchemistbossroom_pb_a.layout",
     ),
     // ── Act 4: The Clockwork Core ──────────────────────────────────────────
-    ("Act 4 · Minehead (Town)", "第四章 · 矿井营地（主城）", TOWN_ACT4_LAYOUT),
+    (
+        "Act 4 · Minehead (Town)",
+        "第四章 · 矿井营地（主城）",
+        TOWN_ACT4_LAYOUT,
+    ),
     (
         "Act 4 · Clockwork Core",
         "第四章 · 发条核心（地牢）",
@@ -611,7 +631,11 @@ pub const QUICK_ZONES: &[(&str, &str, &str)] = &[
         "media/layouts/clockwork/1x1single_room_boss/finalbossroom.layout",
     ),
     // ── Endgame ────────────────────────────────────────────────────────────
-    ("Endgame · The Mapworks", "终局 · 地图工坊（刷图大厅）", MAPWORKS_LAYOUT),
+    (
+        "Endgame · The Mapworks",
+        "终局 · 地图工坊（刷图大厅）",
+        MAPWORKS_LAYOUT,
+    ),
     (
         "Endgame · Tarroch's Tomb",
         "终局 · 塔罗克之墓（试炼）",
@@ -621,7 +645,11 @@ pub const QUICK_ZONES: &[(&str, &str, &str)] = &[
 
 pub fn act_for_zone(path_or_name: &str) -> u8 {
     let l = path_or_name.to_ascii_lowercase();
-    if l.contains("act4") || l.contains("clockwork") || l.contains("finalboss") || l.contains("maproom") {
+    if l.contains("act4")
+        || l.contains("clockwork")
+        || l.contains("finalboss")
+        || l.contains("maproom")
+    {
         4
     } else if l.contains("act3")
         || l.contains("blightbog")
@@ -764,72 +792,79 @@ pub fn bgm_for_zone(path_or_name: &str) -> &'static str {
 
 pub fn zone_display_name(path_or_name: &str, zh: bool) -> String {
     let lower = path_or_name.to_ascii_lowercase();
-    let pair = if lower.contains("pass1") || lower.contains("echopass") || lower.contains("echo pass") {
-        ("Echo Pass", "回声隘口")
-    } else if lower.contains("act1_town") || (lower.contains("estherian") && !lower.contains("shrine")) {
-        ("Estherian Enclave", "埃斯特里亚飞地")
-    } else if lower.contains("maproom_catacomb") {
-        ("Mapworks Catacombs", "地图工坊·英灵墓穴")
-    } else if lower.contains("maproom") || lower.contains("mapworks") {
-        ("The Mapworks", "地图工坊")
-    } else if lower.contains("tarroch") {
-        ("Tarroch's Tomb", "塔罗克之墓")
-    } else if lower.contains("phasebeast") || lower.contains("phase_beast") {
-        ("Phase Beast Realm", "相位兽秘境")
-    } else if lower.contains("defiledcrypt") || lower.contains("catacomb") {
-        ("Defiled Crypt", "亵渎墓穴")
-    } else if lower.contains("frosted") {
-        ("Frosted Hills", "霜冻山丘")
-    } else if lower.contains("esthshrine") || lower.contains("wellspring") {
-        ("Wellspring Temple", "涌泉神殿")
-    } else if lower.contains("pass2") || lower.contains("steppe") {
-        ("Temple Steppes", "神殿阶地")
-    } else if lower.contains("pass3") || lower.contains("crow") {
-        ("Crows' Pass", "乌鸦隘口")
-    } else if lower.contains("act2_town") || lower.contains("zeryphesh") {
-        ("Zeryphesh", "泽拉菲什")
-    } else if lower.contains("ossean") {
-        ("Ossean Wastes", "奥赛安荒原")
-    } else if lower.contains("manticore") {
-        ("Manticore's Lair", "曼提柯尔巢穴")
-    } else if lower.contains("salt_barren") {
-        ("Salt Barrens", "盐碱荒地")
-    } else if lower.contains("genie") || lower.contains("luminous") {
-        ("Luminous Arena", "光明竞技场")
-    } else if lower.contains("vaultofsouls") {
-        ("Vault of Souls", "灵魂密室")
-    } else if lower.contains("desert_caves") {
-        ("Desert Caves", "沙漠洞窟")
-    } else if lower.contains("act3_town") {
-        ("Imperial Camp", "帝国营地")
-    } else if lower.contains("blightbog") {
-        ("Blightbogs", "疫病沼泽")
-    } else if lower.contains("scrapworks") {
-        ("Scrapworks", "废料工坊")
-    } else if lower.contains("sundered") {
-        ("Sundered Battlefield", "破碎战场")
-    } else if lower.contains("warforge") {
-        ("Warforge", "战争熔炉")
-    } else if lower.contains("rottingcrypt") {
-        ("Rotting Crypt", "腐朽地穴")
-    } else if lower.contains("alchemist") || lower.contains("dwarvenlab") {
-        ("Alchemist's Sanctum", "炼金术士密室")
-    } else if lower.contains("act4_town") {
-        ("Minehead", "矿井营地")
-    } else if lower.contains("finalboss") {
-        ("Heart of the Core", "核心之心")
-    } else if lower.contains("clockwork") {
-        ("The Clockwork Core", "发条核心")
+    let pair =
+        if lower.contains("pass1") || lower.contains("echopass") || lower.contains("echo pass") {
+            ("Echo Pass", "回声隘口")
+        } else if lower.contains("act1_town")
+            || (lower.contains("estherian") && !lower.contains("shrine"))
+        {
+            ("Estherian Enclave", "埃斯特里亚飞地")
+        } else if lower.contains("maproom_catacomb") {
+            ("Mapworks Catacombs", "地图工坊·英灵墓穴")
+        } else if lower.contains("maproom") || lower.contains("mapworks") {
+            ("The Mapworks", "地图工坊")
+        } else if lower.contains("tarroch") {
+            ("Tarroch's Tomb", "塔罗克之墓")
+        } else if lower.contains("phasebeast") || lower.contains("phase_beast") {
+            ("Phase Beast Realm", "相位兽秘境")
+        } else if lower.contains("defiledcrypt") || lower.contains("catacomb") {
+            ("Defiled Crypt", "亵渎墓穴")
+        } else if lower.contains("frosted") {
+            ("Frosted Hills", "霜冻山丘")
+        } else if lower.contains("esthshrine") || lower.contains("wellspring") {
+            ("Wellspring Temple", "涌泉神殿")
+        } else if lower.contains("pass2") || lower.contains("steppe") {
+            ("Temple Steppes", "神殿阶地")
+        } else if lower.contains("pass3") || lower.contains("crow") {
+            ("Crows' Pass", "乌鸦隘口")
+        } else if lower.contains("act2_town") || lower.contains("zeryphesh") {
+            ("Zeryphesh", "泽拉菲什")
+        } else if lower.contains("ossean") {
+            ("Ossean Wastes", "奥赛安荒原")
+        } else if lower.contains("manticore") {
+            ("Manticore's Lair", "曼提柯尔巢穴")
+        } else if lower.contains("salt_barren") {
+            ("Salt Barrens", "盐碱荒地")
+        } else if lower.contains("genie") || lower.contains("luminous") {
+            ("Luminous Arena", "光明竞技场")
+        } else if lower.contains("vaultofsouls") {
+            ("Vault of Souls", "灵魂密室")
+        } else if lower.contains("desert_caves") {
+            ("Desert Caves", "沙漠洞窟")
+        } else if lower.contains("act3_town") {
+            ("Imperial Camp", "帝国营地")
+        } else if lower.contains("blightbog") {
+            ("Blightbogs", "疫病沼泽")
+        } else if lower.contains("scrapworks") {
+            ("Scrapworks", "废料工坊")
+        } else if lower.contains("sundered") {
+            ("Sundered Battlefield", "破碎战场")
+        } else if lower.contains("warforge") {
+            ("Warforge", "战争熔炉")
+        } else if lower.contains("rottingcrypt") {
+            ("Rotting Crypt", "腐朽地穴")
+        } else if lower.contains("alchemist") || lower.contains("dwarvenlab") {
+            ("Alchemist's Sanctum", "炼金术士密室")
+        } else if lower.contains("act4_town") {
+            ("Minehead", "矿井营地")
+        } else if lower.contains("finalboss") {
+            ("Heart of the Core", "核心之心")
+        } else if lower.contains("clockwork") {
+            ("The Clockwork Core", "发条核心")
+        } else {
+            return path_or_name
+                .rsplit('/')
+                .next()
+                .unwrap_or(path_or_name)
+                .trim_end_matches(".layout")
+                .trim_end_matches(".template")
+                .to_string();
+        };
+    if zh {
+        pair.1.into()
     } else {
-        return path_or_name
-            .rsplit('/')
-            .next()
-            .unwrap_or(path_or_name)
-            .trim_end_matches(".layout")
-            .trim_end_matches(".template")
-            .to_string();
-    };
-    if zh { pair.1.into() } else { pair.0.into() }
+        pair.0.into()
+    }
 }
 
 /// Resolve a `.LAYOUT` warp/dungeon target name (e.g. `CrowsPass`, `Zeryphesh`, `EstherianCity`)
@@ -2478,6 +2513,10 @@ fn finalize_world_spawn(
         // (Shop/Stash, Enchanter, Gambler, Transmuter, Skill Respec Mystic, Bounty Board,
         // and Fishing Hole) near spawn.
         if zone_is_town(&lp) {
+            // Keep all town hubs (Acts 1-4 & Mapworks) strictly peaceful safe zones.
+            world
+                .entities
+                .retain(|e| !(e.kind == EntityKind::Monster && e.faction == Faction::Hostile));
             spawn_town_service_npc_if_missing(
                 vfs,
                 pack,
@@ -2628,64 +2667,63 @@ fn populate_zone_encounters(
         || lp.contains("sundered");
 
     // Act-specific authentic monster rosters from DATA.PAK.
-    let (monster_meshes, monster_label): (&[&str], &str) = if lp.contains("phasebeast")
-        || lp.contains("phase_beast")
-    {
-        (
-            &[
-                "media/models/monsters/bat/bat_spectral.mesh",
-                "media/models/monsters/cultists/caster/cultist_caster.mesh",
-                "media/models/monsters/bone_golem/bone_golem_glow.mesh",
-            ],
-            "Phase Fiend",
-        )
-    } else if act == 4 {
-        (
-            &[
-                "media/models/monsters/automatons/gen2/automaton_gen2_rusted.mesh",
-                "media/models/monsters/cultists/assassin/assassin.mesh",
-                "media/models/monsters/bone_golem/bone_golem_glow.mesh",
-                "media/models/monsters/bat/bat_fire.mesh",
-            ],
-            "Clockwork Sentinel",
-        )
-    } else if act == 3 {
-        (
-            &[
-                "media/models/monsters/automatons/gen1/automaton_gen1.mesh",
-                "media/models/monsters/blightslug/blightslug.mesh",
-                "media/models/monsters/cultists/brute/cultist_brute.mesh",
-                "media/models/monsters/cultists/caster/cultist_caster.mesh",
-            ],
-            "Grunnheim Ravager",
-        )
-    } else if act == 2 {
-        (
-            &[
-                "media/models/monsters/basilisk/basilisk.mesh",
-                "media/models/monsters/chakawary/chakawary.mesh",
-                "media/models/monsters/bone_golem/bone_golem.mesh",
-                "media/models/monsters/crab/crab01.mesh",
-            ],
-            "Desert Marauder",
-        )
-    } else if lp.contains("defiledcrypt") || lp.contains("catacomb") {
-        (
+    let (monster_meshes, monster_label): (&[&str], &str) =
+        if lp.contains("phasebeast") || lp.contains("phase_beast") {
+            (
+                &[
+                    "media/models/monsters/bat/bat_spectral.mesh",
+                    "media/models/monsters/cultists/caster/cultist_caster.mesh",
+                    "media/models/monsters/bone_golem/bone_golem_glow.mesh",
+                ],
+                "Phase Fiend",
+            )
+        } else if act == 4 {
+            (
+                &[
+                    "media/models/monsters/automatons/gen2/automaton_gen2_rusted.mesh",
+                    "media/models/monsters/cultists/assassin/assassin.mesh",
+                    "media/models/monsters/bone_golem/bone_golem_glow.mesh",
+                    "media/models/monsters/bat/bat_fire.mesh",
+                ],
+                "Clockwork Sentinel",
+            )
+        } else if act == 3 {
+            (
+                &[
+                    "media/models/monsters/automatons/gen1/automaton_gen1.mesh",
+                    "media/models/monsters/blightslug/blightslug.mesh",
+                    "media/models/monsters/cultists/brute/cultist_brute.mesh",
+                    "media/models/monsters/cultists/caster/cultist_caster.mesh",
+                ],
+                "Grunnheim Ravager",
+            )
+        } else if act == 2 {
+            (
+                &[
+                    "media/models/monsters/basilisk/basilisk.mesh",
+                    "media/models/monsters/chakawary/chakawary.mesh",
+                    "media/models/monsters/bone_golem/bone_golem.mesh",
+                    "media/models/monsters/crab/crab01.mesh",
+                ],
+                "Desert Marauder",
+            )
+        } else if lp.contains("defiledcrypt") || lp.contains("catacomb") {
+            (
             &[
                 "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_melee.mesh",
                 "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_armored.mesh",
             ],
             "Crypt Undead",
         )
-    } else {
-        (
-            &[
-                "media/models/monsters/corrupted_sturmbeorn/c_sturm_melee/sturm_melee.mesh",
-                "media/models/monsters/corrupted_sturmbeorn/c_sturm_caster/sturm_caster.mesh",
-            ],
-            "Corrupted Sturmbeorn",
-        )
-    };
+        } else {
+            (
+                &[
+                    "media/models/monsters/corrupted_sturmbeorn/c_sturm_melee/sturm_melee.mesh",
+                    "media/models/monsters/corrupted_sturmbeorn/c_sturm_caster/sturm_caster.mesh",
+                ],
+                "Corrupted Sturmbeorn",
+            )
+        };
 
     // Scale monster level & stats by zone recommendation + difficulty + NG+ cycle.
     let zone_lvl = zone_recommended_level(lp, profile.ng_plus).max(profile.level);
@@ -2894,14 +2932,21 @@ fn populate_zone_encounters(
             let cx = origin.x + ox;
             let cz = origin.z + oz;
             let gy = world.collision.sample_ground_y_near(cx, cz, origin.y);
-            world.logic.destructibles.push(openrunic_world::DestructibleProp {
-                id: 0xB477_0000 + i as u64,
-                label: if act >= 3 { "Ember Crate".into() } else { "Wooden Barrel".into() },
-                pos: Vec3::new(cx, gy, cz),
-                radius: 1.05,
-                broken: false,
-                loot_tier: act,
-            });
+            world
+                .logic
+                .destructibles
+                .push(openrunic_world::DestructibleProp {
+                    id: 0xB477_0000 + i as u64,
+                    label: if act >= 3 {
+                        "Ember Crate".into()
+                    } else {
+                        "Wooden Barrel".into()
+                    },
+                    pos: Vec3::new(cx, gy, cz),
+                    radius: 1.05,
+                    broken: false,
+                    loot_tier: act,
+                });
         }
     }
 
@@ -2914,10 +2959,16 @@ fn populate_zone_encounters(
         } else {
             ("Floor Spikes", 0u8)
         };
-        for (i, &(ox, oz, phase)) in [(4.2f32, 4.5f32, 0.0f32), (-4.5, -5.0, 1.8)].iter().enumerate() {
+        for (i, &(ox, oz, phase)) in [(4.2f32, 4.5f32, 0.0f32), (-4.5, -5.0, 1.8)]
+            .iter()
+            .enumerate()
+        {
             let cx = origin.x + ox;
             let cz = origin.z + oz;
-            if let Some(gy) = world.collision.try_sample_walkable(cx, cz, origin.y, 1.8, 1.8) {
+            if let Some(gy) = world
+                .collision
+                .try_sample_walkable(cx, cz, origin.y, 1.8, 1.8)
+            {
                 world.logic.traps.push(openrunic_world::WorldTrap {
                     id: 0x77A9_0000 + i as u64,
                     name: tname.into(),
@@ -2946,7 +2997,11 @@ fn populate_zone_encounters(
         let pp = origin + Vec3::new(-6.2, 0.0, 5.2);
         let gy = world.collision.sample_ground_y_near(pp.x, pp.z, origin.y);
         let target = PHASE_BEAST_LAYOUTS
-            .get((act as usize).saturating_sub(1).min(PHASE_BEAST_LAYOUTS.len() - 1))
+            .get(
+                (act as usize)
+                    .saturating_sub(1)
+                    .min(PHASE_BEAST_LAYOUTS.len() - 1),
+            )
             .copied()
             .unwrap_or(PHASE_BEAST_LAYOUTS[0]);
         world
@@ -2987,11 +3042,10 @@ fn populate_zone_encounters(
                     used: false,
                 });
         }
-        let has_chest = world
-            .scene
-            .interactables
-            .iter()
-            .any(|it| !it.action.eq_ignore_ascii_case("LeaveArea") && !it.action.eq_ignore_ascii_case("PhasePortal"));
+        let has_chest = world.scene.interactables.iter().any(|it| {
+            !it.action.eq_ignore_ascii_case("LeaveArea")
+                && !it.action.eq_ignore_ascii_case("PhasePortal")
+        });
         if !has_chest {
             let cp = origin + Vec3::new(3.2, 0.0, 2.0);
             let gy = world.collision.sample_ground_y_near(cp.x, cp.z, origin.y);
@@ -3239,28 +3293,79 @@ fn spawn_act1_boss(
 pub fn hydrate_world_quests(vfs: &Vfs, world: &mut GameWorld) {
     const MAP: &[(&str, &str)] = &[
         // Act 1
-        ("q_echo_pass", "media/quests/tl2mainquest/act1/a1-startofgame.dat"),
-        ("q_grand_regent", "media/quests/tl2mainquest/act1/a1-gototown_talktoregent.dat"),
-        ("q_temple_steppes", "media/quests/tl2mainquest/act1/a1-talktowaterguardian.dat"),
-        ("q_defeat_boss", "media/quests/tl2mainquest/act1/a1-defeatgrell.dat"),
-        ("q_wellspring_temple", "media/quests/tl2mainquest/act1/a1-defeat_regent.dat"),
+        (
+            "q_echo_pass",
+            "media/quests/tl2mainquest/act1/a1-startofgame.dat",
+        ),
+        (
+            "q_grand_regent",
+            "media/quests/tl2mainquest/act1/a1-gototown_talktoregent.dat",
+        ),
+        (
+            "q_temple_steppes",
+            "media/quests/tl2mainquest/act1/a1-talktowaterguardian.dat",
+        ),
+        (
+            "q_defeat_boss",
+            "media/quests/tl2mainquest/act1/a1-defeatgrell.dat",
+        ),
+        (
+            "q_wellspring_temple",
+            "media/quests/tl2mainquest/act1/a1-defeat_regent.dat",
+        ),
         // Act 2
-        ("q_act2_arrival", "media/quests/tl2mainquest/act2/a2-vanquisher_send_to_act2.dat"),
-        ("q_act2_manticore", "media/quests/tl2mainquest/act2/a2-kill_manticore.dat"),
-        ("q_act2_djinni", "media/quests/tl2mainquest/act2/a2-find_djinni.dat"),
-        ("q_act2_artificer", "media/quests/tl2mainquest/act2/a2-fight_artificer.dat"),
+        (
+            "q_act2_arrival",
+            "media/quests/tl2mainquest/act2/a2-vanquisher_send_to_act2.dat",
+        ),
+        (
+            "q_act2_manticore",
+            "media/quests/tl2mainquest/act2/a2-kill_manticore.dat",
+        ),
+        (
+            "q_act2_djinni",
+            "media/quests/tl2mainquest/act2/a2-find_djinni.dat",
+        ),
+        (
+            "q_act2_artificer",
+            "media/quests/tl2mainquest/act2/a2-fight_artificer.dat",
+        ),
         // Act 3
-        ("q_act3_arrival", "media/quests/tl2mainquest/act3/a3-townarrival.dat"),
-        ("q_act3_blightbogs", "media/quests/tl2mainquest/act3/a3-rechargepowersource.dat"),
-        ("q_act3_warforge", "media/quests/tl2mainquest/act3/a3-opendoor.dat"),
-        ("q_act3_alchemist", "media/quests/tl2mainquest/act4/a4-defeat_alchemist.dat"),
+        (
+            "q_act3_arrival",
+            "media/quests/tl2mainquest/act3/a3-townarrival.dat",
+        ),
+        (
+            "q_act3_blightbogs",
+            "media/quests/tl2mainquest/act3/a3-rechargepowersource.dat",
+        ),
+        (
+            "q_act3_warforge",
+            "media/quests/tl2mainquest/act3/a3-opendoor.dat",
+        ),
+        (
+            "q_act3_alchemist",
+            "media/quests/tl2mainquest/act4/a4-defeat_alchemist.dat",
+        ),
         // Act 4
-        ("q_act4_arrival", "media/quests/tl2mainquest/act4/a4-intro_to_act4.dat"),
-        ("q_act4_core", "media/quests/tl2mainquest/act4/a4-defeat_nether-regent.dat"),
-        ("q_act4_netherlord", "media/quests/tl2mainquest/act4/a4-defeat_nether-regent.dat"),
+        (
+            "q_act4_arrival",
+            "media/quests/tl2mainquest/act4/a4-intro_to_act4.dat",
+        ),
+        (
+            "q_act4_core",
+            "media/quests/tl2mainquest/act4/a4-defeat_nether-regent.dat",
+        ),
+        (
+            "q_act4_netherlord",
+            "media/quests/tl2mainquest/act4/a4-defeat_nether-regent.dat",
+        ),
         // Bounties & Sidequests
         ("q_bounty_sturmbeorn", "media/quests/a1z1-bountyboard2.dat"),
-        ("q_bounty_crypt", "media/quests/bountyboard/bountyboard-kill-defiledcrypt.dat"),
+        (
+            "q_bounty_crypt",
+            "media/quests/bountyboard/bountyboard-kill-defiledcrypt.dat",
+        ),
     ];
     for &(qid, path) in MAP {
         if world.quests.dat_titles.contains_key(qid) {

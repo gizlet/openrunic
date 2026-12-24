@@ -1086,7 +1086,9 @@ fn step_hazards(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
     }
     world.hazards.retain(|h| h.remaining > 0.0);
     for (owner, pos, radius, dmg, elem, col) in pulses {
-        world.particles.spawn_burst(pos + Vec3::new(0.0, 0.5, 0.0), 10, col, 3.8);
+        world
+            .particles
+            .spawn_burst(pos + Vec3::new(0.0, 0.5, 0.0), 10, col, 3.8);
         if dmg > 0.5 {
             apply_aoe_damage(world, owner, Faction::Player, pos, radius, dmg, 1.5, events);
             if let Some(bk) = elem.debuff() {
@@ -1206,7 +1208,12 @@ fn step_summons(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
     }
     for (sid, hid, hpos, dmg, explode) in combat_strikes {
         if explode {
-            world.particles.spawn_burst(hpos + Vec3::new(0.0, 0.7, 0.0), 20, [1.0, 0.45, 0.14, 1.0], 5.5);
+            world.particles.spawn_burst(
+                hpos + Vec3::new(0.0, 0.7, 0.0),
+                20,
+                [1.0, 0.45, 0.14, 1.0],
+                5.5,
+            );
             apply_aoe_damage(world, sid, Faction::Player, hpos, 3.0, dmg, 4.5, events);
         } else {
             apply_direct_damage(world, sid, hid, dmg, Vec3::ZERO, false, events);
@@ -1424,10 +1431,7 @@ pub fn apply_direct_damage(
     let mut rolled_crit = is_crit;
     let mut rolled_exec = false;
     let is_player_atk = world.player_id == Some(attacker);
-    let rng_bits = world
-        .time
-        .to_bits()
-        .wrapping_mul(0x9e37_79b9)
+    let rng_bits = world.time.to_bits().wrapping_mul(0x9e37_79b9)
         ^ target.wrapping_mul(2654435761)
         ^ attacker.wrapping_mul(2246822519);
 
@@ -1636,7 +1640,8 @@ pub fn apply_direct_damage(
                             [0.36, 0.94, 0.36, 1.0],
                             4.8,
                         );
-                        let burst_dmg = (world.player().map(|p| p.damage).unwrap_or(20.0) * 0.75).max(8.0);
+                        let burst_dmg =
+                            (world.player().map(|p| p.damage).unwrap_or(20.0) * 0.75).max(8.0);
                         for m in &mut world.entities {
                             if m.id != target
                                 && m.is_alive()
@@ -1990,8 +1995,7 @@ fn try_cast_player_skill(
         return;
     }
     // Engineer Charge Orb empowerment (+45% damage/shield & extra blasts when spending 1 Charge orb).
-    let engineer_empowered =
-        def.consumes_engineer_charge() && world.skills.consume_engineer_orb();
+    let engineer_empowered = def.consumes_engineer_charge() && world.skills.consume_engineer_orb();
     let charge_mult = if engineer_empowered { 1.45 } else { 1.0 };
 
     let mut heal_amt = 0.0f32;
@@ -2141,7 +2145,8 @@ fn try_cast_player_skill(
                     damage: dmg,
                     knockback: 2.5,
                     lifetime: (def.range / 16.5).clamp(0.45, 1.4),
-                    piercing: def.aoe_is_piercing(rank) || (eff_rad <= 0.05 && def.element == crate::Element::Ice),
+                    piercing: def.aoe_is_piercing(rank)
+                        || (eff_rad <= 0.05 && def.element == crate::Element::Ice),
                     aoe_radius: eff_rad,
                     debuff,
                     color: col,

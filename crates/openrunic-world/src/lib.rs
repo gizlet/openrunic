@@ -36,8 +36,8 @@ pub use gameplay::{InteractTarget, SimEvent, SimInput};
 pub use items::{
     fish_form_info, pick_loot_slot_tag, roll_caught_fish, roll_gamble_item, roll_loot_item,
     roll_random_affix, roll_spell_scroll, set_display_and_bonuses, spell_scroll_info,
-    upgrade_gem_tier, DerivedStats, EquipSlot, GroundLoot, ItemInstance, ItemKind,
-    PlayerInventory, Rarity, RolledAffix, StatKind, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
+    upgrade_gem_tier, DerivedStats, EquipSlot, GroundLoot, ItemInstance, ItemKind, PlayerInventory,
+    Rarity, RolledAffix, StatKind, ALL_EQUIP_SLOTS, MAX_BAG_SLOTS,
 };
 pub use logic::{
     Affix, DestructibleProp, LogicGroup, LogicOp, LogicRuntime, LogicWire, SkillEvent, Timeline,

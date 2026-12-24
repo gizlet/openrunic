@@ -2775,10 +2775,11 @@ impl Renderer {
                 continue;
             }
             if it.action.eq_ignore_ascii_case("PhasePortal") {
-                let gy = world
-                    .collision
-                    .sample_ground_y_near(it.position.x, it.position.z, it.position.y)
-                    + 0.08;
+                let gy = world.collision.sample_ground_y_near(
+                    it.position.x,
+                    it.position.z,
+                    it.position.y,
+                ) + 0.08;
                 let base = Vec3::new(it.position.x, gy, it.position.z);
                 let pulse = 0.8 + 0.2 * (time * 6.0).sin();
                 push_vertical_beam(
@@ -2801,10 +2802,11 @@ impl Renderer {
                     [0.82, 0.38, 1.0, 0.86 * pulse],
                 );
             } else if it.action.eq_ignore_ascii_case("Fish") {
-                let gy = world
-                    .collision
-                    .sample_ground_y_near(it.position.x, it.position.z, it.position.y)
-                    + 0.06;
+                let gy = world.collision.sample_ground_y_near(
+                    it.position.x,
+                    it.position.z,
+                    it.position.y,
+                ) + 0.06;
                 let base = Vec3::new(it.position.x, gy, it.position.z);
                 let ripple = (time * 1.1).fract();
                 push_ground_ring(
@@ -2894,10 +2896,7 @@ impl Renderer {
                     })
                     .min_by(|a, b| a.0.total_cmp(&b.0));
                 if let Some((_, tpos, trad, tier)) = locked {
-                    let gy = world
-                        .collision
-                        .sample_ground_y_near(tpos.x, tpos.z, tpos.y)
-                        + 0.08;
+                    let gy = world.collision.sample_ground_y_near(tpos.x, tpos.z, tpos.y) + 0.08;
                     let r_in = (trad + 0.18).max(0.55);
                     let pulse = 0.78 + 0.22 * (time * 7.0).sin();
                     let col = match tier {

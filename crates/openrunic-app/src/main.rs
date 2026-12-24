@@ -1305,7 +1305,12 @@ fn build_dialog_options(speaker: &str, in_town: bool, zh: bool) -> Vec<(DialogAc
     if is_mapworks {
         opts.push((
             DialogAction::Mapworks,
-            if zh { "地图工坊与多周目 (NG+)" } else { "Mapworks & New Game+" }.into(),
+            if zh {
+                "地图工坊与多周目 (NG+)"
+            } else {
+                "Mapworks & New Game+"
+            }
+            .into(),
         ));
     } else if is_gambler {
         opts.push((
@@ -2432,12 +2437,20 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             if zh {
                 format!(
                     "切换武器组 [{}] (Q)",
-                    if world.inventory.using_weapon_set_b { "II" } else { "I" }
+                    if world.inventory.using_weapon_set_b {
+                        "II"
+                    } else {
+                        "I"
+                    }
                 )
             } else {
                 format!(
                     "Swap Weapon Set [{}] (Q)",
-                    if world.inventory.using_weapon_set_b { "II" } else { "I" }
+                    if world.inventory.using_weapon_set_b {
+                        "II"
+                    } else {
+                        "I"
+                    }
                 )
             },
         ));
@@ -2584,12 +2597,19 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         }
                     }
                     play_click(&mut audio, vfs.as_ref());
-                    let set_tag = if world.inventory.using_weapon_set_b { "II" } else { "I" };
+                    let set_tag = if world.inventory.using_weapon_set_b {
+                        "II"
+                    } else {
+                        "I"
+                    };
                     toast = Some((
                         if zh {
                             format!("已切换至武器组 {set_tag}：{}", world.profile.weapon_name)
                         } else {
-                            format!("Swapped to Weapon Set {set_tag}: {}", world.profile.weapon_name)
+                            format!(
+                                "Swapped to Weapon Set {set_tag}: {}",
+                                world.profile.weapon_name
+                            )
                         },
                         1.8,
                     ));
@@ -3347,7 +3367,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                         if zh {
                                             format!(
                                                 "宠物吃下鱼获，变身为【{cn}】{}！",
-                                                if permanent { "（永久）" } else { "（120秒）" }
+                                                if permanent {
+                                                    "（永久）"
+                                                } else {
+                                                    "（120秒）"
+                                                }
                                             )
                                         } else {
                                             format!(
@@ -3430,7 +3454,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 }
                 if nav.action {
                     if sel_idx < world.inventory.bag.len() {
-                        if let ItemKind::SpellScroll { spell_id } = world.inventory.bag[sel_idx].kind {
+                        if let ItemKind::SpellScroll { spell_id } =
+                            world.inventory.bag[sel_idx].kind
+                        {
                             let (key, en, cn) = openrunic_world::spell_scroll_info(spell_id);
                             world.skills.learn_spell_scroll(key, true);
                             world.inventory.bag.remove(sel_idx);
@@ -4146,7 +4172,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     (Some(db), Some(v)) => db.pick_slot(v, tag, seed),
                                     _ => None,
                                 };
-                                let mut forged = roll_loot_item(lvl + 1, seed, 200, tag, tpl.as_ref());
+                                let mut forged =
+                                    roll_loot_item(lvl + 1, seed, 200, tag, tpl.as_ref());
                                 if forged.rarity < Rarity::Rare {
                                     forged.rarity = Rarity::Rare;
                                 }
@@ -4156,7 +4183,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     "grunnheim_forge",
                                     "clockwork_sovereign",
                                 ];
-                                forged.set_id = Some(pool[(seed as usize) % pool.len()].to_string());
+                                forged.set_id =
+                                    Some(pool[(seed as usize) % pool.len()].to_string());
                                 forged.identified = true;
                                 forged.uid = uid;
                                 let nm = forged.name.clone();
@@ -4361,7 +4389,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         ));
                         let lp = loader::OPENING_LAYOUT.to_string();
                         next_screen = Some(AppScreen::Loading {
-                            zone_title: format!("{} [{ng_lbl}]", loader::zone_display_name(&lp, zh)),
+                            zone_title: format!(
+                                "{} [{ng_lbl}]",
+                                loader::zone_display_name(&lp, zh)
+                            ),
                             art_idx: loading_art_for(&lp),
                             bgm: Some(default_bgm_for_layout(&lp)),
                             layout: lp,
@@ -4947,11 +4978,13 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         for ev in events {
             match ev {
                 SimEvent::AttackSwing { attacker } => {
-                    let wp = world
-                        .entities
-                        .iter()
-                        .find(|e| e.id == attacker)
-                        .map(|e| (e.transform.position, e.facing_yaw, e.id == world.player_id.unwrap_or(u32::MAX)));
+                    let wp = world.entities.iter().find(|e| e.id == attacker).map(|e| {
+                        (
+                            e.transform.position,
+                            e.facing_yaw,
+                            e.id == world.player_id.unwrap_or(u32::MAX),
+                        )
+                    });
                     play_bank_sfx(&mut audio, "SwordSwing", SFX_SWING, 0.90, wp.map(|x| x.0));
                     if let Some((ppos, yaw, true)) = wp {
                         let hit_center = ppos + Vec3::new(yaw.sin() * 1.4, 0.0, yaw.cos() * 1.4);
@@ -4967,7 +5000,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             );
                             world.push_floating_text(
                                 bpos + Vec3::new(0.0, 1.3, 0.0),
-                                if zh { format!("+{g} 金币") } else { format!("+{g} Gold") },
+                                if zh {
+                                    format!("+{g} 金币")
+                                } else {
+                                    format!("+{g} Gold")
+                                },
                                 [1.0, 0.88, 0.32, 1.0],
                             );
                             if (bid ^ world.profile.world_seed) % 4 == 0 {
@@ -5003,11 +5040,13 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         MonsterTier::Champion => 88,
                         MonsterTier::Boss => 260,
                     };
-                    let xp_gain = base_xp + zone_lvl * match tier {
-                        MonsterTier::Normal => 6,
-                        MonsterTier::Champion => 16,
-                        MonsterTier::Boss => 45,
-                    };
+                    let xp_gain = base_xp
+                        + zone_lvl
+                            * match tier {
+                                MonsterTier::Normal => 6,
+                                MonsterTier::Champion => 16,
+                                MonsterTier::Boss => 45,
+                            };
                     apply_xp_and_level_up(&mut world, xp_gain, zh);
                     if let Some(pos) = wp {
                         let seed = world.profile.world_seed
@@ -5282,7 +5321,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         let act = loader::act_for_zone(&world.scene.source_path);
                         let qid = match act {
                             1 => {
-                                if !world.quests.completed.iter().any(|c| c == "q_bounty_sturmbeorn") {
+                                if !world
+                                    .quests
+                                    .completed
+                                    .iter()
+                                    .any(|c| c == "q_bounty_sturmbeorn")
+                                {
                                     "q_bounty_sturmbeorn"
                                 } else {
                                     "q_bounty_crypt"
@@ -5466,7 +5510,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     if let Some(lbl) = hit_lbl {
                         world.push_floating_text(ppos + Vec3::new(0.0, 2.0, 0.0), lbl, tcol);
                     }
-                    world.particles.spawn_burst(tpos + Vec3::new(0.0, 0.6, 0.0), 10, tcol, 3.2);
+                    world
+                        .particles
+                        .spawn_burst(tpos + Vec3::new(0.0, 0.6, 0.0), 10, tcol, 3.2);
                     if died {
                         player_died_now = true;
                     }
@@ -5909,7 +5955,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         is_gem: false,
                         delta: Some((
                             if set_cnt >= 2 {
-                                if zh { "可合成" } else { "READY" }
+                                if zh {
+                                    "可合成"
+                                } else {
+                                    "READY"
+                                }
                             } else if zh {
                                 "缺套装"
                             } else {
@@ -5921,9 +5971,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     });
                     service_entries.push(ServiceEntry {
                         name: if zh {
-                            "卷轴提炼（2生命+2法力药水 → 2回城+2鉴定）"
+                            "卷轴提炼（2红+2蓝 → 2回城+2鉴定+随机法术）"
                         } else {
-                            "Distill Scrolls (2 HP + 2 MP Potions -> 2 TP + 2 ID)"
+                            "Distill Scrolls (2 HP + 2 MP -> 2 TP/ID + Spell Scroll)"
                         }
                         .into(),
                         sub: if zh {
@@ -6064,7 +6114,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         sub: if zh {
                             "保留等级/装备/技能/仓库，重置主线，全图怪物大幅强化".into()
                         } else {
-                            "Keep level, gear, skills & stash; reset Acts 1-4 with stronger foes".into()
+                            "Keep level, gear, skills & stash; reset Acts 1-4 with stronger foes"
+                                .into()
                         },
                         price_label: if world.profile.ng_plus >= 5 {
                             "MAX".into()
@@ -6076,7 +6127,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         is_gem: false,
                         delta: Some((
                             if world.profile.ng_plus < 5 {
-                                if zh { "可进阶" } else { "READY" }
+                                if zh {
+                                    "可进阶"
+                                } else {
+                                    "READY"
+                                }
                             } else {
                                 "MAX"
                             }

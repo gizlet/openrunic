@@ -217,23 +217,67 @@ pub struct RolledAffix {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemKind {
     Equipment(EquipSlot),
-    Gem { stat: StatKind, value_x10: i32 },
+    Gem {
+        stat: StatKind,
+        value_x10: i32,
+    },
     /// Caught fish: feed to pet for timed or permanent monster transformation (`form_id`: 0..=5).
-    Fish { form_id: u8, permanent: bool },
+    Fish {
+        form_id: u8,
+        permanent: bool,
+    },
     /// Universal Spell Scroll: learn on Hero or Pet (`spell_id`: 0..=5).
-    SpellScroll { spell_id: u8 },
+    SpellScroll {
+        spell_id: u8,
+    },
 }
 
 /// Metadata for the 6 authentic Torchlight II transformation fish types.
 pub fn fish_form_info(form_id: u8) -> (&'static str, &'static str, &'static str, f32, f32) {
     // (en, zh, mesh_path, dmg_mult, speed_mult)
     match form_id % 6 {
-        0 => ("Warsnout (Sturmbeorn)", "战鼻鱼（风暴熊人形态）", "media/models/monsters/corrupted_sturmbeorn/c_sturm_melee/sturm_melee.mesh", 1.45, 1.10),
-        1 => ("Tunnel Shark (Basilisk)", "钻地鲨（巨蜥形态）", "media/models/monsters/basilisk/basilisk.mesh", 1.38, 1.20),
-        2 => ("Crabfish (Armored Crab)", "巨蟹鱼（铁甲蟹形态）", "media/models/monsters/crab/crab01.mesh", 1.30, 1.05),
-        3 => ("Emberfish (Fire Bat)", "灰烬鱼（烈焰蝠形态）", "media/models/monsters/bat/bat_fire.mesh", 1.50, 1.25),
-        4 => ("Vampiric Spider (Bone Golem)", "骨魔鱼（骸骨巨像形态）", "media/models/monsters/bone_golem/bone_golem.mesh", 1.60, 1.00),
-        _ => ("Jackalbass (Automaton)", "胡狼鲈（发条傀儡形态）", "media/models/monsters/automatons/gen1/automaton_gen1.mesh", 1.55, 1.12),
+        0 => (
+            "Warsnout (Sturmbeorn)",
+            "战鼻鱼（风暴熊人形态）",
+            "media/models/monsters/corrupted_sturmbeorn/c_sturm_melee/sturm_melee.mesh",
+            1.45,
+            1.10,
+        ),
+        1 => (
+            "Tunnel Shark (Basilisk)",
+            "钻地鲨（巨蜥形态）",
+            "media/models/monsters/basilisk/basilisk.mesh",
+            1.38,
+            1.20,
+        ),
+        2 => (
+            "Crabfish (Armored Crab)",
+            "巨蟹鱼（铁甲蟹形态）",
+            "media/models/monsters/crab/crab01.mesh",
+            1.30,
+            1.05,
+        ),
+        3 => (
+            "Emberfish (Fire Bat)",
+            "灰烬鱼（烈焰蝠形态）",
+            "media/models/monsters/bat/bat_fire.mesh",
+            1.50,
+            1.25,
+        ),
+        4 => (
+            "Vampiric Spider (Bone Golem)",
+            "骨魔鱼（骸骨巨像形态）",
+            "media/models/monsters/bone_golem/bone_golem.mesh",
+            1.60,
+            1.00,
+        ),
+        _ => (
+            "Jackalbass (Automaton)",
+            "胡狼鲈（发条傀儡形态）",
+            "media/models/monsters/automatons/gen1/automaton_gen1.mesh",
+            1.55,
+            1.12,
+        ),
     }
 }
 
@@ -246,19 +290,50 @@ pub fn spell_scroll_info(spell_id: u8) -> (&'static str, &'static str, &'static 
         2 => ("healall", "Spell: Heal All", "卷轴：群体治疗"),
         3 => ("haste", "Spell: Haste", "卷轴：迅捷加速"),
         4 => ("skeleton", "Spell: Summon Skeleton", "卷轴：召唤骷髅"),
-        _ => ("elementaloverload", "Spell: Elemental Overload", "卷轴：元素过载"),
+        _ => (
+            "elementaloverload",
+            "Spell: Elemental Overload",
+            "卷轴：元素过载",
+        ),
     }
 }
 
 /// Named item set catalog (hydrated against `MEDIA/SETS/*.DAT` bonus tiers).
-pub fn set_display_and_bonuses(set_id: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+pub fn set_display_and_bonuses(
+    set_id: &str,
+) -> (&'static str, &'static str, &'static str, &'static str) {
     // (en_name, zh_name, 2pc_bonus, 3pc_bonus)
     match set_id {
-        "estherian_valor" => ("Estherian Valor", "埃斯特里亚英勇套", "+25 Armor, +8% Block", "+18% DMG, +6% Crit"),
-        "desert_nomad" => ("Sands of Zeryphesh", "泽拉菲什流沙套", "+12% Dodge, +15% Elem", "+10% Crit, +15% Speed"),
-        "grunnheim_forge" => ("Grunnheim Warforge", "格伦海姆战熔套", "+40 Armor, +120 HP", "+22% DMG, +25% CritDMG"),
-        "clockwork_sovereign" => ("Clockwork Sovereign", "发条君王套", "+20% Elem, +12% Execute", "+28% DMG, +12% Crit"),
-        _ => ("Regent's Legacy", "摄政官遗泽套", "+20 Armor, +10% Crit", "+20% DMG, +80 HP"),
+        "estherian_valor" => (
+            "Estherian Valor",
+            "埃斯特里亚英勇套",
+            "+25 Armor, +8% Block",
+            "+18% DMG, +6% Crit",
+        ),
+        "desert_nomad" => (
+            "Sands of Zeryphesh",
+            "泽拉菲什流沙套",
+            "+12% Dodge, +15% Elem",
+            "+10% Crit, +15% Speed",
+        ),
+        "grunnheim_forge" => (
+            "Grunnheim Warforge",
+            "格伦海姆战熔套",
+            "+40 Armor, +120 HP",
+            "+22% DMG, +25% CritDMG",
+        ),
+        "clockwork_sovereign" => (
+            "Clockwork Sovereign",
+            "发条君王套",
+            "+20% Elem, +12% Execute",
+            "+28% DMG, +12% Crit",
+        ),
+        _ => (
+            "Regent's Legacy",
+            "摄政官遗泽套",
+            "+20 Armor, +10% Crit",
+            "+20% DMG, +80 HP",
+        ),
     }
 }
 
@@ -450,7 +525,11 @@ impl ItemInstance {
             ItemKind::Fish { form_id, permanent } => {
                 let (en, cn, _, dmg_m, _) = fish_form_info(form_id);
                 let dur = if permanent {
-                    if zh { "永久" } else { "Perm" }
+                    if zh {
+                        "永久"
+                    } else {
+                        "Perm"
+                    }
                 } else if zh {
                     "120秒"
                 } else {
@@ -503,7 +582,9 @@ impl ItemInstance {
         let kind_s = match self.kind {
             ItemKind::Equipment(s) => format!("E{}", s as u8),
             ItemKind::Gem { stat, value_x10 } => format!("G{}:{}", stat as u8, value_x10),
-            ItemKind::Fish { form_id, permanent } => format!("F{}:{}", form_id, u8::from(permanent)),
+            ItemKind::Fish { form_id, permanent } => {
+                format!("F{}:{}", form_id, u8::from(permanent))
+            }
             ItemKind::SpellScroll { spell_id } => format!("S{spell_id}"),
         };
         let aff: Vec<String> = self
@@ -759,10 +840,26 @@ impl PlayerInventory {
         if self.weapon_set_b[0].is_none() {
             let uid_b = self.alloc_uid();
             let (n2, m2, ic2) = match class_id {
-                0 => ("Iron Shield & Wrench", "media/models/weapons/_maces/mace01.mesh", "icon_weapon_mace01"),
-                1 => ("Hunting Bow", "media/models/weapons/_bows/bow01.mesh", "icon_weapon_bow01"),
-                2 => ("Ember Wand", "media/models/weapons/_wands/wand01.mesh", "icon_weapon_wand01"),
-                _ => ("Twin Iron Claws", "media/models/weapons/_fists/fist01.mesh", "icon_weapon_claw01"),
+                0 => (
+                    "Iron Shield & Wrench",
+                    "media/models/weapons/_maces/mace01.mesh",
+                    "icon_weapon_mace01",
+                ),
+                1 => (
+                    "Hunting Bow",
+                    "media/models/weapons/_bows/bow01.mesh",
+                    "icon_weapon_bow01",
+                ),
+                2 => (
+                    "Ember Wand",
+                    "media/models/weapons/_wands/wand01.mesh",
+                    "icon_weapon_wand01",
+                ),
+                _ => (
+                    "Twin Iron Claws",
+                    "media/models/weapons/_fists/fist01.mesh",
+                    "icon_weapon_claw01",
+                ),
             };
             self.weapon_set_b[0] = Some(ItemInstance {
                 uid: uid_b,
@@ -958,7 +1055,8 @@ impl PlayerInventory {
         };
         let mut spd_pct = 0.0f32;
         let mut flat_dmg = 0.0f32;
-        let mut set_counts: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+        let mut set_counts: std::collections::HashMap<String, u8> =
+            std::collections::HashMap::new();
         for it in self.equipped.iter().flatten() {
             s.min_dmg += it.min_dmg;
             s.max_dmg += it.max_dmg;
@@ -1454,7 +1552,11 @@ pub fn roll_caught_fish(seed: u64, uid: u64) -> ItemInstance {
         template_id: format!("fish_{form_id}_{}", u8::from(permanent)),
         name: format!("{prefix}{en}"),
         kind: ItemKind::Fish { form_id, permanent },
-        rarity: if permanent { Rarity::Unique } else { Rarity::Rare },
+        rarity: if permanent {
+            Rarity::Unique
+        } else {
+            Rarity::Rare
+        },
         level: 1,
         icon: "icons_fish".into(),
         mesh: String::new(),

@@ -3529,7 +3529,7 @@ fn draw_service_list(
                 "hp" => art.icon_hp_potion,
                 "mp" => art.icon_mp_potion,
                 "id" => art.icon_id_scroll,
-                "tp" => art.icon_tp_scroll,
+                "tp" | "map" => art.icon_tp_scroll,
                 "quest" => art.icon_quest_sigil,
                 _ if e.is_gem => art.icon_ember,
                 _ => None,
@@ -3554,6 +3554,8 @@ fn draw_service_list(
                     "?" => "?",
                     "reforge" => "RF",
                     "respec" => "SP",
+                    "set" => "ST",
+                    "ngplus" => "NG",
                     _ => "•",
                 };
                 draw_centered_in_box(
