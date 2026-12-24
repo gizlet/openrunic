@@ -209,6 +209,11 @@ pub fn apply_mapworks_modifier(
             if !e.name.starts_with("Champion ") {
                 e.name = format!("Champion {}", e.name);
             }
+            if e.elite_affix.is_none() {
+                e.elite_affix = Some(openrunic_world::EliteAffix::from_seed(
+                    (e.id as u64).wrapping_mul(2654435761) ^ map.level as u64,
+                ));
+            }
             e.transform.scale *= 1.15;
             hp_f *= 1.55;
             dmg_f *= 1.25;
@@ -2700,6 +2705,21 @@ fn finalize_world_spawn(
                 st,
                 world,
                 grounded,
+                &["jurick", "dissolv", "gem"],
+                "Jurick the Dissolver",
+                if vfs.exists("media/models/npcs/est_m/npc_esm_town_02.mesh") {
+                    "media/models/npcs/est_m/npc_esm_town_02.mesh"
+                } else {
+                    "media/models/npcs/est_m/npc_esm_town_01.mesh"
+                },
+                Vec3::new(-4.6, 0.0, -2.6),
+            );
+            spawn_town_service_npc_if_missing(
+                vfs,
+                pack,
+                st,
+                world,
+                grounded,
                 &["respec", "mystic"],
                 "Enclave Respec Mystic",
                 "media/models/npcs/est_f/npc_esf_town_02.mesh",
@@ -2759,16 +2779,38 @@ fn finalize_world_spawn(
     }
 }
 
-/// Apply zone-level HP and damage scaling uniformly to layout-spawned hostile monsters.
+/// Apply zone-level HP, damage, AI role, elemental armor, Champion affix & Boss profile scaling
+/// uniformly to layout-spawned hostile monsters.
 fn scale_existing_zone_monsters(world: &mut GameWorld, hp_scale: f32, dmg_scale: f32) {
-    if (hp_scale - 1.0).abs() <= 1e-3 && (dmg_scale - 1.0).abs() <= 1e-3 {
-        return;
-    }
+    let base_arm = ((hp_scale - 1.0) * 28.0).clamp(0.0, 160.0);
     for e in &mut world.entities {
         if e.kind == EntityKind::Monster && e.faction == Faction::Hostile {
-            e.max_hp = (e.max_hp * hp_scale).max(10.0);
-            e.hp = e.max_hp;
-            e.damage = (e.damage * dmg_scale).max(2.0);
+            if (hp_scale - 1.0).abs() > 1e-3 || (dmg_scale - 1.0).abs() > 1e-3 {
+                e.max_hp = (e.max_hp * hp_scale).max(10.0);
+                e.hp = e.max_hp;
+                e.damage = (e.damage * dmg_scale).max(2.0);
+            }
+            if e.ai_role == openrunic_world::MonsterAiRole::Melee {
+                e.ai_role = openrunic_world::MonsterAiRole::infer("", &e.name, &e.mesh_key);
+            }
+            if e.phys_armor <= 0.1 {
+                e.phys_armor = base_arm
+                    * if e.tier == MonsterTier::Boss {
+                        1.4
+                    } else {
+                        1.0
+                    };
+            }
+            if e.tier == MonsterTier::Champion && e.elite_affix.is_none() {
+                e.elite_affix = Some(openrunic_world::EliteAffix::from_seed(
+                    (e.id as u64).wrapping_mul(1103515245) ^ e.name.len() as u64,
+                ));
+            }
+            if e.tier == MonsterTier::Boss
+                && e.boss_profile == openrunic_world::BossProfile::Generic
+            {
+                e.boss_profile = openrunic_world::BossProfile::from_name(&e.name);
+            }
         }
     }
 }
@@ -3303,8 +3345,68 @@ fn spawn_named_monster(
     mob.max_hp = hp;
     mob.damage = damage;
     mob.move_speed = 4.3;
+    mob.ai_role = openrunic_world::MonsterAiRole::infer("", name, mesh_path);
+    // Assign authentic 5-element armor profiles based on monster archetype & theme.
+    let base_arm = (hp * 0.14).clamp(6.0, 140.0);
+    let lc = format!(
+        "{} {}",
+        name.to_ascii_lowercase(),
+        mesh_path.to_ascii_lowercase()
+    );
+    mob.phys_armor = base_arm
+        * if mob.ai_role == openrunic_world::MonsterAiRole::Shielded {
+            1.45
+        } else {
+            1.0
+        };
+    mob.elem_armor = [
+        if lc.contains("fire")
+            || lc.contains("ember")
+            || lc.contains("warforge")
+            || lc.contains("nether")
+        {
+            base_arm * 1.4
+        } else {
+            base_arm * 0.45
+        },
+        if lc.contains("frost")
+            || lc.contains("ice")
+            || lc.contains("sturm")
+            || lc.contains("wraith")
+        {
+            base_arm * 1.4
+        } else {
+            base_arm * 0.45
+        },
+        if lc.contains("clockwork")
+            || lc.contains("automaton")
+            || lc.contains("alchemist")
+            || lc.contains("siege")
+        {
+            base_arm * 1.35
+        } else {
+            base_arm * 0.45
+        },
+        if lc.contains("blight")
+            || lc.contains("manticore")
+            || lc.contains("spider")
+            || lc.contains("undead")
+        {
+            base_arm * 1.4
+        } else {
+            base_arm * 0.45
+        },
+    ];
     if tier != MonsterTier::Normal {
         mob.promote_tier(tier);
+    }
+    if tier == MonsterTier::Champion {
+        let seed = (pos.x.to_bits() as u64).wrapping_mul(0x9e37_79b9)
+            ^ (pos.z.to_bits() as u64)
+            ^ (name.len() as u64);
+        mob.elite_affix = Some(openrunic_world::EliteAffix::from_seed(seed));
+    } else if tier == MonsterTier::Boss {
+        mob.boss_profile = openrunic_world::BossProfile::from_name(name);
     }
     let to_p = face_target - pos;
     mob.facing_yaw = to_p.x.atan2(to_p.z);
@@ -4341,17 +4443,152 @@ pub fn spawn_skill_vfx(vfs: &Vfs, world: &mut GameWorld, skill_id: &str, pos: Ve
     }
 }
 
-/// Summon an animated Engineer Healing Bot (`media/models/pets/healbot/healbot.mesh`) beside the
-/// player for 22 seconds; replaces any older bot summon cleanly.
+/// Hydrate all 88 official `MEDIA/SETS/*.DAT` item sets + `MEDIA/AFFIXES/` bonuses into `world.sets`.
+pub fn hydrate_world_sets(
+    vfs: &Vfs,
+    item_db: &mut openrunic_formats::rpg_data::ItemDatabase,
+    world: &mut GameWorld,
+) {
+    if world.sets.sets.len() > 24 {
+        return;
+    }
+    let dat_sets = item_db.load_all_sets(vfs);
+    for ds in dat_sets {
+        if ds.id.is_empty() {
+            continue;
+        }
+        // Group raw `SetBonusTier`s by `pieces_required`.
+        let mut by_count: std::collections::BTreeMap<u8, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for bt in &ds.tiers {
+            by_count
+                .entry(bt.pieces_required.clamp(2, 8))
+                .or_default()
+                .push(bt.affix_name.clone());
+        }
+        let mut tiers: Vec<openrunic_world::RegisteredSetTier> = Vec::new();
+        for (req_count, affix_names) in by_count {
+            let mut tier = openrunic_world::RegisteredSetTier {
+                pieces_required: req_count,
+                ..Default::default()
+            };
+            let mut summary_parts: Vec<String> = Vec::new();
+            for aname in &affix_names {
+                if let Some(af) = item_db.get_affix(vfs, aname) {
+                    for ef in &af.effects {
+                        let val = ((ef.min + ef.max) * 0.5).max(ef.min);
+                        let ty = ef.effect_type.to_ascii_uppercase();
+                        if ty.contains("ARMOR") {
+                            let v = val.clamp(6.0, 220.0);
+                            tier.stats.push((openrunic_world::StatKind::Armor, v));
+                            summary_parts.push(format!("+{:.0} ARM", v));
+                        } else if ty.contains("HEALTH") || ty.contains("HP") {
+                            let v = val.clamp(15.0, 800.0);
+                            tier.stats.push((openrunic_world::StatKind::MaxHp, v));
+                            summary_parts.push(format!("+{:.0} HP", v));
+                        } else if ty.contains("MANA") || ty.contains("MP") {
+                            let v = val.clamp(10.0, 300.0);
+                            tier.stats.push((openrunic_world::StatKind::MaxMp, v));
+                            summary_parts.push(format!("+{:.0} MP", v));
+                        } else if ty.contains("CRITICAL") || ty.contains("CRIT") {
+                            let v = val.clamp(2.0, 18.0);
+                            tier.stats.push((openrunic_world::StatKind::CritChance, v));
+                            summary_parts.push(format!("+{:.0}% CRIT", v));
+                        } else if ty.contains("MAGIC FIND") || ty.contains("GOLD FIND") {
+                            let v = val.clamp(5.0, 50.0);
+                            tier.stats.push((openrunic_world::StatKind::GoldFind, v));
+                            summary_parts.push(format!("+{:.0}% GF", v));
+                        } else if ty.contains("STRENGTH") {
+                            let v = val.clamp(3.0, 40.0);
+                            tier.stats.push((openrunic_world::StatKind::Strength, v));
+                            summary_parts.push(format!("+{:.0} STR", v));
+                        } else if ty.contains("DEXTERITY") {
+                            let v = val.clamp(3.0, 40.0);
+                            tier.stats.push((openrunic_world::StatKind::Dexterity, v));
+                            summary_parts.push(format!("+{:.0} DEX", v));
+                        } else if ty.contains("FOCUS") || ty.contains("MAGIC") {
+                            let v = val.clamp(3.0, 40.0);
+                            tier.stats.push((openrunic_world::StatKind::Focus, v));
+                            summary_parts.push(format!("+{:.0} FOC", v));
+                        } else if ty.contains("VITALITY") || ty.contains("DEFENSE") {
+                            let v = val.clamp(3.0, 40.0);
+                            tier.stats.push((openrunic_world::StatKind::Vitality, v));
+                            summary_parts.push(format!("+{:.0} VIT", v));
+                        } else if ty.contains("BLOCK") {
+                            let v = val.clamp(3.0, 20.0);
+                            tier.block_pct += v;
+                            summary_parts.push(format!("+{:.0}% BLK", v));
+                        } else if ty.contains("DODGE") {
+                            let v = val.clamp(3.0, 20.0);
+                            tier.dodge_pct += v;
+                            summary_parts.push(format!("+{:.0}% DOD", v));
+                        } else if ty.contains("EXECUTE") {
+                            let v = val.clamp(4.0, 22.0);
+                            tier.execute_pct += v;
+                            summary_parts.push(format!("+{:.0}% EXE", v));
+                        } else if ty.contains("PERCENT DAMAGE") {
+                            let v = (val * 0.01).clamp(0.05, 0.35);
+                            tier.dmg_pct += v;
+                            summary_parts.push(format!("+{:.0}% DMG", v * 100.0));
+                        } else if ty.contains("DAMAGE") {
+                            let v = val.clamp(5.0, 140.0);
+                            if ef.damage_type.is_empty()
+                                || ef.damage_type.eq_ignore_ascii_case("PHYSICAL")
+                            {
+                                tier.stats.push((openrunic_world::StatKind::Damage, v));
+                                summary_parts.push(format!("+{:.0} DMG", v));
+                            } else {
+                                tier.stats.push((openrunic_world::StatKind::ElemDmg, v));
+                                summary_parts.push(format!("+{:.0} ELEM", v));
+                            }
+                        }
+                    }
+                }
+            }
+            // Guarantee meaningful scaling even if a set references an opaque hash-only affix.
+            if tier.stats.is_empty() && tier.dmg_pct <= 0.01 {
+                let pc = tier.pieces_required as f32;
+                tier.stats
+                    .push((openrunic_world::StatKind::Armor, pc * 10.0));
+                tier.stats
+                    .push((openrunic_world::StatKind::Damage, pc * 6.0));
+                tier.stats
+                    .push((openrunic_world::StatKind::MaxHp, pc * 22.0));
+                if tier.pieces_required >= 4 {
+                    tier.stats
+                        .push((openrunic_world::StatKind::CritChance, 6.0));
+                }
+                summary_parts.push(format!("+{:.0} DMG +{:.0} ARM", pc * 6.0, pc * 10.0));
+            }
+            summary_parts.truncate(3);
+            tier.summary = summary_parts.join(" ");
+            tiers.push(tier);
+        }
+        if !tiers.is_empty() {
+            world.sets.insert(openrunic_world::RegisteredSet {
+                id: ds.id.clone(),
+                name_en: ds.display_name.clone(),
+                name_zh: ds.display_name,
+                tiers,
+            });
+        }
+    }
+}
+
 /// Spawn any class summon (`healbot`, `spidermines`, `gunbot`, `sledgebot`, `wolfshade`,
-/// `astralally`, `shadowbrute`) beside `near_pos` using authentic `DATA.PAK` meshes.
+/// `astralally`, `shadowbrute`, `spell:skeleton`) scaled by skill `rank` using authentic `DATA.PAK` meshes.
 pub fn spawn_player_summon(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
     world: &mut GameWorld,
     skill_id: &str,
+    rank: u8,
     near_pos: Vec3,
 ) {
+    let tier = openrunic_world::skills::SkillDef::tier_level(rank.max(1));
+    let rank_dmg_scale = 1.0 + rank.saturating_sub(1) as f32 * 0.12;
+    let rank_ttl_bonus = rank.saturating_sub(1) as f32 * 1.5;
+    let is_ranged = matches!(skill_id, "gunbot" | "astralally");
     let (name, candidates, ttl, is_combat, explodes, dmg_mult, count): (
         &str,
         &[&str],
@@ -4364,7 +4601,7 @@ pub fn spawn_player_summon(
         "healbot" | "repairbot" => (
             "Healing Bot",
             &["media/models/pets/healbot/healbot.mesh"],
-            24.0,
+            24.0 + rank_ttl_bonus,
             false,
             false,
             0.0,
@@ -4376,11 +4613,11 @@ pub fn spawn_player_summon(
                 "media/models/monsters/crab/crab01.mesh",
                 "media/models/pets/healbot/healbot.mesh",
             ],
-            14.0,
+            14.0 + rank_ttl_bonus * 0.5,
             true,
             true,
-            1.45,
-            2,
+            1.45 * rank_dmg_scale,
+            (2 + (tier >= 1) as usize + (tier >= 3) as usize).min(4),
         ),
         "gunbot" => (
             "Gun Bot",
@@ -4388,10 +4625,10 @@ pub fn spawn_player_summon(
                 "media/models/monsters/automatons/gen1/automaton_gen1.mesh",
                 "media/models/pets/healbot/healbot.mesh",
             ],
-            22.0,
+            22.0 + rank_ttl_bonus,
             true,
             false,
-            0.95,
+            0.95 * rank_dmg_scale,
             1,
         ),
         "sledgebot" => (
@@ -4400,10 +4637,10 @@ pub fn spawn_player_summon(
                 "media/models/monsters/automatons/gen2/automaton_gen2.mesh",
                 "media/models/bosses/boss_robot/boss_robot.mesh",
             ],
-            26.0,
+            26.0 + rank_ttl_bonus,
             true,
             false,
-            1.55,
+            1.55 * rank_dmg_scale,
             1,
         ),
         "wolfshade" => (
@@ -4412,10 +4649,10 @@ pub fn spawn_player_summon(
                 "media/models/pets/wolf/wolf.mesh",
                 "media/models/pets/dog/dog.mesh",
             ],
-            22.0,
+            22.0 + rank_ttl_bonus,
             true,
             false,
-            1.30,
+            1.30 * rank_dmg_scale,
             1,
         ),
         "astralally" => (
@@ -4424,10 +4661,10 @@ pub fn spawn_player_summon(
                 "media/models/monsters/bone_golem/bone_golem_glow.mesh",
                 "media/models/monsters/cultists/caster/cultist_caster.mesh",
             ],
-            22.0,
+            22.0 + rank_ttl_bonus,
             true,
             false,
-            1.40,
+            1.40 * rank_dmg_scale,
             1,
         ),
         "shadowbrute" => (
@@ -4436,10 +4673,10 @@ pub fn spawn_player_summon(
                 "media/models/monsters/bone_golem/bone_golem.mesh",
                 "media/models/monsters/cultists/brute/cultist_brute.mesh",
             ],
-            24.0,
+            24.0 + rank_ttl_bonus,
             true,
             false,
-            1.45,
+            1.45 * rank_dmg_scale,
             1,
         ),
         "spell:skeleton" | "skeleton" => (
@@ -4448,10 +4685,10 @@ pub fn spawn_player_summon(
                 "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_melee.mesh",
                 "media/models/monsters/bone_golem/bone_golem.mesh",
             ],
-            26.0,
+            26.0 + rank_ttl_bonus,
             true,
             false,
-            1.30,
+            1.30 * rank_dmg_scale,
             1,
         ),
         _ => return,
@@ -4460,13 +4697,14 @@ pub fn spawn_player_summon(
     let Some(mesh_path) = candidates.iter().copied().find(|p| vfs.exists(p)) else {
         return;
     };
+    let max_active = if skill_id == "spidermines" { 5 } else { 4 };
     let mut existing_summons: Vec<u32> = world
         .entities
         .iter()
         .filter(|e| e.summon_ttl.is_some())
         .map(|e| e.id)
         .collect();
-    while existing_summons.len() + count > 3 {
+    while existing_summons.len() + count > max_active {
         if let Some(old_id) = existing_summons.first().copied() {
             world.entities.retain(|e| e.id != old_id);
             existing_summons.remove(0);
@@ -4506,6 +4744,7 @@ pub fn spawn_player_summon(
         bot.damage = (base_dmg * dmg_mult * pet_bonus).max(10.0);
         bot.summon_ttl = Some(ttl);
         bot.summon_is_combat = is_combat;
+        bot.summon_is_ranged = is_ranged;
         bot.summon_explodes = explodes;
         bot.heal_pulse_timer = if is_combat { 0.3 } else { 1.2 };
         if skill_id == "wolfshade" || skill_id == "astralally" {
@@ -4535,10 +4774,67 @@ pub fn spawn_healing_bot(
     world: &mut GameWorld,
     near_pos: Vec3,
 ) {
-    spawn_player_summon(vfs, pack, world, "healbot", near_pos);
+    spawn_player_summon(vfs, pack, world, "healbot", 1, near_pos);
 }
 
-/// Transform the hero's pet companion into a monster form from a caught fish (`ItemKind::Fish`).
+/// Roll a fish catch hydrated from the 48 official `MEDIA/UNITS/ITEMS/FISH/*.DAT` entries when available.
+pub fn roll_caught_fish(
+    vfs: &Vfs,
+    item_db: &mut openrunic_formats::rpg_data::ItemDatabase,
+    seed: u64,
+    uid: u64,
+) -> openrunic_world::ItemInstance {
+    let mut item = openrunic_world::roll_caught_fish(seed, uid);
+    if !item_db.fish_items.is_empty() {
+        let idx = (seed as usize) % item_db.fish_items.len();
+        if let Some(fdef) = item_db.load_fish_at(vfs, idx) {
+            let name_lc = fdef.id.to_ascii_lowercase();
+            let form_id = if fdef.is_return_fish || name_lc.contains("dog") {
+                openrunic_world::FISH_RETURN_FORM_ID
+            } else if fdef.transform_unit.is_none() && !fdef.stat_buffs.is_empty() {
+                let bt = fdef.stat_buffs[0].0.to_ascii_uppercase();
+                if bt.contains("CRIT") {
+                    12
+                } else if bt.contains("SPEED") || bt.contains("CAST") || bt.contains("ATTACK") {
+                    13
+                } else if bt.contains("ARMOR") || bt.contains("DEFENSE") || bt.contains("RESIST") {
+                    14
+                } else {
+                    15
+                }
+            } else {
+                // Map monster transform fish onto our 12 authentic monster forms!
+                let mut h = 0usize;
+                for b in name_lc.bytes() {
+                    h = h.wrapping_mul(31).wrapping_add(b as usize);
+                }
+                (h % 12) as u8
+            };
+            let is_perm = fdef.permanent || (!fdef.is_return_fish && (seed % 7 == 0));
+            item.kind = openrunic_world::ItemKind::Fish {
+                form_id,
+                permanent: is_perm
+                    && !openrunic_world::fish_is_stat_boost(form_id)
+                    && form_id != openrunic_world::FISH_RETURN_FORM_ID,
+            };
+            if !fdef.display_name.is_empty() {
+                item.name = fdef.display_name;
+            }
+            if !fdef.icon.is_empty() {
+                item.icon = fdef.icon;
+            }
+            if fdef.value > 0 {
+                item.value = fdef.value;
+            }
+        }
+    }
+    item
+}
+
+/// Apply a caught fish (`ItemKind::Fish`):
+/// - `form_id == FISH_RETURN_FORM_ID` (Dogfish): reverts pet back to its original species even if permanently transformed!
+/// - `form_id in 12..=15`: grants a 3-minute hero combat buff (`world.fish_buff`).
+/// - `form_id in 0..=11`: transforms the pet companion into that monster form (timed or permanent).
 pub fn apply_pet_fish_transform(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
@@ -4546,7 +4842,48 @@ pub fn apply_pet_fish_transform(
     form_id: u8,
     permanent: bool,
 ) -> Option<(&'static str, &'static str)> {
+    // 1. Specialty hero stat-boost fish (`12..=15`)!
+    if openrunic_world::fish_is_stat_boost(form_id) {
+        let (en, cn, _, _, _) = openrunic_world::fish_form_info(form_id);
+        world.fish_buff = Some((form_id, 180.0));
+        if let Some(pp) = world.player().map(|p| p.transform.position) {
+            world.particles.spawn_burst(
+                pp + Vec3::new(0.0, 1.0, 0.0),
+                22,
+                [1.0, 0.84, 0.28, 1.0],
+                4.8,
+            );
+            world.push_floating_text(pp + Vec3::new(0.0, 2.3, 0.0), en, [1.0, 0.86, 0.30, 1.0]);
+        }
+        return Some((en, cn));
+    }
+
     let pid = world.pet_id?;
+    // 2. Dogfish (`FISH_RETURN_FORM_ID = 255`): reverts pet even if permanently transformed!
+    if form_id == openrunic_world::FISH_RETURN_FORM_ID {
+        let mut burst_pos = None;
+        if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pid) {
+            if let Some(tf) = pet.pet_transform.take() {
+                if !tf.orig_mesh_key.is_empty() {
+                    pet.mesh_key = tf.orig_mesh_key;
+                }
+                pet.skeleton_key = tf.orig_skeleton_key;
+                pet.anim.play("Idle", true, 0.0);
+            }
+            burst_pos = Some(pet.transform.position);
+        }
+        if let Some(bp) = burst_pos {
+            world.particles.spawn_burst(
+                bp + Vec3::new(0.0, 0.9, 0.0),
+                20,
+                [0.65, 0.92, 1.0, 1.0],
+                4.2,
+            );
+        }
+        return Some(("Original Form", "恢复原貌"));
+    }
+
+    // 3. Monster transform fish (`0..=11`)!
     let (en, cn, mesh_path, dmg_mult, speed_mult) = openrunic_world::fish_form_info(form_id);
     if vfs.exists(mesh_path) && !world.meshes.contains_key(mesh_path) {
         if let Ok(mesh) = load_mesh(vfs, pack, mesh_path) {
@@ -4591,7 +4928,7 @@ pub fn apply_pet_fish_transform(
             orig_skeleton_key,
             dmg_mult,
             speed_mult,
-            remaining: if permanent { None } else { Some(120.0) },
+            remaining: if permanent { None } else { Some(180.0) },
         });
         burst_pos = Some(pet.transform.position);
     }

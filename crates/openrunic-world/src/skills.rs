@@ -2861,10 +2861,11 @@ impl SkillBook {
         refunded
     }
 
-    /// Engineer discrete Charge Orbs (`0..=5`, each worth 20 charge).
+    /// Engineer discrete Charge Orbs (`0..=5`, each worth 20 charge; small `0.05` hysteresis
+    /// prevents losing a freshly banked orb on the very next frame of passive decay).
     pub fn engineer_charge_orbs(&self) -> u8 {
         if self.class_id == 0 {
-            (self.charge / 20.0).floor().clamp(0.0, 5.0) as u8
+            ((self.charge + 0.05) / 20.0).floor().clamp(0.0, 5.0) as u8
         } else {
             0
         }
@@ -2872,12 +2873,21 @@ impl SkillBook {
 
     /// Consume 1 Engineer Charge Orb (20 charge). Returns `true` if empowered.
     pub fn consume_engineer_orb(&mut self) -> bool {
-        if self.class_id == 0 && self.charge >= 20.0 {
+        if self.class_id == 0 && self.charge >= 19.95 {
             self.charge = (self.charge - 20.0).max(0.0);
             true
         } else {
             false
         }
+    }
+
+    /// Consume all banked Engineer Charge Orbs (`0..=5`) for multi-orb Forcefield scaling.
+    pub fn consume_all_engineer_orbs(&mut self) -> u8 {
+        let orbs = self.engineer_charge_orbs();
+        if orbs > 0 {
+            self.charge = (self.charge - orbs as f32 * 20.0).max(0.0);
+        }
+        orbs
     }
 
     /// Outlander continuous Charge scaling: `(speed_pct, crit_pct, dodge_pct)`.

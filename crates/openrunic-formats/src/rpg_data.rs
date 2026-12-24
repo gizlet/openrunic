@@ -362,6 +362,11 @@ pub struct QuestDef {
     pub objective_hint: String,
     pub dialog_text: String,
     pub dungeon: Option<String>,
+    pub start_dungeon: Option<String>,
+    pub target_dungeon: Option<String>,
+    pub prereq_quests: Vec<String>,
+    pub is_main: bool,
+    pub act_hint: u8,
     pub reward_xp: u32,
     pub reward_gold: u32,
 }
@@ -379,19 +384,36 @@ impl QuestDef {
         let mut objective_hint = String::new();
         let mut dialog_text = String::new();
         let mut dungeon = None;
+        let mut start_dungeon = None;
+        let mut target_dungeon = None;
+        let mut prereq_quests = Vec::new();
         fn walk(
             n: &DatNode,
             summary: &mut String,
             obj: &mut String,
             dlg: &mut String,
             dungeon: &mut Option<String>,
+            start_dng: &mut Option<String>,
+            target_dng: &mut Option<String>,
+            prereqs: &mut Vec<String>,
         ) {
-            if dungeon.is_none() {
-                if let Some(d) = n.prop_str("DUNGEON").filter(|s| !s.trim().is_empty()) {
-                    *dungeon = Some(d.trim().to_string());
+            let un = n.name.to_ascii_uppercase();
+            if let Some(d) = n.prop_str("DUNGEON").filter(|s| !s.trim().is_empty()) {
+                let ds = d.trim().to_string();
+                if un == "0X1ED2EAC3" && start_dng.is_none() {
+                    *start_dng = Some(ds.clone());
+                } else if un == "0X19C5DCA1" && target_dng.is_none() {
+                    *target_dng = Some(ds.clone());
+                }
+                if dungeon.is_none() {
+                    *dungeon = Some(ds);
                 }
             }
-            let un = n.name.to_ascii_uppercase();
+            if un == "0XB74CE8E0" {
+                if let Some(pq) = n.prop_str("QUEST").filter(|s| !s.trim().is_empty()) {
+                    prereqs.push(pq.trim().to_ascii_lowercase());
+                }
+            }
             if let Some(txt) = n
                 .prop_str("TEXT")
                 .or_else(|| n.prop_str("0x0CB1B9A6"))
@@ -402,12 +424,16 @@ impl QuestDef {
                     *obj = clean;
                 } else if un == "0X8F61ADFA" && summary.is_empty() {
                     *summary = clean;
-                } else if (un == "0X5F2714CE" || un == "0X207B5E0F") && dlg.is_empty() {
+                } else if (un == "0X5F2714CE" || un == "0X207B5E0F" || un == "0X0EB65A0F")
+                    && dlg.is_empty()
+                {
                     *dlg = clean;
                 }
             }
             for c in &n.children {
-                walk(c, summary, obj, dlg, dungeon);
+                walk(
+                    c, summary, obj, dlg, dungeon, start_dng, target_dng, prereqs,
+                );
             }
         }
         walk(
@@ -416,18 +442,44 @@ impl QuestDef {
             &mut objective_hint,
             &mut dialog_text,
             &mut dungeon,
+            &mut start_dungeon,
+            &mut target_dungeon,
+            &mut prereq_quests,
         );
-        let reward_xp = root
-            .prop_i64("REWARDXP")
-            .or_else(|| root.prop_i64("0xEF184DCC"))
-            .unwrap_or(80)
-            .clamp(20, 50_000) as u32
-            * 4;
-        let reward_gold = root
-            .prop_i64("REWARDGOLD")
-            .or_else(|| root.prop_i64("0xA7618841"))
-            .unwrap_or(100)
-            .clamp(15, 50_000) as u32;
+        // Extract explicit reward block `[0x207A8E05]` when present (`0x9E96E545` XP, `0x9EB642E0` Gold).
+        let reward_block = root
+            .children
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case("0x207A8E05"));
+        let reward_xp = reward_block
+            .and_then(|rb| rb.prop_i64("0x9E96E545"))
+            .map(|v| (v / 25).clamp(40, 25_000) as u32)
+            .unwrap_or_else(|| {
+                root.prop_i64("REWARDXP")
+                    .or_else(|| root.prop_i64("0xEF184DCC"))
+                    .unwrap_or(80)
+                    .clamp(20, 50_000) as u32
+                    * 4
+            });
+        let reward_gold = reward_block
+            .and_then(|rb| rb.prop_i64("0x9EB642E0"))
+            .map(|v| v.clamp(25, 25_000) as u32)
+            .unwrap_or_else(|| {
+                root.prop_i64("REWARDGOLD")
+                    .or_else(|| root.prop_i64("0xA7618841"))
+                    .unwrap_or(100)
+                    .clamp(15, 50_000) as u32
+            });
+        let act_hint = if id.starts_with("a4") || id.contains("act4") || id.contains("clockwork") {
+            4
+        } else if id.starts_with("a3") || id.contains("act3") || id.contains("bogs") {
+            3
+        } else if id.starts_with("a2") || id.contains("act2") || id.contains("desert") {
+            2
+        } else {
+            1
+        };
+        let is_main = id.contains("main") || !prereq_quests.is_empty();
         Some(Self {
             id,
             title,
@@ -435,8 +487,311 @@ impl QuestDef {
             objective_hint,
             dialog_text,
             dungeon,
+            start_dungeon,
+            target_dungeon,
+            prereq_quests,
+            is_main,
+            act_hint,
             reward_xp,
             reward_gold,
+        })
+    }
+}
+
+/// One parsed `[EFFECT]` block inside `MEDIA/AFFIXES/**/*.DAT` or `MEDIA/UNITS/ITEMS/FISH/*.DAT`.
+#[derive(Clone, Debug, Default)]
+pub struct AffixEffect {
+    pub name: String,
+    pub effect_type: String,
+    pub damage_type: String,
+    pub min: f32,
+    pub max: f32,
+    pub chance: f32,
+    pub duration: f32,
+}
+
+/// Parsed Torchlight II affix definition (`MEDIA/AFFIXES/**/*.DAT`).
+#[derive(Clone, Debug, Default)]
+pub struct AffixDef {
+    pub id: String,
+    pub weight: u32,
+    pub effects: Vec<AffixEffect>,
+}
+
+impl AffixDef {
+    pub fn parse_bytes(bytes: &[u8]) -> Option<Self> {
+        let root = dat::parse_auto(bytes, Some(HashDict::builtin())).ok()?;
+        let id = root.prop_str("NAME")?.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            return None;
+        }
+        let weight = root.prop_i64("WEIGHT").unwrap_or(0).max(0) as u32;
+        let mut effects = Vec::new();
+        for ch in &root.children {
+            if !ch.name.eq_ignore_ascii_case("EFFECT") {
+                continue;
+            }
+            let effect_type = ch
+                .prop_str("TYPE")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if effect_type.is_empty() {
+                continue;
+            }
+            let name = ch.prop_str("NAME").unwrap_or("").trim().to_string();
+            let damage_type = ch
+                .prop_str("0x4B43015C")
+                .or_else(|| ch.prop_str("DAMAGETYPE"))
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            let min = ch
+                .prop_f32("MIN")
+                .or_else(|| ch.prop_i64("MIN").map(|v| v as f32))
+                .unwrap_or(0.0);
+            let max = ch
+                .prop_f32("MAX")
+                .or_else(|| ch.prop_i64("MAX").map(|v| v as f32))
+                .unwrap_or(min);
+            let chance = ch
+                .prop_f32("CHANCE")
+                .or_else(|| ch.prop_i64("CHANCE").map(|v| v as f32))
+                .unwrap_or(100.0);
+            let duration = ch
+                .prop_f32("DURATION")
+                .or_else(|| {
+                    ch.prop_str("DURATION")
+                        .and_then(|s| s.trim().parse::<f32>().ok())
+                })
+                .unwrap_or(0.0);
+            effects.push(AffixEffect {
+                name,
+                effect_type,
+                damage_type,
+                min,
+                max,
+                chance,
+                duration,
+            });
+        }
+        Some(Self {
+            id,
+            weight,
+            effects,
+        })
+    }
+}
+
+/// Parsed Torchlight II fish definition (`MEDIA/UNITS/ITEMS/FISH/*.DAT`).
+#[derive(Clone, Debug, Default)]
+pub struct FishDef {
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub icon: String,
+    pub min_level: u32,
+    pub value: u32,
+    /// Transform target unit name (`Pet_Crab`, `dog`, `cat`, `Pet_Spider`, etc.).
+    pub transform_unit: Option<String>,
+    pub permanent: bool,
+    pub duration_secs: f32,
+    /// True when feeding this fish returns the pet to a standard pet form (e.g. `dogfish`, `catfish`).
+    pub is_return_fish: bool,
+    /// Non-transform stat buffs granted by specialty fish `(effect_type, magnitude)`.
+    pub stat_buffs: Vec<(String, f32)>,
+}
+
+impl FishDef {
+    pub fn parse_bytes(bytes: &[u8]) -> Option<Self> {
+        let root = dat::parse_auto(bytes, Some(HashDict::builtin())).ok()?;
+        let id = root.prop_str("NAME")?.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            return None;
+        }
+        let display_name = root
+            .prop_str("DISPLAYNAME")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| strip_tl2_color_codes(s.trim()))
+            .unwrap_or_else(|| id.clone());
+        let description = root
+            .prop_str("DESCRIPTION")
+            .map(|s| strip_tl2_color_codes(s.trim()))
+            .unwrap_or_default();
+        let icon = root
+            .prop_str("ICON")
+            .unwrap_or("fish_1")
+            .trim()
+            .to_ascii_lowercase();
+        let min_level = root.prop_i64("MINLEVEL").unwrap_or(1).clamp(1, 100) as u32;
+        let value = root.prop_i64("VALUE").unwrap_or(45).clamp(10, 50_000) as u32;
+        let mut transform_unit = None;
+        let mut permanent = false;
+        let mut duration_secs = 120.0f32;
+        let mut stat_buffs = Vec::new();
+        for ch in &root.children {
+            if !ch.name.eq_ignore_ascii_case("EFFECT") {
+                continue;
+            }
+            let et = ch
+                .prop_str("TYPE")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if et == "TRANSFORM" || et == "TRANSFORM PERMANENT" {
+                permanent = et == "TRANSFORM PERMANENT";
+                if let Some(u) = ch.prop_str("NAME").filter(|s| !s.trim().is_empty()) {
+                    transform_unit = Some(u.trim().to_ascii_lowercase());
+                }
+                let dur = ch.prop_f32("MIN").unwrap_or(120.0);
+                if !permanent && dur > 5.0 {
+                    duration_secs = dur;
+                }
+            } else if !et.is_empty() {
+                let mag = ch
+                    .prop_f32("MIN")
+                    .or_else(|| ch.prop_i64("MIN").map(|v| v as f32))
+                    .unwrap_or(10.0);
+                let dur = ch
+                    .prop_str("DURATION")
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .or_else(|| ch.prop_f32("DURATION"))
+                    .unwrap_or(180.0);
+                if dur > 5.0 {
+                    duration_secs = dur;
+                }
+                stat_buffs.push((et, mag));
+            }
+        }
+        let is_return_fish = transform_unit.as_deref().is_some_and(|u| {
+            matches!(
+                u,
+                "dog" | "cat" | "ferret" | "hawk" | "wolf" | "panther" | "bulldog" | "chakawary"
+            )
+        });
+        Some(Self {
+            id,
+            display_name,
+            description,
+            icon,
+            min_level,
+            value,
+            transform_unit,
+            permanent,
+            duration_secs,
+            is_return_fish,
+            stat_buffs,
+        })
+    }
+}
+
+/// Parsed monster unit profile (`MEDIA/UNITS/MONSTERS/**/*.DAT`) including AI archetype,
+/// 4-element armor table, and SoundBank callout keys.
+#[derive(Clone, Debug, Default)]
+pub struct MonsterDef {
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub unit_type: String,
+    /// Raw AI archetype string (`0x06BB6E44`, e.g. `RANGEDCASTER`, `MELEE`, `CHARGER`).
+    pub ai_archetype: String,
+    pub armor: f32,
+    /// Elemental armor table `[fire, ice, electric, poison]`.
+    pub elem_armor: [f32; 4],
+    pub min_damage: f32,
+    pub max_damage: f32,
+    pub scale: f32,
+    pub sound_die: Option<String>,
+    pub sound_roar: Option<String>,
+    pub sound_hit: Option<String>,
+    pub affixes: Vec<String>,
+}
+
+impl MonsterDef {
+    pub fn parse_bytes(bytes: &[u8]) -> Option<Self> {
+        let root = dat::parse_auto(bytes, Some(HashDict::builtin())).ok()?;
+        let id = root.prop_str("NAME")?.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            return None;
+        }
+        let display_name = root
+            .prop_str("DISPLAYNAME")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| strip_tl2_color_codes(s.trim()))
+            .unwrap_or_else(|| id.clone());
+        let description = root
+            .prop_str("DESCRIPTION")
+            .map(|s| strip_tl2_color_codes(s.trim()))
+            .unwrap_or_default();
+        let unit_type = root
+            .prop_str("UNITTYPE")
+            .unwrap_or("MONSTER")
+            .trim()
+            .to_ascii_uppercase();
+        let ai_archetype = root
+            .prop_str("0x06BB6E44")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let armor = root
+            .prop_i64("ARMOR")
+            .or_else(|| root.prop_f32("ARMOR").map(|v| v as i64))
+            .unwrap_or(0)
+            .max(0) as f32;
+        let elem_armor = [
+            root.prop_i64("0x61F25E7E").unwrap_or(0).max(0) as f32,
+            root.prop_i64("0xDB0FCFA6").unwrap_or(0).max(0) as f32,
+            root.prop_i64("0x89AD5F5F").unwrap_or(0).max(0) as f32,
+            root.prop_i64("0x85142829").unwrap_or(0).max(0) as f32,
+        ];
+        let min_damage = root
+            .prop_i64("MINDAMAGE")
+            .or_else(|| root.prop_f32("MINDAMAGE").map(|v| v as i64))
+            .unwrap_or(10)
+            .max(1) as f32;
+        let max_damage = root
+            .prop_i64("MAXDAMAGE")
+            .or_else(|| root.prop_f32("MAXDAMAGE").map(|v| v as i64))
+            .unwrap_or(min_damage as i64 + 4)
+            .max(min_damage as i64) as f32;
+        let scale = root.prop_f32("SCALE").unwrap_or(1.0).clamp(0.4, 3.0);
+        let sound_die = root
+            .prop_str("0xBF8E3E36")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string());
+        let sound_roar = root
+            .prop_str("0x3B34D098")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string());
+        let sound_hit = root
+            .prop_str("0x1EA7CA05")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string());
+        let mut affixes = Vec::new();
+        for ch in &root.children {
+            if ch.name.eq_ignore_ascii_case("AFFIXES") {
+                for p in ch.props_named("AFFIX") {
+                    if let Some(s) = p.as_str().filter(|s| !s.trim().is_empty()) {
+                        affixes.push(s.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        Some(Self {
+            id,
+            display_name,
+            description,
+            unit_type,
+            ai_archetype,
+            armor,
+            elem_armor,
+            min_damage,
+            max_damage,
+            scale,
+            sound_die,
+            sound_roar,
+            sound_hit,
+            affixes,
         })
     }
 }
@@ -611,9 +966,13 @@ pub struct DungeonDef {
     pub display_name: String,
     pub dungeon_type: String,
     pub region: String,
+    pub parent_dungeon: String,
+    pub town_dungeon: String,
     pub min_level: u32,
     pub max_level: u32,
     pub ruleset: Option<String>,
+    /// Ordered floor rulesets (`LEVEL0`, `LEVEL1`, ...) for multi-floor dungeons.
+    pub floors: Vec<String>,
 }
 
 impl DungeonDef {
@@ -633,12 +992,21 @@ impl DungeonDef {
             .unwrap_or("DUNGEON")
             .trim()
             .to_ascii_uppercase();
-        let region = root
-            .prop_str("REGION")
-            .or_else(|| root.prop_str("0x29134695"))
+        let parent_dungeon = root
+            .prop_str("0x96DF0863")
             .unwrap_or("")
             .trim()
             .to_ascii_uppercase();
+        let town_dungeon = root
+            .prop_str("0x29134695")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let region = root
+            .prop_str("REGION")
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| town_dungeon.clone());
         let min_level = root
             .prop_i64("MINLEVEL")
             .or_else(|| root.prop_i64("0x50EE2F20"))
@@ -649,45 +1017,55 @@ impl DungeonDef {
             .or_else(|| root.prop_i64("0x50EE2E36"))
             .unwrap_or(min_level as i64 + 3)
             .clamp(min_level as i64, 120) as u32;
-        let mut ruleset = None;
+        let mut floors = Vec::new();
         for ch in &root.children {
             for p in &ch.props {
                 if let Some(s) = p.value.as_str() {
                     let norm = normalize_path(s);
-                    if norm.ends_with(".template") || norm.ends_with(".layout") {
-                        ruleset = Some(norm);
+                    if (norm.ends_with(".template")
+                        || norm.ends_with(".layout")
+                        || norm.ends_with(".levelset"))
+                        && !floors.contains(&norm)
+                    {
+                        floors.push(norm);
                         break;
                     }
                 }
             }
-            if ruleset.is_some() {
-                break;
-            }
         }
+        let ruleset = floors.first().cloned();
         Some(Self {
             id,
             display_name,
             dungeon_type,
             region,
+            parent_dungeon,
+            town_dungeon,
             min_level,
             max_level,
             ruleset,
+            floors,
         })
     }
 }
 
-/// Lazy path index over `media/units/items/`, `media/spawnclasses/`, `media/sets/`,
-/// `media/recipes/`, `media/dungeons/`, and `media/graphs/stats/`.
+/// Lazy path index over `media/units/items/`, `media/affixes/`, `media/units/monsters/`,
+/// `media/spawnclasses/`, `media/sets/`, `media/recipes/`, `media/dungeons/`, `media/quests/`,
+/// and `media/graphs/stats/`.
 #[derive(Clone, Debug, Default)]
 pub struct ItemDatabase {
     buckets: HashMap<ItemSlotTag, Vec<String>>,
     by_name: HashMap<String, String>,
     cache: HashMap<String, Option<ItemTemplate>>,
     set_cache: HashMap<String, Option<SetDef>>,
+    affix_cache: HashMap<String, Option<AffixDef>>,
     pub spawnclasses: HashMap<String, String>,
     pub sets: HashMap<String, String>,
+    pub affixes: HashMap<String, String>,
+    pub monsters: HashMap<String, String>,
     pub recipes: HashMap<String, String>,
     pub dungeons: HashMap<String, String>,
+    pub quests: HashMap<String, String>,
     pub fish_items: Vec<String>,
     pub spell_scrolls: Vec<String>,
     pub stat_graphs: HashMap<String, String>,
@@ -734,6 +1112,24 @@ impl ItemDatabase {
                     .trim_end_matches(".dat")
                     .to_string();
                 db.sets.insert(stem, path);
+            } else if path.starts_with("media/affixes/") {
+                let stem = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".dat")
+                    .to_string();
+                db.affixes.insert(stem, path);
+            } else if path.starts_with("media/units/monsters/") {
+                let stem = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".dat")
+                    .to_string();
+                if !stem.starts_with("base") {
+                    db.monsters.insert(stem, path);
+                }
             } else if path.starts_with("media/recipes/") {
                 let stem = path
                     .rsplit('/')
@@ -750,6 +1146,14 @@ impl ItemDatabase {
                     .trim_end_matches(".dat")
                     .to_string();
                 db.dungeons.insert(stem, path);
+            } else if path.starts_with("media/quests/") {
+                let stem = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".dat")
+                    .to_string();
+                db.quests.insert(stem, path);
             } else if path.starts_with("media/graphs/stats/") {
                 let stem = path
                     .rsplit('/')
@@ -772,11 +1176,77 @@ impl ItemDatabase {
         }
         let path = self.sets.get(&key)?.clone();
         let parsed = vfs.read(&path).ok().and_then(|b| SetDef::parse_bytes(&b));
-        if self.set_cache.len() > 64 {
+        if self.set_cache.len() > 128 {
             self.set_cache.clear();
         }
         self.set_cache.insert(key, parsed.clone());
         parsed
+    }
+
+    pub fn get_affix(&mut self, vfs: &Vfs, affix_name: &str) -> Option<AffixDef> {
+        let key = affix_name.to_ascii_lowercase();
+        if let Some(hit) = self.affix_cache.get(&key) {
+            return hit.clone();
+        }
+        let path = self.affixes.get(&key)?.clone();
+        let parsed = vfs.read(&path).ok().and_then(|b| AffixDef::parse_bytes(&b));
+        if self.affix_cache.len() > 256 {
+            self.affix_cache.clear();
+        }
+        self.affix_cache.insert(key, parsed.clone());
+        parsed
+    }
+
+    pub fn load_fish_at(&self, vfs: &Vfs, index: usize) -> Option<FishDef> {
+        let path = self.fish_items.get(index)?;
+        let raw = vfs.read(path).ok()?;
+        FishDef::parse_bytes(&raw)
+    }
+
+    pub fn load_all_sets(&self, vfs: &Vfs) -> Vec<SetDef> {
+        let mut keys: Vec<&String> = self.sets.keys().collect();
+        keys.sort();
+        keys.into_iter()
+            .filter_map(|k| {
+                let p = self.sets.get(k)?;
+                vfs.read(p).ok().and_then(|b| SetDef::parse_bytes(&b))
+            })
+            .collect()
+    }
+
+    pub fn load_all_fish(&self, vfs: &Vfs) -> Vec<FishDef> {
+        self.fish_items
+            .iter()
+            .filter_map(|p| vfs.read(p).ok().and_then(|b| FishDef::parse_bytes(&b)))
+            .collect()
+    }
+
+    pub fn load_monster(&self, vfs: &Vfs, name: &str) -> Option<MonsterDef> {
+        let path = self.monsters.get(&name.to_ascii_lowercase())?;
+        let raw = vfs.read(path).ok()?;
+        MonsterDef::parse_bytes(&raw)
+    }
+
+    pub fn load_all_dungeons(&self, vfs: &Vfs) -> Vec<DungeonDef> {
+        let mut keys: Vec<&String> = self.dungeons.keys().collect();
+        keys.sort();
+        keys.into_iter()
+            .filter_map(|k| {
+                let p = self.dungeons.get(k)?;
+                vfs.read(p).ok().and_then(|b| DungeonDef::parse_bytes(&b))
+            })
+            .collect()
+    }
+
+    pub fn load_all_quests(&self, vfs: &Vfs) -> Vec<QuestDef> {
+        let mut keys: Vec<&String> = self.quests.keys().collect();
+        keys.sort();
+        keys.into_iter()
+            .filter_map(|k| {
+                let p = self.quests.get(k)?;
+                vfs.read(p).ok().and_then(|b| QuestDef::parse_bytes(&b))
+            })
+            .collect()
     }
 
     pub fn load_graph(&self, vfs: &Vfs, name: &str) -> Option<GraphCurve> {
@@ -908,11 +1378,34 @@ mod tests {
         assert!((curve.sample(3.0) - 30.0).abs() < 1e-3);
 
         let dng = DungeonDef::parse_bytes(
-            b"[DUNGEON]\n<STRING>NAME:Mapworks\n<TRANSLATE>DISPLAYNAME:The Mapworks\n<STRING>TYPE:TOWN\n<INTEGER>MINLEVEL:51\n<INTEGER>MAXLEVEL:100\n[/DUNGEON]",
+            b"[DUNGEON]\n<STRING>NAME:Mapworks\n<TRANSLATE>DISPLAYNAME:The Mapworks\n<STRING>TYPE:TOWN\n<INTEGER>MINLEVEL:51\n<INTEGER>MAXLEVEL:100\n[0x6D01D83C]\n<STRING>RULESET:media/layouts/maproom/rules.template\n[/0x6D01D83C]\n[/DUNGEON]",
         )
         .unwrap();
         assert_eq!(dng.display_name, "The Mapworks");
         assert_eq!(dng.min_level, 51);
+        assert_eq!(dng.floors.len(), 1);
+
+        let aff = AffixDef::parse_bytes(
+            b"[AFFIX]\n<STRING>NAME:UNIQUE_CRIT_CHANCE3\n[EFFECT]\n<STRING>TYPE:CRITICAL CHANCE\n<FLOAT>MIN:6\n<FLOAT>MAX:6\n[/EFFECT]\n[/AFFIX]",
+        )
+        .unwrap();
+        assert_eq!(aff.effects.len(), 1);
+        assert_eq!(aff.effects[0].effect_type, "CRITICAL CHANCE");
+        assert!((aff.effects[0].min - 6.0).abs() < 1e-4);
+
+        let fish = FishDef::parse_bytes(
+            b"[UNIT]\n<STRING>NAME:fish_dog_return\n<TRANSLATE>DISPLAYNAME:Dogfish\n<INTEGER>VALUE:500\n[EFFECT]\n<STRING>NAME:dog\n<STRING>TYPE:TRANSFORM PERMANENT\n[/EFFECT]\n[/UNIT]",
+        )
+        .unwrap();
+        assert!(fish.permanent);
+        assert!(fish.is_return_fish);
+
+        let mob = MonsterDef::parse_bytes(
+            b"[UNIT]\n<STRING>NAME:C_Sturm_Caster01\n<TRANSLATE>DISPLAYNAME:Runecaller\n<STRING>0x06BB6E44:RANGEDCASTER\n<INTEGER>ARMOR:120\n<INTEGER>0x61F25E7E:100\n<INTEGER>0xDB0FCFA6:50\n<INTEGER>0x89AD5F5F:80\n<INTEGER>0x85142829:150\n[/UNIT]",
+        )
+        .unwrap();
+        assert_eq!(mob.ai_archetype, "RANGEDCASTER");
+        assert_eq!(mob.elem_armor, [100.0, 50.0, 80.0, 150.0]);
 
         let _ = fs::remove_dir_all(&dir);
     }

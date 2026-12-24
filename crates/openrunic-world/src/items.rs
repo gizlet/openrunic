@@ -232,10 +232,109 @@ pub enum ItemKind {
     },
 }
 
-/// Metadata for the 6 authentic Torchlight II transformation fish types.
+/// Special fish form ID that reverts any pet transformation (even permanent) back to its original species.
+pub const FISH_RETURN_FORM_ID: u8 = 255;
+
+/// Trigger-based Legendary/Unique/Set proc effect (authentic Torchlight II on-hit/on-kill/on-struck procs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProcKind {
+    MeteorStrike = 0,
+    ChainLightning = 1,
+    FrostNova = 2,
+    VenomCloud = 3,
+    LifeLeechBurst = 4,
+    SummonSpirit = 5,
+    ThornsReflect = 6,
+    ChaosRift = 7,
+}
+
+impl ProcKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::MeteorStrike),
+            1 => Some(Self::ChainLightning),
+            2 => Some(Self::FrostNova),
+            3 => Some(Self::VenomCloud),
+            4 => Some(Self::LifeLeechBurst),
+            5 => Some(Self::SummonSpirit),
+            6 => Some(Self::ThornsReflect),
+            7 => Some(Self::ChaosRift),
+            _ => None,
+        }
+    }
+
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::MeteorStrike, false) => "12% On Hit: Meteor Strike",
+            (Self::ChainLightning, false) => "15% On Hit: Chain Lightning",
+            (Self::FrostNova, false) => "14% On Hit/Struck: Frost Nova",
+            (Self::VenomCloud, false) => "25% On Kill: Venom Cloud",
+            (Self::LifeLeechBurst, false) => "15% On Hit: Siphon 8% HP",
+            (Self::SummonSpirit, false) => "18% On Kill: Spectral Ally",
+            (Self::ThornsReflect, false) => "On Struck: 35% Thorns Reflect",
+            (Self::ChaosRift, false) => "10% On Hit: Chaotic Rift",
+            (Self::MeteorStrike, true) => "12% 命中触发：陨石天降",
+            (Self::ChainLightning, true) => "15% 命中触发：连锁闪电",
+            (Self::FrostNova, true) => "14% 攻防触发：寒冰新星",
+            (Self::VenomCloud, true) => "25% 击杀触发：剧毒云雾",
+            (Self::LifeLeechBurst, true) => "15% 命中触发：虹吸 8% 生命",
+            (Self::SummonSpirit, true) => "18% 击杀触发：召唤幽灵盟友",
+            (Self::ThornsReflect, true) => "受击反伤：35% 雷霆荆棘",
+            (Self::ChaosRift, true) => "10% 命中触发：混沌裂隙爆破",
+        }
+    }
+
+    pub fn callout(self) -> &'static str {
+        match self {
+            Self::MeteorStrike => "METEOR!",
+            Self::ChainLightning => "CHAIN!",
+            Self::FrostNova => "FROST NOVA!",
+            Self::VenomCloud => "VENOM CLOUD!",
+            Self::LifeLeechBurst => "SIPHON!",
+            Self::SummonSpirit => "SPIRIT!",
+            Self::ThornsReflect => "THORNS!",
+            Self::ChaosRift => "CHAOS RIFT!",
+        }
+    }
+
+    pub fn color(self) -> [f32; 4] {
+        match self {
+            Self::MeteorStrike => [1.0, 0.44, 0.14, 1.0],
+            Self::ChainLightning => [0.58, 0.80, 1.0, 1.0],
+            Self::FrostNova => [0.44, 0.90, 1.0, 1.0],
+            Self::VenomCloud => [0.36, 0.94, 0.36, 1.0],
+            Self::LifeLeechBurst => [0.96, 0.28, 0.36, 1.0],
+            Self::SummonSpirit => [0.68, 0.78, 1.0, 1.0],
+            Self::ThornsReflect => [1.0, 0.86, 0.28, 1.0],
+            Self::ChaosRift => [0.84, 0.42, 1.0, 1.0],
+        }
+    }
+}
+
+/// Enchanter specialization modes (matching Torchlight II's Standard, Attribute, Elemental, and Socket Masters).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnchantFocus {
+    Standard = 0,
+    Attribute = 1,
+    Elemental = 2,
+    Socket = 3,
+}
+
+/// Metadata for 16+ authentic Torchlight II fish outcomes:
+/// - `0..=11`: 12 distinct 3D monster transformations
+/// - `12..=15`: 4 specialty stat-buff fish (Prismatic Morey, Tunnel Shark, Goldfish, Frenzy Bass)
+/// - `255` (`FISH_RETURN_FORM_ID`): Dogfish / Catfish reverting any pet transform back to original form
 pub fn fish_form_info(form_id: u8) -> (&'static str, &'static str, &'static str, f32, f32) {
-    // (en, zh, mesh_path, dmg_mult, speed_mult)
-    match form_id % 6 {
+    if form_id == FISH_RETURN_FORM_ID {
+        return (
+            "Dogfish (Revert Pet Form)",
+            "还原鱼（恢复宠物原形）",
+            "",
+            1.0,
+            1.0,
+        );
+    }
+    match form_id % 16 {
         0 => (
             "Warsnout (Sturmbeorn)",
             "战鼻鱼（风暴熊人形态）",
@@ -251,8 +350,8 @@ pub fn fish_form_info(form_id: u8) -> (&'static str, &'static str, &'static str,
             1.20,
         ),
         2 => (
-            "Crabfish (Armored Crab)",
-            "巨蟹鱼（铁甲蟹形态）",
+            "Crab Egg (Armored Crab)",
+            "巨蟹卵（铁甲蟹形态）",
             "media/models/monsters/crab/crab01.mesh",
             1.30,
             1.05,
@@ -271,13 +370,251 @@ pub fn fish_form_info(form_id: u8) -> (&'static str, &'static str, &'static str,
             1.60,
             1.00,
         ),
-        _ => (
+        5 => (
             "Jackalbass (Automaton)",
             "胡狼鲈（发条傀儡形态）",
             "media/models/monsters/automatons/gen1/automaton_gen1.mesh",
             1.55,
             1.12,
         ),
+        6 => (
+            "Webfish (Giant Spider)",
+            "蛛网鱼（剧毒巨蛛形态）",
+            "media/models/monsters/spider/spider.mesh",
+            1.42,
+            1.22,
+        ),
+        7 => (
+            "Wraithfin (Spectral Bat)",
+            "幽灵鳍（幽魂蝙蝠形态）",
+            "media/models/monsters/bat/bat_spectral.mesh",
+            1.48,
+            1.28,
+        ),
+        8 => (
+            "Blight Carp (Blightslug)",
+            "瘟疫鲤（荒疫蠕虫形态）",
+            "media/models/monsters/blightslug/blightslug.mesh",
+            1.52,
+            1.04,
+        ),
+        9 => (
+            "Cultist Eel (Brute)",
+            "邪教鳗（狂热重锤手形态）",
+            "media/models/monsters/cultists/brute/cultist_brute.mesh",
+            1.58,
+            1.08,
+        ),
+        10 => (
+            "Shadow Pike (Assassin)",
+            "暗影梭鱼（暗影刺客形态）",
+            "media/models/monsters/cultists/assassin/assassin.mesh",
+            1.54,
+            1.30,
+        ),
+        11 => (
+            "Sand Perch (Chakawary)",
+            "沙栖鲈（沙漠恐鸟形态）",
+            "media/models/monsters/chakawary/chakawary.mesh",
+            1.40,
+            1.26,
+        ),
+        12 => (
+            "Prismatic Morey (+25% Crit/Elem)",
+            "棱镜海鳗（+25% 暴击与元素伤）",
+            "",
+            1.25,
+            1.05,
+        ),
+        13 => (
+            "Ironscale Carp (+35% Armor)",
+            "铁鳞鲤（+35% 护甲祝福）",
+            "",
+            1.10,
+            1.0,
+        ),
+        14 => (
+            "Golden Koi (+45% Gold/MF)",
+            "黄金锦鲤（+45% 掉金与寻宝）",
+            "",
+            1.15,
+            1.05,
+        ),
+        _ => (
+            "Frenzy Bass (+25% Speed)",
+            "狂热鲈鱼（+25% 攻速移速）",
+            "",
+            1.20,
+            1.25,
+        ),
+    }
+}
+
+pub fn fish_is_stat_boost(form_id: u8) -> bool {
+    (12..=15).contains(&form_id)
+}
+
+/// One resolved tier of a Torchlight II item set (hydrated from `MEDIA/SETS/*.DAT` + `MEDIA/AFFIXES/`).
+#[derive(Clone, Debug, Default)]
+pub struct RegisteredSetTier {
+    pub pieces_required: u8,
+    pub stats: Vec<(StatKind, f32)>,
+    pub dmg_pct: f32,
+    pub crit_mult: f32,
+    pub block_pct: f32,
+    pub dodge_pct: f32,
+    pub execute_pct: f32,
+    pub summary: String,
+}
+
+/// Full runtime entry for one Torchlight II item set (built-in or parsed from the 88 `MEDIA/SETS/*.DAT` files).
+#[derive(Clone, Debug, Default)]
+pub struct RegisteredSet {
+    pub id: String,
+    pub name_en: String,
+    pub name_zh: String,
+    pub tiers: Vec<RegisteredSetTier>,
+}
+
+/// Registry of all active Torchlight II Item Sets (seeded with 4 defaults, hydrated with all 88 `MEDIA/SETS/*.DAT`).
+#[derive(Clone, Debug)]
+pub struct SetRegistry {
+    pub sets: std::collections::HashMap<String, RegisteredSet>,
+}
+
+impl Default for SetRegistry {
+    fn default() -> Self {
+        let mut reg = Self {
+            sets: std::collections::HashMap::new(),
+        };
+        reg.register_builtins();
+        reg
+    }
+}
+
+impl SetRegistry {
+    pub fn register_builtins(&mut self) {
+        let builtins = [
+            RegisteredSet {
+                id: "estherian_valor".into(),
+                name_en: "Estherian Valor".into(),
+                name_zh: "埃斯特里亚英勇套".into(),
+                tiers: vec![
+                    RegisteredSetTier {
+                        pieces_required: 2,
+                        stats: vec![(StatKind::Armor, 25.0)],
+                        block_pct: 8.0,
+                        summary: "+25 Armor, +8% Block".into(),
+                        ..Default::default()
+                    },
+                    RegisteredSetTier {
+                        pieces_required: 3,
+                        stats: vec![(StatKind::CritChance, 6.0)],
+                        dmg_pct: 0.18,
+                        summary: "+18% DMG, +6% Crit".into(),
+                        ..Default::default()
+                    },
+                ],
+            },
+            RegisteredSet {
+                id: "desert_nomad".into(),
+                name_en: "Sands of Zeryphesh".into(),
+                name_zh: "泽拉菲什流沙套".into(),
+                tiers: vec![
+                    RegisteredSetTier {
+                        pieces_required: 2,
+                        stats: vec![(StatKind::ElemDmg, 15.0)],
+                        dodge_pct: 12.0,
+                        summary: "+12% Dodge, +15% Elem".into(),
+                        ..Default::default()
+                    },
+                    RegisteredSetTier {
+                        pieces_required: 3,
+                        stats: vec![(StatKind::CritChance, 10.0), (StatKind::MoveSpeed, 15.0)],
+                        summary: "+10% Crit, +15% Speed".into(),
+                        ..Default::default()
+                    },
+                ],
+            },
+            RegisteredSet {
+                id: "grunnheim_forge".into(),
+                name_en: "Grunnheim Warforge".into(),
+                name_zh: "格伦海姆战熔套".into(),
+                tiers: vec![
+                    RegisteredSetTier {
+                        pieces_required: 2,
+                        stats: vec![(StatKind::Armor, 40.0), (StatKind::MaxHp, 120.0)],
+                        summary: "+40 Armor, +120 HP".into(),
+                        ..Default::default()
+                    },
+                    RegisteredSetTier {
+                        pieces_required: 3,
+                        dmg_pct: 0.22,
+                        crit_mult: 0.25,
+                        summary: "+22% DMG, +25% CritDMG".into(),
+                        ..Default::default()
+                    },
+                ],
+            },
+            RegisteredSet {
+                id: "clockwork_sovereign".into(),
+                name_en: "Clockwork Sovereign".into(),
+                name_zh: "发条君王套".into(),
+                tiers: vec![
+                    RegisteredSetTier {
+                        pieces_required: 2,
+                        stats: vec![(StatKind::ElemDmg, 20.0)],
+                        execute_pct: 12.0,
+                        summary: "+20% Elem, +12% Execute".into(),
+                        ..Default::default()
+                    },
+                    RegisteredSetTier {
+                        pieces_required: 3,
+                        stats: vec![(StatKind::CritChance, 12.0)],
+                        dmg_pct: 0.28,
+                        summary: "+28% DMG, +12% Crit".into(),
+                        ..Default::default()
+                    },
+                ],
+            },
+        ];
+        for s in builtins {
+            self.sets.insert(s.id.clone(), s);
+        }
+    }
+
+    pub fn insert(&mut self, set: RegisteredSet) {
+        self.sets.insert(set.id.to_ascii_lowercase(), set);
+    }
+
+    pub fn get(&self, id: &str) -> Option<&RegisteredSet> {
+        self.sets.get(&id.to_ascii_lowercase())
+    }
+
+    pub fn display_name<'a>(&'a self, id: &str, zh: bool) -> &'a str {
+        if let Some(s) = self.get(id) {
+            if zh && !s.name_zh.is_empty() {
+                return &s.name_zh;
+            }
+            if !s.name_en.is_empty() {
+                return &s.name_en;
+            }
+        }
+        let (en, cn, _, _) = set_display_and_bonuses(id);
+        if zh {
+            cn
+        } else {
+            en
+        }
+    }
+
+    pub fn pick_set_id(&self, seed: u64) -> String {
+        if self.sets.is_empty() {
+            return "estherian_valor".into();
+        }
+        let mut keys: Vec<&String> = self.sets.keys().collect();
+        keys.sort();
+        keys[(seed as usize) % keys.len()].clone()
     }
 }
 
@@ -357,8 +694,10 @@ pub struct ItemInstance {
     pub enchants: u8,
     pub identified: bool,
     pub value: u32,
-    /// Optional set identifier (`estherian_valor`, `desert_nomad`, `grunnheim_forge`, `clockwork_sovereign`).
+    /// Optional set identifier (hydrated against all 88 `MEDIA/SETS/*.DAT` or built-in sets).
     pub set_id: Option<String>,
+    /// Optional Legendary/Unique/Set trigger proc effect (`On Hit` / `On Kill` / `On Struck`).
+    pub proc_kind: Option<ProcKind>,
 }
 
 impl ItemInstance {
@@ -575,7 +914,17 @@ impl ItemInstance {
         }
         if let Some(ref sid) = self.set_id {
             let (sen, szh, _, _) = set_display_and_bonuses(sid);
-            parts.push(format!("[SET: {}]", if zh { szh } else { sen }));
+            let lbl = if sen == "Regent's Legacy" && !sid.is_empty() {
+                sid.as_str()
+            } else if zh {
+                szh
+            } else {
+                sen
+            };
+            parts.push(format!("[SET: {lbl}]"));
+        }
+        if let Some(pk) = self.proc_kind {
+            parts.push(format!("★{}", pk.label(zh)));
         }
         for a in &self.affixes {
             parts.push(a.stat.format_bonus(a.value, zh));
@@ -621,8 +970,12 @@ impl ItemInstance {
             .collect();
         let extras = format!("{};{}", aff.join(","), gems.join(","));
         let set_s = self.set_id.as_deref().unwrap_or("");
+        let proc_s = self
+            .proc_kind
+            .map(|pk| (pk as u8).to_string())
+            .unwrap_or_default();
         format!(
-            "v1|{}|{}|{}|{}|{}|{}|{}|{}|{:.1}|{:.1}|{:.1}|{}|{}|{}|{}|{}|{}",
+            "v1|{}|{}|{}|{}|{}|{}|{}|{}|{:.1}|{:.1}|{:.1}|{}|{}|{}|{}|{}|{}|{}",
             esc(&self.template_id),
             esc(&self.name),
             kind_s,
@@ -639,7 +992,8 @@ impl ItemInstance {
             self.enchants,
             self.value,
             extras,
-            esc(set_s)
+            esc(set_s),
+            proc_s
         )
     }
 
@@ -693,6 +1047,11 @@ impl ItemInstance {
             .copied()
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
+        let proc_kind = p
+            .get(18)
+            .copied()
+            .and_then(|s| s.parse::<u8>().ok())
+            .and_then(ProcKind::from_u8);
         Some(Self {
             uid,
             template_id: p[1].to_string(),
@@ -713,6 +1072,7 @@ impl ItemInstance {
             affixes,
             socketed_gems,
             set_id,
+            proc_kind,
         })
     }
 }
@@ -748,6 +1108,8 @@ pub struct DerivedStats {
     pub has_shield: bool,
     /// Active equipped item sets `(set_id, piece_count)`.
     pub active_sets: Vec<(String, u8)>,
+    /// Active trigger proc effects from equipped Unique / Rare / Set items.
+    pub active_procs: Vec<ProcKind>,
 }
 
 #[derive(Clone, Debug)]
@@ -856,6 +1218,7 @@ impl PlayerInventory {
                 identified: true,
                 value: 25,
                 set_id: None,
+                proc_kind: None,
             });
         }
         // Starter secondary weapon set B so weapon swap works immediately for both new & legacy saves.
@@ -903,6 +1266,7 @@ impl PlayerInventory {
                 identified: true,
                 value: 22,
                 set_id: None,
+                proc_kind: None,
             });
         }
         if created_primary && self.bag.is_empty() {
@@ -930,6 +1294,7 @@ impl PlayerInventory {
                 identified: true,
                 value: 30,
                 set_id: None,
+                proc_kind: None,
             });
         }
     }
@@ -1049,6 +1414,188 @@ impl PlayerInventory {
         Some(tname)
     }
 
+    /// Jurick Mode 1 (Salvage Gems): destroy an equipment item with socketed gems and return
+    /// all socketed gems intact into the player's bag (fails if bag lacks space).
+    pub fn salvage_gems_from_item(
+        &mut self,
+        is_equipped: bool,
+        index: usize,
+    ) -> Result<(String, usize), &'static str> {
+        let gems = if is_equipped {
+            self.equipped
+                .get(index)
+                .and_then(|o| o.as_ref())
+                .map(|i| (i.name.clone(), i.level, i.socketed_gems.clone()))
+        } else {
+            self.bag
+                .get(index)
+                .map(|i| (i.name.clone(), i.level, i.socketed_gems.clone()))
+        }
+        .ok_or("Item not found")?;
+        if gems.2.is_empty() {
+            return Err("Item has no socketed gems");
+        }
+        let extra_needed = if is_equipped {
+            gems.2.len()
+        } else {
+            gems.2.len().saturating_sub(1)
+        };
+        if self.bag.len() + extra_needed > MAX_BAG_SLOTS {
+            return Err("Bag is full");
+        }
+        if is_equipped {
+            self.equipped[index] = None;
+        } else {
+            self.bag.remove(index);
+        }
+        let count = gems.2.len();
+        for (st, val) in gems.2 {
+            let uid = self.alloc_uid();
+            self.bag.push(ItemInstance {
+                uid,
+                template_id: format!("salvaged_gem_{}", st as u8),
+                name: format!("Salvaged {} Ember", st.format_bonus(val, false)),
+                kind: ItemKind::Gem {
+                    stat: st,
+                    value_x10: (val * 10.0).round() as i32,
+                },
+                rarity: Rarity::Rare,
+                level: gems.1.max(1),
+                icon: "icons_void_ember3".into(),
+                mesh: String::new(),
+                wardrobe_mesh: String::new(),
+                min_dmg: 0.0,
+                max_dmg: 0.0,
+                armor: 0.0,
+                sockets: 0,
+                socketed_gems: Vec::new(),
+                affixes: Vec::new(),
+                enchants: 0,
+                identified: true,
+                value: 35 + gems.1 * 12,
+                set_id: None,
+                proc_kind: None,
+            });
+        }
+        Ok((gems.0, count))
+    }
+
+    /// Jurick Mode 2 (Destroy Gems): clear all socketed gems from an item while keeping the item
+    /// intact with empty sockets ready for higher-tier gems.
+    pub fn destroy_gems_in_item(
+        &mut self,
+        is_equipped: bool,
+        index: usize,
+    ) -> Result<(String, usize), &'static str> {
+        let item = if is_equipped {
+            self.equipped.get_mut(index).and_then(|o| o.as_mut())
+        } else {
+            self.bag.get_mut(index)
+        }
+        .ok_or("Item not found")?;
+        if item.socketed_gems.is_empty() {
+            return Err("Item has no socketed gems");
+        }
+        let count = item.socketed_gems.len();
+        item.socketed_gems.clear();
+        Ok((item.name.clone(), count))
+    }
+
+    /// Socket Master Enchanter: add 1 gem socket to an equipment piece (up to authentic TL2 max 2).
+    pub fn add_socket_to_item(
+        &mut self,
+        is_equipped: bool,
+        index: usize,
+    ) -> Result<(String, u8), &'static str> {
+        let item = if is_equipped {
+            self.equipped.get_mut(index).and_then(|o| o.as_mut())
+        } else {
+            self.bag.get_mut(index)
+        }
+        .ok_or("Item not found")?;
+        if !matches!(item.kind, ItemKind::Equipment(_)) {
+            return Err("Not equipment");
+        }
+        if item.sockets >= 2 {
+            return Err("Max 2 sockets reached");
+        }
+        item.sockets += 1;
+        Ok((item.name.clone(), item.sockets))
+    }
+
+    /// Compute detailed green/red stat delta lines comparing a bag equipment item against the
+    /// currently equipped item in the matching slot.
+    pub fn compare_delta_lines(&self, bag_item: &ItemInstance, zh: bool) -> Vec<(String, bool)> {
+        let ItemKind::Equipment(slot) = bag_item.kind else {
+            return Vec::new();
+        };
+        if !bag_item.identified && bag_item.rarity != Rarity::Normal {
+            return Vec::new();
+        }
+        let Some(cur) = self.equipped[slot as usize].as_ref() else {
+            return vec![(
+                if zh {
+                    "空槽位（直接提升）".into()
+                } else {
+                    "Empty Slot (Upgrade)".into()
+                },
+                true,
+            )];
+        };
+        let mut out = Vec::new();
+        let dd = bag_item.effective_dmg() - cur.effective_dmg();
+        if dd.abs() >= 0.5 {
+            out.push((
+                format!("{} {:+.0}", if zh { "伤害" } else { "DMG" }, dd),
+                dd > 0.0,
+            ));
+        }
+        let da = bag_item.effective_armor() - cur.effective_armor();
+        if da.abs() >= 0.5 {
+            out.push((
+                format!("{} {:+.0}", if zh { "护甲" } else { "ARM" }, da),
+                da > 0.0,
+            ));
+        }
+        let sum_stat = |it: &ItemInstance, target: StatKind| -> f32 {
+            it.affixes
+                .iter()
+                .filter(|a| a.stat == target)
+                .map(|a| a.value)
+                .sum::<f32>()
+                + it.socketed_gems
+                    .iter()
+                    .filter(|(st, _)| *st == target)
+                    .map(|(_, v)| *v)
+                    .sum::<f32>()
+        };
+        let dc = sum_stat(bag_item, StatKind::CritChance) - sum_stat(cur, StatKind::CritChance);
+        if dc.abs() >= 0.5 {
+            out.push((
+                format!("{} {:+.0}%", if zh { "暴击" } else { "CRT" }, dc),
+                dc > 0.0,
+            ));
+        }
+        let dh = sum_stat(bag_item, StatKind::MaxHp) - sum_stat(cur, StatKind::MaxHp);
+        if dh.abs() >= 1.0 {
+            out.push((
+                format!("{} {:+.0}", if zh { "生命" } else { "HP" }, dh),
+                dh > 0.0,
+            ));
+        }
+        if bag_item.proc_kind.is_some() && cur.proc_kind.is_none() {
+            out.push((
+                if zh {
+                    "+触发特效".into()
+                } else {
+                    "+Proc Effect".into()
+                },
+                true,
+            ));
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn compute_stats(
         &self,
@@ -1060,6 +1607,32 @@ impl PlayerInventory {
         base_mp: f32,
         base_dmg: f32,
         base_speed: f32,
+    ) -> DerivedStats {
+        self.compute_stats_with_sets(
+            base_str,
+            base_dex,
+            base_foc,
+            base_vit,
+            base_hp,
+            base_mp,
+            base_dmg,
+            base_speed,
+            &SetRegistry::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_stats_with_sets(
+        &self,
+        base_str: u32,
+        base_dex: u32,
+        base_foc: u32,
+        base_vit: u32,
+        base_hp: f32,
+        base_mp: f32,
+        base_dmg: f32,
+        base_speed: f32,
+        set_registry: &SetRegistry,
     ) -> DerivedStats {
         let mut s = DerivedStats {
             strength: base_str,
@@ -1089,6 +1662,7 @@ impl PlayerInventory {
             dual_wielding: false,
             has_shield: false,
             active_sets: Vec::new(),
+            active_procs: Vec::new(),
         };
         let mut spd_pct = 0.0f32;
         let mut flat_dmg = 0.0f32;
@@ -1099,7 +1673,12 @@ impl PlayerInventory {
             s.max_dmg += it.max_dmg;
             s.armor += it.armor;
             if let Some(ref sid) = it.set_id {
-                *set_counts.entry(sid.clone()).or_insert(0) += 1;
+                *set_counts.entry(sid.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+            if let Some(pk) = it.proc_kind {
+                if !s.active_procs.contains(&pk) {
+                    s.active_procs.push(pk);
+                }
             }
             for a in &it.affixes {
                 apply_stat_mod(&mut s, &mut spd_pct, &mut flat_dmg, a.stat, a.value);
@@ -1119,51 +1698,34 @@ impl PlayerInventory {
                 s.has_shield = true;
             }
         }
-        // Apply active Set Bonuses (2-piece and 3-piece tiers).
+        // Apply multi-tier Set Bonuses dynamically from the 88-set `SetRegistry` (2pc..8pc).
         let mut set_dmg_mult = 1.0f32;
         for (sid, cnt) in set_counts {
             if cnt >= 2 {
                 s.active_sets.push((sid.clone(), cnt));
-                match sid.as_str() {
-                    "estherian_valor" => {
-                        s.armor += 25.0;
-                        s.block_chance += 8.0;
-                        if cnt >= 3 {
-                            set_dmg_mult += 0.18;
-                            s.crit_chance += 6.0;
+                if let Some(rset) = set_registry.get(&sid) {
+                    for tier in &rset.tiers {
+                        if cnt >= tier.pieces_required {
+                            for &(st, v) in &tier.stats {
+                                apply_stat_mod(&mut s, &mut spd_pct, &mut flat_dmg, st, v);
+                            }
+                            set_dmg_mult += tier.dmg_pct;
+                            s.crit_mult += tier.crit_mult;
+                            s.block_chance += tier.block_pct;
+                            s.dodge_chance += tier.dodge_pct;
+                            s.execute_chance += tier.execute_pct;
                         }
                     }
-                    "desert_nomad" => {
-                        s.dodge_chance += 12.0;
-                        s.elem_bonus += 15.0;
-                        if cnt >= 3 {
-                            s.crit_chance += 10.0;
-                            spd_pct += 15.0;
-                        }
+                } else {
+                    s.armor += 20.0;
+                    s.crit_chance += 8.0;
+                    if cnt >= 3 {
+                        set_dmg_mult += 0.18;
+                        s.max_hp += 80.0;
                     }
-                    "grunnheim_forge" => {
-                        s.armor += 40.0;
-                        s.max_hp += 120.0;
-                        if cnt >= 3 {
-                            set_dmg_mult += 0.22;
-                            s.crit_mult += 0.25;
-                        }
-                    }
-                    "clockwork_sovereign" => {
+                    if cnt >= 4 {
                         s.elem_bonus += 20.0;
-                        s.execute_chance += 12.0;
-                        if cnt >= 3 {
-                            set_dmg_mult += 0.28;
-                            s.crit_chance += 12.0;
-                        }
-                    }
-                    _ => {
-                        s.armor += 20.0;
-                        s.crit_chance += 10.0;
-                        if cnt >= 3 {
-                            set_dmg_mult += 0.20;
-                            s.max_hp += 80.0;
-                        }
+                        s.crit_mult += 0.25;
                     }
                 }
             }
@@ -1417,6 +1979,62 @@ pub fn pick_loot_slot_tag(seed: u64) -> ItemSlotTag {
     }
 }
 
+/// Roll a focused affix for specialized Enchanters (Attribute Master / Elemental Master / Standard).
+pub fn roll_specialized_affix(
+    level: u32,
+    seed: u64,
+    focus: EnchantFocus,
+) -> (RolledAffix, Option<ProcKind>) {
+    let lv = level.max(1) as f32;
+    let r = splitmix64(seed);
+    match focus {
+        EnchantFocus::Attribute => {
+            let stats = [
+                StatKind::Strength,
+                StatKind::Dexterity,
+                StatKind::Focus,
+                StatKind::Vitality,
+            ];
+            let st = stats[(r as usize) % stats.len()];
+            let val = (4.0 + lv * 1.45 + ((r >> 8) % 6) as f32).round();
+            (
+                RolledAffix {
+                    stat: st,
+                    value: val,
+                },
+                None,
+            )
+        }
+        EnchantFocus::Elemental => {
+            let pick = (r as usize) % 3;
+            let aff = match pick {
+                0 => RolledAffix {
+                    stat: StatKind::ElemDmg,
+                    value: (8.0 + lv * 2.4).round(),
+                },
+                1 => RolledAffix {
+                    stat: StatKind::Resist,
+                    value: (6.0 + lv * 1.6).round(),
+                },
+                _ => RolledAffix {
+                    stat: StatKind::CritChance,
+                    value: (3.0 + (lv * 0.25).min(8.0)).round(),
+                },
+            };
+            let proc_k = if ((r >> 12) % 10) < 3 {
+                ProcKind::from_u8(((r >> 20) % 8) as u8)
+            } else {
+                None
+            };
+            (aff, proc_k)
+        }
+        _ => {
+            let (_, aff, _) = roll_random_affix(level, seed);
+            (aff, None)
+        }
+    }
+}
+
 /// Generate a deterministic loot item from an optional real TL2 [`ItemTemplate`] (or fallback base).
 pub fn roll_loot_item(
     level: u32,
@@ -1460,6 +2078,7 @@ pub fn roll_loot_item(
             identified: true,
             value: 30 + lv * 16,
             set_id: None,
+            proc_kind: None,
         };
     }
 
@@ -1608,8 +2227,10 @@ pub fn roll_loot_item(
     let value = ((22 + lv * 20) as f32 * r_mult * (1.0 + sockets as f32 * 0.25)) as u32;
     let identified = rarity <= Rarity::Magic;
 
-    // Rare/Unique equipment can roll authentic Torchlight II Set affiliation!
-    let set_id = if rarity >= Rarity::Rare && (r0 >> 20).is_multiple_of(3) {
+    // Honor real `DATA.PAK` `MEDIA/SETS/*.DAT` set affiliation first, or roll from built-in sets.
+    let set_id = if let Some(sn) = template.and_then(|t| t.set_name.as_ref()) {
+        Some(sn.to_ascii_lowercase())
+    } else if rarity >= Rarity::Rare && (r0 >> 20).is_multiple_of(3) {
         let pool = [
             "estherian_valor",
             "desert_nomad",
@@ -1617,6 +2238,14 @@ pub fn roll_loot_item(
             "clockwork_sovereign",
         ];
         Some(pool[((lv as usize) / 10 + (r0 as usize >> 24)) % pool.len()].to_string())
+    } else {
+        None
+    };
+
+    // Uniques always roll a signature trigger Proc; Rare/Set items have a 30% chance!
+    let proc_kind = if rarity == Rarity::Unique || (rarity >= Rarity::Rare && ((r0 >> 28) % 10) < 3)
+    {
+        ProcKind::from_u8(((r0 >> 32) % 8) as u8)
     } else {
         None
     };
@@ -1641,15 +2270,27 @@ pub fn roll_loot_item(
         identified,
         value,
         set_id,
+        proc_kind,
     }
 }
 
-/// Roll a fish caught at a Fishing Hole (normal, giant, or permanent transformation fish).
+/// Roll a fish caught at a Fishing Hole across 12 monster forms, 4 stat-boost specialty fish,
+/// and the Dogfish pet-return fish (`FISH_RETURN_FORM_ID`), optionally hydrated by real `fish/*.dat`.
 pub fn roll_caught_fish(seed: u64, uid: u64) -> ItemInstance {
-    let form_id = (seed % 6) as u8;
-    let permanent = (seed >> 8).is_multiple_of(6);
+    let r = splitmix64(seed);
+    let form_id = if (r % 20) == 0 {
+        FISH_RETURN_FORM_ID
+    } else {
+        ((r >> 4) % 16) as u8
+    };
+    let permanent = form_id == FISH_RETURN_FORM_ID
+        || (!fish_is_stat_boost(form_id) && (r >> 12).is_multiple_of(6));
     let (en, _, _, _, _) = fish_form_info(form_id);
-    let prefix = if permanent { "Giant " } else { "" };
+    let prefix = if permanent && form_id != FISH_RETURN_FORM_ID {
+        "Giant "
+    } else {
+        ""
+    };
     ItemInstance {
         uid,
         template_id: format!("fish_{form_id}_{}", u8::from(permanent)),
@@ -1657,8 +2298,10 @@ pub fn roll_caught_fish(seed: u64, uid: u64) -> ItemInstance {
         kind: ItemKind::Fish { form_id, permanent },
         rarity: if permanent {
             Rarity::Unique
-        } else {
+        } else if fish_is_stat_boost(form_id) {
             Rarity::Rare
+        } else {
+            Rarity::Magic
         },
         level: 1,
         icon: "icons_fish".into(),
@@ -1674,6 +2317,7 @@ pub fn roll_caught_fish(seed: u64, uid: u64) -> ItemInstance {
         identified: true,
         value: if permanent { 220 } else { 55 },
         set_id: None,
+        proc_kind: None,
     }
 }
 
@@ -1701,6 +2345,7 @@ pub fn roll_spell_scroll(seed: u64, uid: u64) -> ItemInstance {
         identified: true,
         value: 80,
         set_id: None,
+        proc_kind: None,
     }
 }
 
@@ -1808,6 +2453,7 @@ pub fn upgrade_gem_tier(gems: &[ItemInstance], seed: u64, uid: u64) -> Option<It
         identified: true,
         value: (35 + max_lvl * 25) * (next_rarity as u32 + 1),
         set_id: None,
+        proc_kind: None,
     })
 }
 
@@ -1887,6 +2533,7 @@ mod tests {
             identified: true,
             value: 20,
             set_id: None,
+            proc_kind: None,
         };
         let upgraded = upgrade_gem_tier(&[mk_gem(1), mk_gem(2), mk_gem(3)], 123, 99).unwrap();
         assert_eq!(upgraded.rarity, Rarity::Magic);
@@ -1985,6 +2632,7 @@ mod tests {
             identified: true,
             value: 50,
             set_id: None,
+            proc_kind: None,
         };
         let mut shield = off_claw.clone();
         shield.uid = 902;
@@ -2048,6 +2696,7 @@ mod tests {
             identified: true,
             value: 20,
             set_id: None,
+            proc_kind: None,
         };
         let mut bow = pistol.clone();
         bow.uid = 911;
@@ -2069,5 +2718,103 @@ mod tests {
             eng.get_equipped(EquipSlot::MainHand).unwrap().name,
             "Hunting Bow"
         );
+    }
+
+    #[test]
+    fn set_registry_procs_jurick_and_socket_master_work() {
+        let mut reg = SetRegistry::default();
+        reg.insert(RegisteredSet {
+            id: "aristocrat".into(),
+            name_en: "Aristocrat".into(),
+            name_zh: "贵族套装".into(),
+            tiers: vec![
+                RegisteredSetTier {
+                    pieces_required: 2,
+                    stats: vec![(StatKind::Armor, 30.0)],
+                    summary: "+30 Armor".into(),
+                    ..Default::default()
+                },
+                RegisteredSetTier {
+                    pieces_required: 4,
+                    stats: vec![(StatKind::ElemDmg, 35.0)],
+                    dmg_pct: 0.25,
+                    summary: "+35 Elem, +25% DMG".into(),
+                    ..Default::default()
+                },
+            ],
+        });
+        let mut inv = PlayerInventory::default();
+        for (i, slot) in [
+            EquipSlot::Helm,
+            EquipSlot::Chest,
+            EquipSlot::Gloves,
+            EquipSlot::Boots,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut piece = roll_loot_item(10, 100 + i as u64, 0, ItemSlotTag::Helm, None);
+            piece.kind = ItemKind::Equipment(slot);
+            piece.set_id = Some("aristocrat".into());
+            piece.proc_kind = if i == 0 {
+                Some(ProcKind::MeteorStrike)
+            } else {
+                None
+            };
+            piece.sockets = 1;
+            piece.identified = true;
+            inv.set_equipped(slot, Some(piece));
+        }
+        let ds = inv.compute_stats_with_sets(20, 20, 20, 20, 100.0, 50.0, 20.0, 6.0, &reg);
+        assert_eq!(ds.active_sets, vec![("aristocrat".to_string(), 4)]);
+        assert_eq!(ds.active_procs, vec![ProcKind::MeteorStrike]);
+        assert!(ds.elem_bonus >= 45.0);
+
+        let mh = inv.get_equipped(EquipSlot::Helm).unwrap();
+        let dec = ItemInstance::decode_compact(&mh.encode_compact(), 999).unwrap();
+        assert_eq!(dec.proc_kind, Some(ProcKind::MeteorStrike));
+
+        assert_eq!(
+            inv.add_socket_to_item(true, EquipSlot::Helm as usize)
+                .unwrap()
+                .1,
+            2
+        );
+        assert!(inv
+            .add_socket_to_item(true, EquipSlot::Helm as usize)
+            .is_err());
+
+        inv.equipped[EquipSlot::Helm as usize]
+            .as_mut()
+            .unwrap()
+            .socketed_gems
+            .push((StatKind::Damage, 10.0));
+        assert_eq!(
+            inv.destroy_gems_in_item(true, EquipSlot::Helm as usize)
+                .unwrap()
+                .1,
+            1
+        );
+        assert!(inv
+            .get_equipped(EquipSlot::Helm)
+            .unwrap()
+            .socketed_gems
+            .is_empty());
+
+        inv.equipped[EquipSlot::Helm as usize]
+            .as_mut()
+            .unwrap()
+            .socketed_gems
+            .push((StatKind::CritChance, 5.0));
+        inv.bag.clear();
+        assert_eq!(
+            inv.salvage_gems_from_item(true, EquipSlot::Helm as usize)
+                .unwrap()
+                .1,
+            1
+        );
+        assert!(inv.get_equipped(EquipSlot::Helm).is_none());
+        assert_eq!(inv.bag.len(), 1);
+        assert!(matches!(inv.bag[0].kind, ItemKind::Gem { .. }));
     }
 }

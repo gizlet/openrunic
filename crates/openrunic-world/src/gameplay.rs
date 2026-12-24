@@ -176,6 +176,7 @@ pub enum SimEvent {
     },
     SkillCast {
         skill_id: String,
+        rank: u8,
         pos: Vec3,
         color: [f32; 4],
     },
@@ -216,6 +217,20 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
     }
     if !world.showcase_mode {
         world.skills.tick(dt);
+        if let Some((_, ref mut rem)) = world.fish_buff {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                world.fish_buff = None;
+            }
+        }
+        for e in &mut world.entities {
+            if e.armor_shred_timer > 0.0 {
+                e.armor_shred_timer = (e.armor_shred_timer - dt).max(0.0);
+                if e.armor_shred_timer <= 0.0 {
+                    e.armor_shred_pct = 0.0;
+                }
+            }
+        }
         step_buffs(world, dt, &mut events);
         step_telegraphs(world, dt, &mut events);
     }
@@ -496,6 +511,7 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                     debuff: None,
                     color: style.projectile_color(),
                     hit_ids: Vec::new(),
+                    ..Default::default()
                 });
             } else {
                 // 3-hit melee combo cadence: Hit 1 (1.0x), Hit 2 (1.1x), Hit 3 Finisher (1.45x wide cleave).
@@ -688,6 +704,12 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                                         [1.0, 0.45, 0.14, 1.0]
                                     },
                                     hit_ids: Vec::new(),
+                                    element: if is_ice {
+                                        crate::Element::Ice
+                                    } else {
+                                        crate::Element::Fire
+                                    },
+                                    ..Default::default()
                                 });
                                 pet.heal_pulse_timer = 4.5;
                             }
@@ -831,6 +853,7 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                     .spawn_burst(spos + Vec3::new(0.0, 0.9, 0.0), 16, col, 4.0);
                 events.push(SimEvent::SkillCast {
                     skill_id: "spell:skeleton".into(),
+                    rank: 1,
                     pos: spos,
                     color: col,
                 });
@@ -850,7 +873,7 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
         }
     }
 
-    // Simple monster aggro / wander / melee stub.
+    // Monster AI: 8 specialized MonsterAiRoles, 6 EliteAffixes, and 12 multi-phase Boss scripts.
     let player_info = world
         .player()
         .filter(|p| p.is_alive())
@@ -859,6 +882,9 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
     let mut monster_projectiles: Vec<Projectile> = Vec::new();
     let mut monster_telegraphs: Vec<AoETelegraph> = Vec::new();
     let mut boss_enrages: Vec<(u32, String, Vec3, bool)> = Vec::new();
+    let mut monster_callouts: Vec<(Vec3, &'static str, [f32; 4])> = Vec::new();
+    let mut monster_heals: Vec<(Vec3, f32)> = Vec::new();
+    let mut monster_summons: Vec<(Vec3, usize)> = Vec::new();
     let entity_count = world.entities.len();
     for i in 0..entity_count {
         if world.entities[i].kind != EntityKind::Monster
@@ -879,11 +905,15 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
             e.knockback_vel = Vec3::ZERO;
         }
         if e.move_speed <= 0.01 && e.damage <= 0.01 {
-            // Stationary training dummy: never chases or attacks.
             continue;
         }
-        e.attack_cooldown = (e.attack_cooldown - dt).max(0.0);
-        e.ai_skill_cooldown = (e.ai_skill_cooldown - dt).max(0.0);
+        let haste_rate = if e.elite_affix == Some(crate::EliteAffix::Hasted) {
+            1.35
+        } else {
+            1.0
+        };
+        e.attack_cooldown = (e.attack_cooldown - dt * haste_rate).max(0.0);
+        e.ai_skill_cooldown = (e.ai_skill_cooldown - dt * haste_rate).max(0.0);
         e.ai_phase += dt;
 
         if e.state == EntityState::Hit {
@@ -918,123 +948,81 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
         e.ai_repath_timer = (e.ai_repath_timer - dt).max(0.0);
         if let Some((_, ppos)) = player_info {
             let d = e.transform.position.distance(ppos);
-            // Multi-phase Boss Enrage below 50% HP: faster skills, summon adds once, dual telegraphs.
-            if e.tier == MonsterTier::Boss && e.boss_phase == 0 && e.hp < e.max_hp * 0.50 {
-                e.boss_phase = 1;
-                let summon = !e.boss_summoned;
-                e.boss_summoned = true;
-                e.ai_skill_cooldown = e.ai_skill_cooldown.min(0.6);
-                boss_enrages.push((e.id, e.name.clone(), e.transform.position, summon));
+            let to_player = Vec3::new(
+                ppos.x - e.transform.position.x,
+                0.0,
+                ppos.z - e.transform.position.z,
+            )
+            .normalize_or(Vec3::Z);
+
+            // Multi-phase Boss phase transitions (Phase 1 < 65% HP, Final Phase 2 < 30% HP).
+            if e.tier == MonsterTier::Boss {
+                if e.boss_phase == 0 && e.hp < e.max_hp * 0.65 {
+                    e.boss_phase = 1;
+                    e.boss_skill_step = 0;
+                    let summon = !e.boss_summoned;
+                    e.boss_summoned = true;
+                    e.ai_skill_cooldown = e.ai_skill_cooldown.min(0.45);
+                    boss_enrages.push((e.id, e.name.clone(), e.transform.position, summon));
+                } else if e.boss_phase == 1 && e.hp < e.max_hp * 0.30 {
+                    e.boss_phase = 2;
+                    e.boss_skill_step = 0;
+                    e.ai_skill_cooldown = e.ai_skill_cooldown.min(0.35);
+                    boss_enrages.push((e.id, e.name.clone(), e.transform.position, true));
+                }
             }
-            if e.tier != MonsterTier::Normal && e.ai_skill_cooldown <= 0.0 && d < 13.0 {
-                let to = Vec3::new(
-                    ppos.x - e.transform.position.x,
-                    0.0,
-                    ppos.z - e.transform.position.z,
-                )
-                .normalize_or(Vec3::Z);
-                e.facing_yaw = to.x.atan2(to.z);
+
+            // 1. Specialized 12-Boss multi-phase combat script rotation!
+            if e.tier == MonsterTier::Boss && e.ai_skill_cooldown <= 0.0 && d < 14.5 {
+                e.facing_yaw = to_player.x.atan2(to_player.z);
                 e.sync_rotation_from_yaw();
-                let is_boss = e.tier == MonsterTier::Boss;
-                let enraged = is_boss && e.boss_phase >= 1;
-                e.ai_skill_cooldown = if enraged {
-                    2.5
-                } else if is_boss {
-                    3.4
-                } else {
-                    4.8
-                };
-                e.attack_cooldown = e.attack_cooldown.max(0.8);
-                if d <= 4.4 || (enraged && ((e.ai_phase * 10.0) as i32) % 2 == 0) {
-                    // Spawn a visible 3D telegraphed ground danger ring before impact.
-                    let rad = if is_boss { 4.1 } else { 3.1 };
-                    let col = if enraged {
-                        [1.0, 0.18, 0.14, 1.0]
-                    } else if is_boss {
-                        [1.0, 0.34, 0.16, 1.0]
-                    } else {
-                        [1.0, 0.62, 0.18, 1.0]
-                    };
-                    monster_telegraphs.push(AoETelegraph {
-                        owner: e.id,
-                        faction: Faction::Hostile,
-                        center: e.transform.position,
-                        radius: rad,
-                        damage: e.damage * if enraged { 1.55 } else { 1.35 },
-                        elapsed: 0.0,
-                        duration: if enraged { 0.92 } else { 1.08 },
-                        color: col,
-                        debuff: is_boss.then_some((BuffKind::Burn, 3.0, e.damage * 0.25)),
-                    });
-                    if enraged && d > 2.2 {
-                        // Phase-2 Enraged Boss also drops a second predictive danger ring at player's feet!
-                        monster_telegraphs.push(AoETelegraph {
-                            owner: e.id,
-                            faction: Faction::Hostile,
-                            center: ppos,
-                            radius: 3.2,
-                            damage: e.damage * 1.25,
-                            elapsed: 0.0,
-                            duration: 1.15,
-                            color: [1.0, 0.22, 0.42, 1.0],
-                            debuff: Some((BuffKind::Shock, 2.8, e.damage * 0.20)),
-                        });
-                    }
-                } else {
-                    let bolts: i32 = if enraged {
-                        5
-                    } else if is_boss {
-                        3
-                    } else {
-                        1
-                    };
-                    let spread = if enraged { 0.20 } else { 0.24 };
-                    for b in 0..bolts {
-                        let ang = e.facing_yaw + (b - bolts / 2) as f32 * spread;
-                        let dir = Vec3::new(ang.sin(), 0.0, ang.cos());
-                        monster_projectiles.push(Projectile {
-                            id: 0,
-                            owner: e.id,
-                            faction: Faction::Hostile,
-                            pos: e.transform.position + Vec3::new(0.0, 1.15, 0.0) + dir * 0.8,
-                            vel: dir
-                                * if enraged {
-                                    13.0
-                                } else if is_boss {
-                                    12.0
-                                } else {
-                                    10.5
-                                },
-                            radius: if is_boss { 0.42 } else { 0.34 },
-                            damage: e.damage * 1.05,
-                            knockback: 3.5,
-                            lifetime: 1.8,
-                            piercing: false,
-                            aoe_radius: if is_boss { 1.2 } else { 0.0 },
-                            debuff: if is_boss {
-                                Some((BuffKind::Freeze, 2.2, 0.32))
-                            } else {
-                                None
-                            },
-                            color: if enraged {
-                                [1.0, 0.24, 0.56, 1.0]
-                            } else if is_boss {
-                                [0.96, 0.32, 0.96, 1.0]
-                            } else {
-                                [1.0, 0.60, 0.18, 1.0]
-                            },
-                            hit_ids: Vec::new(),
-                        });
-                    }
-                }
+                let step = e.boss_skill_step;
+                e.boss_skill_step = (step + 1) % 4;
+                execute_boss_skill(
+                    e,
+                    ppos,
+                    to_player,
+                    d,
+                    step,
+                    &mut monster_projectiles,
+                    &mut monster_telegraphs,
+                    &mut monster_callouts,
+                    &mut monster_summons,
+                );
                 e.anim.play("Attack", false, 0.08);
-            }
-            if d < 1.65
-                + if e.tier == MonsterTier::Boss {
-                    0.65
-                } else {
-                    0.0
+            } else if e.tier != MonsterTier::Boss && e.ai_skill_cooldown <= 0.0 && d < 12.0 {
+                // 2. Specialized MonsterAiRole + EliteAffix abilities!
+                let acted = execute_monster_role_skill(
+                    e,
+                    ppos,
+                    to_player,
+                    d,
+                    &world.collision,
+                    &mut monster_projectiles,
+                    &mut monster_telegraphs,
+                    &mut monster_callouts,
+                    &mut monster_heals,
+                    &mut monster_summons,
+                );
+                if acted {
+                    e.anim.play("Attack", false, 0.08);
                 }
+            }
+
+            // Ranged casters & summoners prefer keeping distance instead of rushing into melee.
+            let is_ranged_role = matches!(
+                e.ai_role,
+                crate::MonsterAiRole::RangedCaster
+                    | crate::MonsterAiRole::Summoner
+                    | crate::MonsterAiRole::Healer
+            ) && e.tier != MonsterTier::Boss;
+            if !is_ranged_role
+                && d < 1.65
+                    + if e.tier == MonsterTier::Boss {
+                        0.65
+                    } else {
+                        0.0
+                    }
                 && e.attack_cooldown <= 0.0
             {
                 let to = ppos - e.transform.position;
@@ -1042,11 +1030,24 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                 e.sync_rotation_from_yaw();
                 e.state = EntityState::Attack;
                 e.attack_timer = 0.6;
-                e.attack_cooldown = 1.4;
+                e.attack_cooldown = 1.4 / haste_rate;
                 e.attack_hit_applied = false;
                 e.anim.play("Attack", false, 0.1);
                 continue;
-            } else if d < 7.5 {
+            } else if is_ranged_role && d < 3.6 {
+                // Kite back away from hero to keep casting range!
+                chase = true;
+                goal = Some(e.transform.position - to_player * 3.0);
+            } else if is_ranged_role && d < 9.5 {
+                // Hold casting position facing hero.
+                e.facing_yaw = to_player.x.atan2(to_player.z);
+                e.sync_rotation_from_yaw();
+                goal = Some(e.transform.position);
+            } else if d < if e.tier == MonsterTier::Boss {
+                13.0
+            } else {
+                8.5
+            } {
                 chase = true;
                 if world.collision.has_height_grid() && d > 2.2 && e.ai_repath_timer <= 0.0 {
                     e.ai_repath_timer = 0.40;
@@ -1084,8 +1085,13 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
             if dist > 0.35 {
                 let mut dir = to / dist;
                 let chill = (1.0 - e.buff_magnitude(BuffKind::Freeze)).clamp(0.45, 1.0);
+                let role_spd = if e.ai_role == crate::MonsterAiRole::Bomber {
+                    1.32
+                } else {
+                    1.0
+                };
                 let spd = (if chase {
-                    e.move_speed
+                    e.move_speed * haste_rate * role_spd
                 } else {
                     e.move_speed * 0.45
                 }) * chill;
@@ -1116,6 +1122,42 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                 e.state = EntityState::Idle;
                 e.anim.play("Idle", true, 0.15);
             }
+        }
+    }
+
+    for (cpos, txt, col) in monster_callouts {
+        world.push_floating_text(cpos + Vec3::new(0.0, 2.5, 0.0), txt, col);
+        world
+            .particles
+            .spawn_burst(cpos + Vec3::new(0.0, 1.0, 0.0), 14, col, 4.4);
+    }
+    for (hpos, frac) in monster_heals {
+        world.particles.spawn_burst(
+            hpos + Vec3::new(0.0, 1.0, 0.0),
+            16,
+            [0.34, 0.96, 0.50, 1.0],
+            4.2,
+        );
+        for m in &mut world.entities {
+            if m.kind == EntityKind::Monster
+                && m.faction == Faction::Hostile
+                && m.is_alive()
+                && m.transform.position.distance(hpos) <= 7.5
+            {
+                m.hp = (m.hp + m.max_hp * frac).min(m.max_hp);
+            }
+        }
+    }
+    for (spos, count) in monster_summons {
+        let hostile_n = world
+            .entities
+            .iter()
+            .filter(|e| {
+                e.kind == EntityKind::Monster && e.faction == Faction::Hostile && e.is_alive()
+            })
+            .count();
+        if hostile_n < 14 {
+            events.push(SimEvent::BossSummonAdds { pos: spos, count });
         }
     }
 
@@ -1217,7 +1259,8 @@ fn step_summons(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
         .map(|e| (e.id, e.transform.position))
         .collect();
     let mut heal_pulses: Vec<Vec3> = Vec::new();
-    let mut combat_strikes: Vec<(u32, u32, Vec3, f32, bool)> = Vec::new(); // (summon_id, target_id, pos, dmg, explode)
+    let mut combat_strikes: Vec<(u32, u32, Vec3, f32, bool)> = Vec::new();
+    let mut summon_projectiles: Vec<Projectile> = Vec::new();
     let mut expired = false;
     for e in &mut world.entities {
         let Some(ttl_val) = e.summon_ttl else {
@@ -1241,19 +1284,43 @@ fn step_summons(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
         };
 
         if let Some((df, hid, hpos)) = foe {
-            let engage_r = if e.summon_explodes { 1.4 } else { 2.2 };
+            let engage_r = if e.summon_is_ranged {
+                8.8
+            } else if e.summon_explodes {
+                1.4
+            } else {
+                2.2
+            };
             if df <= engage_r && e.heal_pulse_timer <= 0.0 {
                 let to = hpos - e.transform.position;
                 e.facing_yaw = to.x.atan2(to.z);
                 e.sync_rotation_from_yaw();
                 e.anim.play("Attack", false, 0.06);
-                e.heal_pulse_timer = 1.05;
-                combat_strikes.push((e.id, hid, hpos, e.damage.max(14.0), e.summon_explodes));
-                if e.summon_explodes {
-                    e.summon_ttl = Some(0.0);
-                    expired = true;
+                if e.summon_is_ranged {
+                    let dir = Vec3::new(to.x, 0.0, to.z).normalize_or(Vec3::Z);
+                    e.heal_pulse_timer = 0.85;
+                    summon_projectiles.push(Projectile {
+                        owner: e.id,
+                        faction: Faction::Player,
+                        pos: e.transform.position + Vec3::new(0.0, 0.95, 0.0) + dir * 0.5,
+                        vel: dir * 16.5,
+                        radius: 0.32,
+                        damage: e.damage.max(14.0),
+                        knockback: 2.0,
+                        lifetime: 0.85,
+                        color: [0.52, 0.88, 1.0, 1.0],
+                        element: crate::Element::Electric,
+                        ..Default::default()
+                    });
+                } else {
+                    e.heal_pulse_timer = 1.05;
+                    combat_strikes.push((e.id, hid, hpos, e.damage.max(14.0), e.summon_explodes));
+                    if e.summon_explodes {
+                        e.summon_ttl = Some(0.0);
+                        expired = true;
+                    }
                 }
-            } else {
+            } else if !e.summon_is_ranged || df > engage_r {
                 let dir = Vec3::new(
                     hpos.x - e.transform.position.x,
                     0.0,
@@ -1318,6 +1385,9 @@ fn step_summons(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
             apply_direct_damage(world, sid, hid, dmg, Vec3::ZERO, false, events);
         }
     }
+    for pr in summon_projectiles {
+        world.spawn_projectile(pr);
+    }
     for bpos in heal_pulses {
         world.particles.spawn_burst(
             bpos + Vec3::new(0.0, 0.9, 0.0),
@@ -1330,6 +1400,7 @@ fn step_summons(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
                 let heal = (p.max_hp * 0.08).max(6.0);
                 let before = p.hp;
                 p.hp = (p.hp + heal).min(p.max_hp);
+                p.mp = (p.mp + (p.max_mp * 0.06).max(4.0)).min(p.max_mp);
                 let gained = p.hp - before;
                 if gained > 0.5 {
                     let fp = p.transform.position + Vec3::new(0.0, 2.0, 0.0);
@@ -1356,6 +1427,832 @@ fn step_summons(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
     }
 }
 
+/// Execute one step of a 12-Boss multi-phase combat script rotation.
+#[allow(clippy::too_many_arguments)]
+fn execute_boss_skill(
+    e: &mut crate::Entity,
+    ppos: Vec3,
+    to_player: Vec3,
+    d: f32,
+    step: u8,
+    projectiles: &mut Vec<Projectile>,
+    telegraphs: &mut Vec<AoETelegraph>,
+    callouts: &mut Vec<(Vec3, &'static str, [f32; 4])>,
+    summons: &mut Vec<(Vec3, usize)>,
+) {
+    let profile = if e.boss_profile == crate::BossProfile::Generic {
+        crate::BossProfile::from_name(&e.name)
+    } else {
+        e.boss_profile
+    };
+    let phase = e.boss_phase;
+    let base_cd = match phase {
+        0 => 3.2,
+        1 => 2.5,
+        _ => 1.95,
+    };
+    let yaw = to_player.x.atan2(to_player.z);
+    let dmg = e.damage.max(12.0);
+    let origin = e.transform.position;
+
+    match profile {
+        crate::BossProfile::Generic | crate::BossProfile::GeneralGrell => {
+            if step % 2 == 0 {
+                callouts.push((origin, "SMASH!", [1.0, 0.36, 0.16, 1.0]));
+                telegraphs.push(AoETelegraph {
+                    owner: e.id,
+                    faction: Faction::Hostile,
+                    center: ppos,
+                    radius: if phase >= 1 { 3.4 } else { 2.7 },
+                    elapsed: 0.0,
+                    duration: if phase >= 1 { 0.85 } else { 1.05 },
+                    damage: dmg * 1.45,
+                    color: [1.0, 0.34, 0.14, 1.0],
+                    debuff: Some((BuffKind::Burn, 2.5, 4.0)),
+                });
+            } else {
+                callouts.push((origin, "SHOCKWAVE!", [1.0, 0.56, 0.18, 1.0]));
+                let half = if phase >= 1 { 2 } else { 1 };
+                for i in -half..=half {
+                    let a = yaw + i as f32 * 0.28;
+                    let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                    projectiles.push(Projectile {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        pos: origin + Vec3::new(0.0, 1.1, 0.0) + dir * 0.9,
+                        vel: dir * 12.5,
+                        radius: 0.45,
+                        damage: dmg * 0.95,
+                        knockback: 4.5,
+                        lifetime: 1.35,
+                        color: [1.0, 0.48, 0.16, 1.0],
+                        element: crate::Element::Fire,
+                        ..Default::default()
+                    });
+                }
+            }
+            if phase >= 2 && step == 3 {
+                summons.push((origin, 2));
+            }
+            e.ai_skill_cooldown = base_cd;
+        }
+        crate::BossProfile::CorruptedRegent => {
+            if step == 0 || step == 2 {
+                callouts.push((origin, "BLIGHT NOVA!", [0.36, 0.96, 0.42, 1.0]));
+                let n = if phase >= 1 { 8 } else { 6 };
+                for i in 0..n {
+                    let a = yaw + i as f32 * (2.0 * PI / n as f32);
+                    let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                    projectiles.push(Projectile {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        pos: origin + Vec3::new(0.0, 1.0, 0.0) + dir * 0.8,
+                        vel: dir * 10.5,
+                        radius: 0.42,
+                        damage: dmg * 0.85,
+                        knockback: 3.0,
+                        lifetime: 1.5,
+                        debuff: Some((BuffKind::Poison, 3.5, 4.5)),
+                        color: [0.32, 0.94, 0.40, 1.0],
+                        element: crate::Element::Poison,
+                        ..Default::default()
+                    });
+                }
+            } else {
+                callouts.push((origin, "SHADOW TELEPORT!", [0.76, 0.32, 1.0, 1.0]));
+                telegraphs.push(AoETelegraph {
+                    owner: e.id,
+                    faction: Faction::Hostile,
+                    center: ppos,
+                    radius: 3.0,
+                    elapsed: 0.0,
+                    duration: 0.9,
+                    damage: dmg * 1.3,
+                    color: [0.70, 0.28, 0.98, 1.0],
+                    debuff: Some((BuffKind::Poison, 3.0, 5.0)),
+                });
+            }
+            e.ai_skill_cooldown = base_cd;
+        }
+        crate::BossProfile::WellspringGuardian | crate::BossProfile::ManaGuardian => {
+            if step % 2 == 0 {
+                callouts.push((origin, "ARCANE SURGE!", [0.38, 0.88, 1.0, 1.0]));
+                let count = if phase >= 1 { 5 } else { 3 };
+                for i in 0..count {
+                    let a = yaw + (i as f32 - (count as f32 - 1.0) * 0.5) * 0.24;
+                    let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                    projectiles.push(Projectile {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        pos: origin + Vec3::new(0.0, 1.2, 0.0) + dir * 0.8,
+                        vel: dir * 13.0,
+                        radius: 0.42,
+                        damage: dmg * 0.95,
+                        knockback: 3.5,
+                        lifetime: 1.5,
+                        debuff: Some((BuffKind::Freeze, 2.2, 0.30)),
+                        color: [0.36, 0.86, 1.0, 1.0],
+                        element: crate::Element::Ice,
+                        ..Default::default()
+                    });
+                }
+            } else {
+                callouts.push((origin, "FROST WELL!", [0.44, 0.82, 1.0, 1.0]));
+                telegraphs.push(AoETelegraph {
+                    owner: e.id,
+                    faction: Faction::Hostile,
+                    center: ppos,
+                    radius: 3.2,
+                    elapsed: 0.0,
+                    duration: 0.95,
+                    damage: dmg * 1.35,
+                    color: [0.40, 0.84, 1.0, 1.0],
+                    debuff: Some((BuffKind::Freeze, 2.5, 0.38)),
+                });
+            }
+            e.ai_skill_cooldown = base_cd;
+        }
+        crate::BossProfile::Manticore => {
+            if step == 0 || step == 2 {
+                callouts.push((origin, "VENOM SPINE VOLLEY!", [0.46, 0.96, 0.28, 1.0]));
+                let count = if phase >= 1 { 7 } else { 5 };
+                for i in 0..count {
+                    let a = yaw + (i as f32 - (count as f32 - 1.0) * 0.5) * 0.19;
+                    let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                    projectiles.push(Projectile {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        pos: origin + Vec3::new(0.0, 1.1, 0.0) + dir * 0.9,
+                        vel: dir * 14.5,
+                        radius: 0.36,
+                        damage: dmg * 0.85,
+                        knockback: 2.8,
+                        lifetime: 1.4,
+                        debuff: Some((BuffKind::Poison, 3.0, 4.5)),
+                        color: [0.44, 0.96, 0.28, 1.0],
+                        element: crate::Element::Poison,
+                        ..Default::default()
+                    });
+                }
+            } else if step == 1 {
+                callouts.push((origin, "POUNCE!", [1.0, 0.56, 0.18, 1.0]));
+                telegraphs.push(AoETelegraph {
+                    owner: e.id,
+                    faction: Faction::Hostile,
+                    center: ppos,
+                    radius: 3.3,
+                    elapsed: 0.0,
+                    duration: 0.80,
+                    damage: dmg * 1.55,
+                    color: [1.0, 0.44, 0.16, 1.0],
+                    debuff: None,
+                });
+            } else {
+                callouts.push((origin, "ROAR OF THE SANDS!", [0.98, 0.78, 0.26, 1.0]));
+                summons.push((origin, 2));
+            }
+            e.ai_skill_cooldown = base_cd * 0.95;
+        }
+        crate::BossProfile::SiegeArtificer | crate::BossProfile::ClockworkGolem => {
+            if step % 2 == 0 {
+                callouts.push((origin, "MORTAR BARRAGE!", [1.0, 0.46, 0.14, 1.0]));
+                let drops = if phase >= 1 { 3 } else { 2 };
+                for i in 0..drops {
+                    let off = if i == 0 {
+                        Vec3::ZERO
+                    } else {
+                        let ang = yaw + i as f32 * 2.1;
+                        Vec3::new(ang.cos() * 2.8, 0.0, ang.sin() * 2.8)
+                    };
+                    telegraphs.push(AoETelegraph {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        center: ppos + off,
+                        radius: 2.5,
+                        elapsed: 0.0,
+                        duration: 0.95 + i as f32 * 0.15,
+                        damage: dmg * 1.30,
+                        color: [1.0, 0.42, 0.14, 1.0],
+                        debuff: Some((BuffKind::Burn, 2.5, 4.0)),
+                    });
+                }
+            } else {
+                callouts.push((origin, "ARC CANNON!", [0.56, 0.88, 1.0, 1.0]));
+                for i in -1..=1 {
+                    let a = yaw + i as f32 * 0.22;
+                    let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                    projectiles.push(Projectile {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        pos: origin + Vec3::new(0.0, 1.2, 0.0) + dir * 0.9,
+                        vel: dir * 14.0,
+                        radius: 0.45,
+                        damage: dmg * 1.05,
+                        knockback: 4.0,
+                        lifetime: 1.4,
+                        debuff: Some((BuffKind::Shock, 2.8, 4.0)),
+                        color: [0.56, 0.88, 1.0, 1.0],
+                        element: crate::Element::Electric,
+                        ..Default::default()
+                    });
+                }
+            }
+            e.ai_skill_cooldown = base_cd;
+        }
+        crate::BossProfile::EmberColossus => {
+            if step % 2 == 0 {
+                callouts.push((origin, "MAGMA FISSURE!", [1.0, 0.32, 0.10, 1.0]));
+                let rings = if phase >= 1 { 8 } else { 6 };
+                for i in 0..rings {
+                    let a = yaw + i as f32 * (2.0 * PI / rings as f32);
+                    let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                    projectiles.push(Projectile {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        pos: origin + Vec3::new(0.0, 1.1, 0.0) + dir * 1.0,
+                        vel: dir * 11.5,
+                        radius: 0.50,
+                        damage: dmg * 1.0,
+                        knockback: 4.5,
+                        lifetime: 1.4,
+                        aoe_radius: 1.2,
+                        debuff: Some((BuffKind::Burn, 3.0, 5.0)),
+                        color: [1.0, 0.34, 0.12, 1.0],
+                        element: crate::Element::Fire,
+                        ..Default::default()
+                    });
+                }
+            } else {
+                callouts.push((origin, "TITAN QUAKE!", [1.0, 0.46, 0.12, 1.0]));
+                telegraphs.push(AoETelegraph {
+                    owner: e.id,
+                    faction: Faction::Hostile,
+                    center: origin,
+                    radius: if d < 4.5 { 4.8 } else { 3.5 },
+                    elapsed: 0.0,
+                    duration: 1.0,
+                    damage: dmg * 1.65,
+                    color: [1.0, 0.34, 0.12, 1.0],
+                    debuff: Some((BuffKind::Burn, 3.0, 5.0)),
+                });
+            }
+            e.ai_skill_cooldown = base_cd;
+        }
+        crate::BossProfile::DarkAlchemist => {
+            if step == 0 || step == 2 {
+                callouts.push((origin, "CORRUPTED EMBER!", [0.76, 0.34, 1.0, 1.0]));
+                let count = if phase >= 1 { 5 } else { 3 };
+                for i in 0..count {
+                    let a = yaw + (i as f32 - (count as f32 - 1.0) * 0.5) * 0.25;
+                    let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                    projectiles.push(Projectile {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        pos: origin + Vec3::new(0.0, 1.1, 0.0) + dir * 0.8,
+                        vel: dir * 13.5,
+                        radius: 0.42,
+                        damage: dmg * 1.0,
+                        knockback: 3.2,
+                        lifetime: 1.5,
+                        debuff: Some((BuffKind::Shock, 3.0, 5.0)),
+                        color: [0.74, 0.34, 1.0, 1.0],
+                        element: crate::Element::Electric,
+                        ..Default::default()
+                    });
+                }
+            } else {
+                callouts.push((origin, "EMBER LIGHTNING!", [0.58, 0.84, 1.0, 1.0]));
+                telegraphs.push(AoETelegraph {
+                    owner: e.id,
+                    faction: Faction::Hostile,
+                    center: ppos,
+                    radius: 3.1,
+                    elapsed: 0.0,
+                    duration: 0.82,
+                    damage: dmg * 1.50,
+                    color: [0.72, 0.36, 1.0, 1.0],
+                    debuff: Some((BuffKind::Shock, 3.0, 5.0)),
+                });
+                if phase >= 1 && step == 3 {
+                    summons.push((origin, 2));
+                }
+            }
+            e.ai_skill_cooldown = base_cd * 0.92;
+        }
+        crate::BossProfile::Netherlord => {
+            // Iconic 3-phase final Boss of Torchlight II!
+            if step == 0 {
+                callouts.push((origin, "NETHER BREATH!", [0.86, 0.22, 1.0, 1.0]));
+                let count = match phase {
+                    0 => 5,
+                    1 => 7,
+                    _ => 9,
+                };
+                for i in 0..count {
+                    let a = yaw + (i as f32 - (count as f32 - 1.0) * 0.5) * 0.17;
+                    let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                    projectiles.push(Projectile {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        pos: origin + Vec3::new(0.0, 1.25, 0.0) + dir * 1.0,
+                        vel: dir * 14.0,
+                        radius: 0.46,
+                        damage: dmg * 1.05,
+                        knockback: 4.0,
+                        lifetime: 1.6,
+                        debuff: Some((BuffKind::Burn, 3.0, 5.5)),
+                        color: [0.88, 0.22, 1.0, 1.0],
+                        element: crate::Element::Fire,
+                        ..Default::default()
+                    });
+                }
+            } else if step == 1 {
+                callouts.push((origin, "VOID METEORS!", [1.0, 0.20, 0.65, 1.0]));
+                let meteors = match phase {
+                    0 => 2,
+                    1 => 3,
+                    _ => 4,
+                };
+                for i in 0..meteors {
+                    let off = if i == 0 {
+                        Vec3::ZERO
+                    } else {
+                        let a = yaw + i as f32 * 2.05;
+                        Vec3::new(a.cos() * 3.1, 0.0, a.sin() * 3.1)
+                    };
+                    telegraphs.push(AoETelegraph {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        center: ppos + off,
+                        radius: 2.7,
+                        elapsed: 0.0,
+                        duration: 0.85 + i as f32 * 0.14,
+                        damage: dmg * 1.55,
+                        color: [0.96, 0.22, 0.72, 1.0],
+                        debuff: Some((BuffKind::Shock, 3.0, 5.0)),
+                    });
+                }
+            } else if step == 2 {
+                callouts.push((origin, "NETHER RIFT!", [0.64, 0.20, 1.0, 1.0]));
+                let bolts = if phase >= 2 { 10 } else { 8 };
+                for i in 0..bolts {
+                    let a = yaw + i as f32 * (2.0 * PI / bolts as f32);
+                    let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                    projectiles.push(Projectile {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        pos: origin + Vec3::new(0.0, 1.15, 0.0) + dir * 0.9,
+                        vel: dir * 11.5,
+                        radius: 0.44,
+                        damage: dmg * 0.95,
+                        knockback: 3.5,
+                        lifetime: 1.65,
+                        debuff: Some((BuffKind::Poison, 3.0, 4.5)),
+                        color: [0.62, 0.22, 1.0, 1.0],
+                        element: crate::Element::Poison,
+                        ..Default::default()
+                    });
+                }
+            } else {
+                callouts.push((origin, "ARISE, NETHERIM!", [0.84, 0.18, 0.92, 1.0]));
+                summons.push((origin, if phase >= 2 { 3 } else { 2 }));
+            }
+            e.ai_skill_cooldown = base_cd * 0.90;
+        }
+        crate::BossProfile::Tarroch | crate::BossProfile::WraithKing => {
+            if step % 2 == 0 {
+                callouts.push((origin, "SOUL REAP!", [0.46, 0.94, 0.78, 1.0]));
+                telegraphs.push(AoETelegraph {
+                    owner: e.id,
+                    faction: Faction::Hostile,
+                    center: ppos,
+                    radius: 3.2,
+                    elapsed: 0.0,
+                    duration: 0.85,
+                    damage: dmg * 1.50,
+                    color: [0.42, 0.92, 0.76, 1.0],
+                    debuff: Some((BuffKind::Freeze, 2.6, 0.35)),
+                });
+            } else {
+                callouts.push((origin, "PHANTOM VOLLEY!", [0.54, 0.90, 0.96, 1.0]));
+                for i in -2..=2 {
+                    let a = yaw + i as f32 * 0.22;
+                    let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                    projectiles.push(Projectile {
+                        owner: e.id,
+                        faction: Faction::Hostile,
+                        pos: origin + Vec3::new(0.0, 1.1, 0.0) + dir * 0.8,
+                        vel: dir * 13.0,
+                        radius: 0.40,
+                        damage: dmg * 0.90,
+                        knockback: 3.0,
+                        lifetime: 1.45,
+                        debuff: Some((BuffKind::Poison, 3.0, 4.0)),
+                        color: [0.48, 0.92, 0.82, 1.0],
+                        element: crate::Element::Ice,
+                        ..Default::default()
+                    });
+                }
+                if phase >= 1 && step == 3 {
+                    summons.push((origin, 2));
+                }
+            }
+            e.ai_skill_cooldown = base_cd;
+        }
+    }
+}
+
+/// Execute specialized AI role & Champion EliteAffix abilities for regular/Champion monsters.
+#[allow(clippy::too_many_arguments)]
+fn execute_monster_role_skill(
+    e: &mut crate::Entity,
+    ppos: Vec3,
+    to_player: Vec3,
+    d: f32,
+    collision: &crate::collision::CollisionWorld,
+    projectiles: &mut Vec<Projectile>,
+    telegraphs: &mut Vec<AoETelegraph>,
+    callouts: &mut Vec<(Vec3, &'static str, [f32; 4])>,
+    heals: &mut Vec<(Vec3, f32)>,
+    summons: &mut Vec<(Vec3, usize)>,
+) -> bool {
+    let origin = e.transform.position;
+    let dmg = e.damage.max(8.0);
+
+    // Teleporter champion affix: blinks behind hero periodically!
+    if e.elite_affix == Some(crate::EliteAffix::Teleporter) && d > 3.2 && d < 11.0 {
+        let dest = ppos - to_player * 2.1;
+        e.transform.position = collision.move_and_slide(dest, [0.0, 0.0], e.radius);
+        callouts.push((e.transform.position, "BLINK!", [0.68, 0.46, 1.0, 1.0]));
+        e.ai_skill_cooldown = 5.2;
+        return true;
+    }
+
+    match e.ai_role {
+        crate::MonsterAiRole::RangedCaster => {
+            if d < 11.5 {
+                let is_ice = e.elite_affix == Some(crate::EliteAffix::Frostbound)
+                    || e.elem_armor[1] > e.elem_armor[0];
+                let (elem, col, debuff) = if is_ice {
+                    (
+                        crate::Element::Ice,
+                        [0.42, 0.86, 1.0, 1.0],
+                        Some((BuffKind::Freeze, 2.2, 0.30)),
+                    )
+                } else {
+                    (
+                        crate::Element::Fire,
+                        [1.0, 0.48, 0.16, 1.0],
+                        Some((BuffKind::Burn, 2.5, 3.5)),
+                    )
+                };
+                projectiles.push(Projectile {
+                    owner: e.id,
+                    faction: Faction::Hostile,
+                    pos: origin + Vec3::new(0.0, 1.05, 0.0) + to_player * 0.65,
+                    vel: to_player * 12.2,
+                    radius: 0.36,
+                    damage: dmg * 0.95,
+                    knockback: 2.2,
+                    lifetime: 1.35,
+                    debuff,
+                    color: col,
+                    element: elem,
+                    ..Default::default()
+                });
+                e.ai_skill_cooldown = if e.tier == MonsterTier::Champion {
+                    2.2
+                } else {
+                    2.85
+                };
+                return true;
+            }
+        }
+        crate::MonsterAiRole::Charger => {
+            if d > 3.0 && d < 9.5 {
+                e.knockback_vel = to_player * 14.0;
+                callouts.push((origin, "CHARGE!", [1.0, 0.64, 0.20, 1.0]));
+                e.ai_skill_cooldown = 4.4;
+                return true;
+            }
+        }
+        crate::MonsterAiRole::Bomber => {
+            if d < 2.3 {
+                callouts.push((origin, "DETONATE!", [1.0, 0.34, 0.12, 1.0]));
+                telegraphs.push(AoETelegraph {
+                    owner: e.id,
+                    faction: Faction::Hostile,
+                    center: origin,
+                    radius: 2.8,
+                    elapsed: 0.0,
+                    duration: 0.65,
+                    damage: dmg * 1.9,
+                    color: [1.0, 0.32, 0.10, 1.0],
+                    debuff: Some((BuffKind::Burn, 2.5, 4.0)),
+                });
+                e.ai_skill_cooldown = 5.0;
+                return true;
+            }
+        }
+        crate::MonsterAiRole::Summoner => {
+            if d < 10.5 {
+                callouts.push((origin, "SUMMON!", [0.76, 0.40, 1.0, 1.0]));
+                summons.push((origin, 1));
+                e.ai_skill_cooldown = 7.5;
+                return true;
+            }
+        }
+        crate::MonsterAiRole::Assassin => {
+            if d > 3.4 && d < 9.5 {
+                let dest = ppos - to_player * 1.65;
+                e.transform.position = collision.move_and_slide(dest, [0.0, 0.0], e.radius);
+                callouts.push((e.transform.position, "AMBUSH!", [0.92, 0.34, 0.96, 1.0]));
+                e.ai_skill_cooldown = 5.0;
+                return true;
+            }
+        }
+        crate::MonsterAiRole::Healer => {
+            if d < 10.5 {
+                callouts.push((origin, "MEND!", [0.36, 0.98, 0.52, 1.0]));
+                heals.push((origin, 0.20));
+                e.ai_skill_cooldown = 5.5;
+                return true;
+            }
+        }
+        crate::MonsterAiRole::Melee | crate::MonsterAiRole::Shielded => {
+            if e.tier == MonsterTier::Champion && d < 9.0 {
+                let is_frost = e.elite_affix == Some(crate::EliteAffix::Frostbound);
+                let col = if is_frost {
+                    [0.42, 0.86, 1.0, 1.0]
+                } else {
+                    [1.0, 0.56, 0.20, 1.0]
+                };
+                projectiles.push(Projectile {
+                    owner: e.id,
+                    faction: Faction::Hostile,
+                    pos: origin + Vec3::new(0.0, 1.05, 0.0) + to_player * 0.7,
+                    vel: to_player * 12.0,
+                    radius: 0.4,
+                    damage: dmg * 0.9,
+                    knockback: 3.0,
+                    lifetime: 1.2,
+                    debuff: if is_frost {
+                        Some((BuffKind::Freeze, 2.2, 0.32))
+                    } else {
+                        None
+                    },
+                    color: col,
+                    element: if is_frost {
+                        crate::Element::Ice
+                    } else {
+                        crate::Element::Fire
+                    },
+                    ..Default::default()
+                });
+                e.ai_skill_cooldown = 3.8;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Trigger equipped Legendary / Unique / Set `ProcKind` effects on hit or when struck.
+fn fire_combat_procs(
+    world: &mut GameWorld,
+    is_offense: bool,
+    attacker: u32,
+    target_pos: Vec3,
+    base_dmg: f32,
+    rng_bits: u32,
+    events: &mut Vec<SimEvent>,
+) {
+    if world.in_proc || world.derived.active_procs.is_empty() {
+        return;
+    }
+    let Some(pid) = world.player_id else {
+        return;
+    };
+    let procs = world.derived.active_procs.clone();
+    world.in_proc = true;
+    for (idx, pk) in procs.into_iter().enumerate() {
+        let roll =
+            ((rng_bits.wrapping_add((idx as u32).wrapping_mul(2654435761)) >> 5) % 100) as f32;
+        if is_offense {
+            match pk {
+                crate::ProcKind::MeteorStrike if roll < 18.0 => {
+                    world.push_floating_text(
+                        target_pos + Vec3::new(0.0, 2.4, 0.0),
+                        "METEOR!",
+                        [1.0, 0.40, 0.12, 1.0],
+                    );
+                    world.particles.spawn_burst(
+                        target_pos + Vec3::new(0.0, 0.8, 0.0),
+                        24,
+                        [1.0, 0.40, 0.12, 1.0],
+                        6.2,
+                    );
+                    apply_aoe_damage_elem(
+                        world,
+                        pid,
+                        Faction::Player,
+                        target_pos,
+                        3.4,
+                        (base_dmg * 1.25).max(16.0),
+                        4.5,
+                        crate::Element::Fire,
+                        events,
+                    );
+                }
+                crate::ProcKind::ChainLightning if roll < 22.0 => {
+                    world.push_floating_text(
+                        target_pos + Vec3::new(0.0, 2.3, 0.0),
+                        "CHAIN!",
+                        [0.46, 0.88, 1.0, 1.0],
+                    );
+                    let nearby: Vec<(u32, Vec3)> = world
+                        .entities
+                        .iter()
+                        .filter(|e| {
+                            e.is_alive()
+                                && e.faction == Faction::Hostile
+                                && e.transform.position.distance(target_pos) <= 6.2
+                        })
+                        .take(3)
+                        .map(|e| (e.id, e.transform.position))
+                        .collect();
+                    for (nid, npos) in nearby {
+                        world.particles.spawn_burst(
+                            npos + Vec3::new(0.0, 0.9, 0.0),
+                            10,
+                            [0.46, 0.88, 1.0, 1.0],
+                            4.0,
+                        );
+                        apply_direct_damage_elem(
+                            world,
+                            pid,
+                            nid,
+                            (base_dmg * 0.65).max(10.0),
+                            Vec3::ZERO,
+                            false,
+                            crate::Element::Electric,
+                            events,
+                        );
+                    }
+                }
+                crate::ProcKind::FrostNova if roll < 18.0 => {
+                    world.push_floating_text(
+                        target_pos + Vec3::new(0.0, 2.3, 0.0),
+                        "FROST NOVA!",
+                        [0.42, 0.88, 1.0, 1.0],
+                    );
+                    world.particles.spawn_burst(
+                        target_pos + Vec3::new(0.0, 0.7, 0.0),
+                        20,
+                        [0.42, 0.88, 1.0, 1.0],
+                        5.4,
+                    );
+                    apply_aoe_damage_elem(
+                        world,
+                        pid,
+                        Faction::Player,
+                        target_pos,
+                        3.6,
+                        (base_dmg * 0.70).max(10.0),
+                        2.5,
+                        crate::Element::Ice,
+                        events,
+                    );
+                    for e in &mut world.entities {
+                        if e.is_alive()
+                            && e.faction == Faction::Hostile
+                            && e.transform.position.distance(target_pos) <= 3.6 + e.radius
+                        {
+                            e.apply_buff(BuffKind::Freeze, 2.6, 0.40);
+                        }
+                    }
+                }
+                crate::ProcKind::VenomCloud if roll < 22.0 => {
+                    world.push_floating_text(
+                        target_pos + Vec3::new(0.0, 2.3, 0.0),
+                        "VENOM CLOUD!",
+                        [0.36, 0.96, 0.36, 1.0],
+                    );
+                    if world.hazards.len() >= 6 {
+                        world.hazards.remove(0);
+                    }
+                    world.hazards.push(GroundHazard {
+                        owner: pid,
+                        pos: target_pos,
+                        radius: 3.0,
+                        remaining: 4.0,
+                        tick_accum: 0.65,
+                        damage: (base_dmg * 0.42).max(8.0),
+                        element: crate::Element::Poison,
+                        color: [0.36, 0.96, 0.36, 1.0],
+                    });
+                }
+                crate::ProcKind::LifeLeechBurst if roll < 24.0 => {
+                    if let Some(p) = world.player_mut() {
+                        let heal = (p.max_hp * 0.07).max(8.0);
+                        p.hp = (p.hp + heal).min(p.max_hp);
+                        let pp = p.transform.position;
+                        world.push_floating_text(
+                            pp + Vec3::new(0.0, 2.3, 0.0),
+                            format!("+{:.0} LEECH", heal.round()),
+                            [0.98, 0.32, 0.56, 1.0],
+                        );
+                    }
+                }
+                crate::ProcKind::SummonSpirit if roll < 14.0 => {
+                    let active_summons = world
+                        .entities
+                        .iter()
+                        .filter(|e| e.summon_ttl.is_some() && e.is_alive())
+                        .count();
+                    if active_summons < 4 {
+                        world.push_floating_text(
+                            target_pos + Vec3::new(0.0, 2.3, 0.0),
+                            "SPIRIT!",
+                            [0.72, 0.94, 1.0, 1.0],
+                        );
+                        events.push(SimEvent::SkillCast {
+                            skill_id: "wolfshade".into(),
+                            rank: 1,
+                            pos: target_pos,
+                            color: [0.72, 0.94, 1.0, 1.0],
+                        });
+                    }
+                }
+                crate::ProcKind::ChaosRift if roll < 16.0 => {
+                    world.push_floating_text(
+                        target_pos + Vec3::new(0.0, 2.4, 0.0),
+                        "CHAOS RIFT!",
+                        [0.86, 0.36, 1.0, 1.0],
+                    );
+                    for i in 0..4 {
+                        let a = (i as f32) * (PI * 0.5) + (rng_bits as f32) * 0.01;
+                        let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                        world.spawn_projectile(Projectile {
+                            owner: pid,
+                            faction: Faction::Player,
+                            pos: target_pos + Vec3::new(0.0, 0.95, 0.0) + dir * 0.5,
+                            vel: dir * 15.0,
+                            radius: 0.36,
+                            damage: (base_dmg * 0.65).max(10.0),
+                            knockback: 2.5,
+                            lifetime: 0.9,
+                            homing: true,
+                            color: [0.86, 0.36, 1.0, 1.0],
+                            element: crate::Element::Electric,
+                            ..Default::default()
+                        });
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            // Defensive trigger procs when the player takes damage!
+            match pk {
+                crate::ProcKind::ThornsReflect => {
+                    let reflect = (base_dmg * 0.55).max(8.0);
+                    apply_direct_damage_elem(
+                        world,
+                        pid,
+                        attacker,
+                        reflect,
+                        Vec3::ZERO,
+                        false,
+                        crate::Element::Physical,
+                        events,
+                    );
+                }
+                crate::ProcKind::FrostNova if roll < 22.0 => {
+                    world.particles.spawn_burst(
+                        target_pos + Vec3::new(0.0, 0.8, 0.0),
+                        16,
+                        [0.42, 0.88, 1.0, 1.0],
+                        5.0,
+                    );
+                    apply_aoe_damage_elem(
+                        world,
+                        pid,
+                        Faction::Player,
+                        target_pos,
+                        3.4,
+                        (base_dmg * 0.65).max(8.0),
+                        3.0,
+                        crate::Element::Ice,
+                        events,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    world.in_proc = false;
+}
+
 fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
     if world.projectiles.is_empty() {
         return;
@@ -1367,6 +2264,52 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
         if pr.lifetime <= 0.0 {
             continue;
         }
+        // Boomerang return arc (e.g., Outlander Shadowshot): reverses velocity back toward owner!
+        if pr.boomerang_return_at > 0.0 && pr.lifetime <= pr.boomerang_return_at {
+            pr.boomerang_return_at = 0.0;
+            pr.hit_ids.clear();
+            let spd = pr.vel.length().max(12.0);
+            if let Some(op) = world
+                .entities
+                .iter()
+                .find(|e| e.id == pr.owner)
+                .map(|e| e.transform.position)
+            {
+                let back = Vec3::new(op.x - pr.pos.x, 0.0, op.z - pr.pos.z)
+                    .normalize_or(-Vec3::new(pr.vel.x, 0.0, pr.vel.z).normalize_or(Vec3::Z));
+                pr.vel = back * spd;
+            } else {
+                pr.vel = -pr.vel;
+            }
+        }
+        // Homing steering (Prismatic Bolt, Wolfpack, Chaos Rift)!
+        if pr.homing {
+            let speed = pr.vel.length().max(10.0);
+            if let Some(tpos) = world
+                .entities
+                .iter()
+                .filter(|e| {
+                    e.id != pr.owner
+                        && e.is_alive()
+                        && !e.hidden
+                        && !e.invulnerable
+                        && e.faction != pr.faction
+                        && e.faction != Faction::Neutral
+                        && !pr.hit_ids.contains(&e.id)
+                })
+                .map(|e| (e.transform.position.distance(pr.pos), e.transform.position))
+                .filter(|(d, _)| *d < 12.5)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, p)| p)
+            {
+                let cur_dir = Vec3::new(pr.vel.x, 0.0, pr.vel.z).normalize_or(Vec3::Z);
+                let want =
+                    Vec3::new(tpos.x - pr.pos.x, 0.0, tpos.z - pr.pos.z).normalize_or(cur_dir);
+                let steered = (cur_dir + want * (dt * 7.5)).normalize_or(want);
+                pr.vel = steered * speed;
+            }
+        }
+
         pr.pos += pr.vel * dt;
         world.particles.spawn_burst(pr.pos, 1, pr.color, 0.8);
         if world
@@ -1384,6 +2327,7 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
                     pr.damage,
                     pr.knockback,
                     pr.debuff,
+                    pr.element,
                     &mut pr.hit_ids,
                     events,
                 );
@@ -1425,6 +2369,7 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
                     pr.damage,
                     pr.knockback,
                     pr.debuff,
+                    pr.element,
                     &mut pr.hit_ids,
                     events,
                 );
@@ -1434,20 +2379,21 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
                     }
                 }
                 world.particles.spawn_burst(pr.pos, 14, pr.color, 4.8);
-                if !pr.piercing {
+                if !pr.piercing && pr.bounces == 0 {
                     continue;
                 }
             } else {
                 let dir = Vec3::new(pr.vel.x, 0.0, pr.vel.z).normalize_or(Vec3::Z);
                 for tid in hit_targets {
                     pr.hit_ids.push(tid);
-                    apply_direct_damage(
+                    apply_direct_damage_elem(
                         world,
                         pr.owner,
                         tid,
                         pr.damage,
                         dir * pr.knockback,
                         false,
+                        pr.element,
                         events,
                     );
                     if let Some((bk, dur, mag)) = pr.debuff {
@@ -1461,9 +2407,41 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
                     }
                 }
                 world.particles.spawn_burst(pr.pos, 10, pr.color, 3.8);
-                if !pr.piercing {
+            }
+
+            // Ricochet / Glaive Throw bouncing to next living enemy within 8.5m!
+            if pr.bounces > 0 {
+                let next_target = world
+                    .entities
+                    .iter()
+                    .filter(|e| {
+                        e.id != pr.owner
+                            && e.is_alive()
+                            && !e.hidden
+                            && !e.invulnerable
+                            && e.faction != pr.faction
+                            && e.faction != Faction::Neutral
+                            && !pr.hit_ids.contains(&e.id)
+                    })
+                    .map(|e| (e.transform.position.distance(pr.pos), e.transform.position))
+                    .filter(|(d, _)| *d <= 8.5)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, p)| p);
+                if let Some(npos) = next_target {
+                    let spd = pr.vel.length().max(14.0);
+                    let dir =
+                        Vec3::new(npos.x - pr.pos.x, 0.0, npos.z - pr.pos.z).normalize_or(Vec3::Z);
+                    pr.vel = dir * spd;
+                    pr.bounces -= 1;
+                    pr.damage *= 0.90;
+                    pr.lifetime = pr.lifetime.max(0.65);
+                    keep.push(pr);
+                    continue;
+                } else if !pr.piercing {
                     continue;
                 }
+            } else if !pr.piercing && pr.boomerang_return_at <= 0.0 {
+                continue;
             }
         }
         keep.push(pr);
@@ -1481,6 +2459,7 @@ fn apply_aoe_damage_filtered(
     damage: f32,
     knockback: f32,
     debuff: Option<(BuffKind, f32, f32)>,
+    element: crate::Element,
     seen_ids: &mut Vec<u32>,
     events: &mut Vec<SimEvent>,
 ) {
@@ -1514,7 +2493,7 @@ fn apply_aoe_damage_filtered(
         .collect();
     for (tid, kb) in targets {
         seen_ids.push(tid);
-        apply_direct_damage(world, attacker, tid, damage, kb, false, events);
+        apply_direct_damage_elem(world, attacker, tid, damage, kb, false, element, events);
         if let Some((bk, dur, mag)) = debuff {
             if let Some(te) = world
                 .entities
@@ -1528,7 +2507,7 @@ fn apply_aoe_damage_filtered(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn apply_aoe_damage(
+pub fn apply_aoe_damage_elem(
     world: &mut GameWorld,
     attacker: u32,
     attacker_faction: Faction,
@@ -1536,6 +2515,7 @@ pub fn apply_aoe_damage(
     radius: f32,
     damage: f32,
     knockback: f32,
+    element: crate::Element,
     events: &mut Vec<SimEvent>,
 ) {
     let targets: Vec<(u32, Vec3)> = world
@@ -1563,8 +2543,32 @@ pub fn apply_aoe_damage(
         })
         .collect();
     for (tid, kb) in targets {
-        apply_direct_damage(world, attacker, tid, damage, kb, false, events);
+        apply_direct_damage_elem(world, attacker, tid, damage, kb, false, element, events);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_aoe_damage(
+    world: &mut GameWorld,
+    attacker: u32,
+    attacker_faction: Faction,
+    center: Vec3,
+    radius: f32,
+    damage: f32,
+    knockback: f32,
+    events: &mut Vec<SimEvent>,
+) {
+    apply_aoe_damage_elem(
+        world,
+        attacker,
+        attacker_faction,
+        center,
+        radius,
+        damage,
+        knockback,
+        crate::Element::Physical,
+        events,
+    );
 }
 
 pub fn apply_direct_damage(
@@ -1576,6 +2580,29 @@ pub fn apply_direct_damage(
     is_crit: bool,
     events: &mut Vec<SimEvent>,
 ) -> bool {
+    apply_direct_damage_elem(
+        world,
+        attacker,
+        target,
+        damage,
+        knockback_vel,
+        is_crit,
+        crate::Element::Physical,
+        events,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_direct_damage_elem(
+    world: &mut GameWorld,
+    attacker: u32,
+    target: u32,
+    damage: f32,
+    knockback_vel: Vec3,
+    is_crit: bool,
+    element: crate::Element,
+    events: &mut Vec<SimEvent>,
+) -> bool {
     let Some(idx) = world.entities.iter().position(|e| e.id == target) else {
         return false;
     };
@@ -1583,17 +2610,22 @@ pub fn apply_direct_damage(
         return false;
     }
     let mut final_dmg = damage.max(1.0);
-    // Shocked targets take +25% bonus damage from all sources.
-    if world.entities[idx].buff_magnitude(BuffKind::Shock) > 0.0
+    let was_shocked = world.entities[idx].buff_magnitude(BuffKind::Shock) > 0.0
         || world.entities[idx]
             .buffs
             .iter()
-            .any(|b| b.kind == BuffKind::Shock)
-    {
+            .any(|b| b.kind == BuffKind::Shock);
+    let was_frozen = world.entities[idx]
+        .buffs
+        .iter()
+        .any(|b| b.kind == BuffKind::Freeze);
+    // Shocked targets take +25% bonus damage from all sources.
+    if was_shocked {
         final_dmg *= 1.25;
     }
     let mut rolled_crit = is_crit;
     let mut rolled_exec = false;
+    let mut rolled_shatter = false;
     let is_player_atk = world.player_id == Some(attacker);
     let rng_bits = world.time.to_bits().wrapping_mul(0x9e37_79b9)
         ^ target.wrapping_mul(2654435761)
@@ -1672,6 +2704,11 @@ pub fn apply_direct_damage(
             }
         }
     }
+    // Freeze SHATTER: critical strikes on Frozen enemies deal +35% bonus shatter damage!
+    if is_player_atk && rolled_crit && was_frozen {
+        rolled_shatter = true;
+        final_dmg *= 1.35;
+    }
     // Blood Hunger / Berserker Frenzy life-on-crit healing!
     if is_player_atk && rolled_crit {
         let leech = world.derived.life_steal
@@ -1687,6 +2724,51 @@ pub fn apply_direct_damage(
             }
         }
     }
+    // Berserker Shred Armor passive reduces enemy armor on hit!
+    if is_player_atk && world.entities[idx].kind == EntityKind::Monster {
+        let shred_rank = world.skills.rank("shredarmor");
+        if shred_rank > 0 {
+            let add_shred = (0.08 + shred_rank as f32 * 0.025).min(0.45);
+            let t = &mut world.entities[idx];
+            t.armor_shred_pct = (t.armor_shred_pct + add_shred).min(0.65);
+            t.armor_shred_timer = 5.0;
+        }
+    }
+    // 5-element armor mitigation on monsters + Shielded frontal block.
+    if world.entities[idx].kind == EntityKind::Monster {
+        let t = &world.entities[idx];
+        let raw_arm = match element {
+            crate::Element::Physical => t.phys_armor,
+            crate::Element::Fire => t.elem_armor[0],
+            crate::Element::Ice => t.elem_armor[1],
+            crate::Element::Electric => t.elem_armor[2],
+            crate::Element::Poison => t.elem_armor[3],
+        };
+        let eff_arm = raw_arm * (1.0 - t.armor_shred_pct.clamp(0.0, 0.80));
+        if eff_arm > 0.5 {
+            let mit = (eff_arm / (eff_arm + 120.0)).clamp(0.0, 0.72);
+            final_dmg = (final_dmg * (1.0 - mit)).max(1.0);
+        }
+        // Shielded monsters block 35% of frontal attacks!
+        if t.ai_role == crate::MonsterAiRole::Shielded {
+            if let Some(apos) = world
+                .entities
+                .iter()
+                .find(|e| e.id == attacker)
+                .map(|e| e.transform.position)
+            {
+                let to_atk = Vec3::new(
+                    apos.x - t.transform.position.x,
+                    0.0,
+                    apos.z - t.transform.position.z,
+                )
+                .normalize_or_zero();
+                if to_atk.dot(t.forward_xz()) > 0.35 {
+                    final_dmg = (final_dmg * 0.65).max(1.0);
+                }
+            }
+        }
+    }
     if world.entities[idx].kind == EntityKind::Player {
         let poison_shred = if world.entities[idx]
             .buffs
@@ -1697,8 +2779,9 @@ pub fn apply_direct_damage(
         } else {
             1.0
         };
-        if world.derived.armor > 0.0 {
-            let eff_arm = world.derived.armor * poison_shred;
+        let eff_player_armor = world.effective_player_armor();
+        if eff_player_armor > 0.0 {
+            let eff_arm = eff_player_armor * poison_shred;
             let mit = (eff_arm / (eff_arm + 100.0)).clamp(0.0, 0.72);
             final_dmg = (final_dmg * (1.0 - mit)).max(1.0);
         }
@@ -1708,6 +2791,7 @@ pub fn apply_direct_damage(
         }
     }
     let target_tier = world.entities[idx].tier;
+    let target_affix = world.entities[idx].elite_affix;
     let e = &mut world.entities[idx];
     e.hp = (e.hp - final_dmg).max(0.0);
     e.hit_flash = 1.0;
@@ -1753,12 +2837,16 @@ pub fn apply_direct_damage(
     }
     let col = if is_player {
         [1.0, 0.28, 0.26, 1.0]
+    } else if rolled_shatter {
+        [0.44, 0.90, 1.0, 1.0]
     } else if rolled_crit {
         [1.0, 0.62, 0.16, 1.0]
     } else {
         [1.0, 0.92, 0.38, 1.0]
     };
-    let label = if rolled_exec && rolled_crit {
+    let label = if rolled_shatter {
+        format!("-{:.0}! SHATTER", final_dmg.round())
+    } else if rolled_exec && rolled_crit {
         format!("-{:.0}!! EXEC", final_dmg.round())
     } else if rolled_exec {
         format!("-{:.0} EXEC", final_dmg.round())
@@ -1768,6 +2856,14 @@ pub fn apply_direct_damage(
         format!("-{:.0}", final_dmg.round())
     };
     world.push_floating_text(pos + Vec3::new(0.0, 1.85, 0.0), label, col);
+    if rolled_shatter {
+        world.particles.spawn_burst(
+            pos + Vec3::new(0.0, 1.0, 0.0),
+            16,
+            [0.46, 0.92, 1.0, 1.0],
+            5.2,
+        );
+    }
     if is_player_atk && !is_player && world.skills.add_charge(10.0) {
         if let Some(pp) = world.player().map(|p| p.transform.position) {
             world.push_floating_text(
@@ -1788,10 +2884,104 @@ pub fn apply_direct_damage(
         target,
         damage: final_dmg,
     });
+
+    // EliteAffix on-hit / on-struck interactions!
+    if is_player && !is_player_atk {
+        let atk_affix = world
+            .entities
+            .iter()
+            .find(|e| e.id == attacker)
+            .and_then(|e| e.elite_affix);
+        if atk_affix == Some(crate::EliteAffix::Vampiric) {
+            if let Some(m) = world
+                .entities
+                .iter_mut()
+                .find(|e| e.id == attacker && e.is_alive())
+            {
+                m.hp = (m.hp + final_dmg * 0.30).min(m.max_hp);
+            }
+        } else if atk_affix == Some(crate::EliteAffix::Frostbound) {
+            if let Some(p) = world.player_mut() {
+                p.apply_buff(BuffKind::Freeze, 2.0, 0.25);
+            }
+        }
+        fire_combat_procs(world, false, attacker, pos, final_dmg, rng_bits, events);
+    } else if is_player_atk && !is_player {
+        // Reflective champion returns 14% damage to player (guarded by `in_proc`).
+        if !world.in_proc && target_affix == Some(crate::EliteAffix::Reflective) {
+            if let Some(pid) = world.player_id {
+                world.in_proc = true;
+                apply_direct_damage_elem(
+                    world,
+                    target,
+                    pid,
+                    (final_dmg * 0.14).max(2.0),
+                    Vec3::ZERO,
+                    false,
+                    crate::Element::Electric,
+                    events,
+                );
+                world.in_proc = false;
+            }
+        }
+        // Shock-Chain crit: critical strike on a Shocked target arcs 35% Electric damage to 2 nearby foes!
+        if !world.in_proc && rolled_crit && was_shocked {
+            let chain_ids: Vec<(u32, Vec3)> = world
+                .entities
+                .iter()
+                .filter(|e| {
+                    e.id != target
+                        && e.is_alive()
+                        && e.faction == Faction::Hostile
+                        && e.transform.position.distance(pos) <= 4.5
+                })
+                .take(2)
+                .map(|e| (e.id, e.transform.position))
+                .collect();
+            if !chain_ids.is_empty() {
+                world.in_proc = true;
+                for (cid, cpos) in chain_ids {
+                    world.particles.spawn_burst(
+                        cpos + Vec3::new(0.0, 0.9, 0.0),
+                        8,
+                        [0.52, 0.90, 1.0, 1.0],
+                        3.6,
+                    );
+                    apply_direct_damage_elem(
+                        world,
+                        attacker,
+                        cid,
+                        (final_dmg * 0.35).max(4.0),
+                        Vec3::ZERO,
+                        false,
+                        crate::Element::Electric,
+                        events,
+                    );
+                }
+                world.in_proc = false;
+            }
+        }
+        fire_combat_procs(world, true, attacker, pos, final_dmg, rng_bits, events);
+    }
+
     if died {
         if is_player {
             events.push(SimEvent::PlayerDied);
         } else {
+            // Molten champion death drops a delayed fiery crater telegraph!
+            if target_affix == Some(crate::EliteAffix::Molten) {
+                world.spawn_telegraph(AoETelegraph {
+                    owner: target,
+                    faction: Faction::Hostile,
+                    center: pos,
+                    radius: 2.8,
+                    elapsed: 0.0,
+                    duration: 1.05,
+                    damage: (final_dmg * 0.55).clamp(14.0, 90.0),
+                    color: [1.0, 0.36, 0.12, 1.0],
+                    debuff: Some((BuffKind::Burn, 2.5, 4.0)),
+                });
+            }
             // Outlander Poison Burst passive: slain foes explode in a toxic cloud!
             if is_player_atk {
                 let pb = world.skills.all_passive_bonuses();
@@ -2058,9 +3248,32 @@ fn try_cast_player_skill(
     if !has_mp {
         return;
     }
-    // Engineer Charge Orb empowerment (+45% damage/shield & extra blasts when spending 1 Charge orb).
-    let engineer_empowered = def.consumes_engineer_charge() && world.skills.consume_engineer_orb();
-    let charge_mult = if engineer_empowered { 1.45 } else { 1.0 };
+    // Engineer Charge Orb empowerment:
+    // - Forcefield consumes 1..5 Charge Orbs for multi-orb shield scaling (up to 63% mitigation & 27s)
+    // - Other consumers spend 1 Charge Orb for +45% empowered blast/splinters.
+    let forcefield_orbs = if sid == "forcefield" {
+        world.skills.consume_all_engineer_orbs()
+    } else {
+        0
+    };
+    let engineer_empowered = if sid == "forcefield" {
+        forcefield_orbs > 0
+    } else {
+        def.consumes_engineer_charge() && world.skills.consume_engineer_orb()
+    };
+    let charge_mult = if sid == "forcefield" && forcefield_orbs > 0 {
+        match forcefield_orbs {
+            1 => 1.28,
+            2 => 1.42,
+            3 => 1.54,
+            4 => 1.66,
+            _ => 1.77,
+        }
+    } else if engineer_empowered {
+        1.45
+    } else {
+        1.0
+    };
 
     let mut heal_amt = 0.0f32;
     if let Some(p) = world.player_mut() {
@@ -2072,13 +3285,40 @@ fn try_cast_player_skill(
             heal_amt = heal;
         }
         if let Some((bk, dur, mag)) = def.buff {
-            p.apply_buff(bk, dur, mag * charge_mult);
+            let scaled_dur = if sid == "forcefield" {
+                dur + forcefield_orbs as f32 * 3.0
+            } else {
+                dur
+            };
+            let scaled_mag = if bk == BuffKind::ArmorUp {
+                (mag * charge_mult).min(0.64)
+            } else {
+                mag * charge_mult
+            };
+            p.apply_buff(bk, scaled_dur, scaled_mag);
+        }
+    }
+    // Charged Forcefield also shields the player's Pet!
+    if sid == "forcefield" && forcefield_orbs > 0 {
+        if let Some(pet_id) = world.pet_id {
+            if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pet_id) {
+                pet.apply_buff(
+                    BuffKind::ArmorUp,
+                    12.0 + forcefield_orbs as f32 * 3.0,
+                    (0.36 * charge_mult).min(0.64),
+                );
+            }
         }
     }
     if engineer_empowered {
+        let lbl = if sid == "forcefield" {
+            format!("FORCEFIELD x{forcefield_orbs}!")
+        } else {
+            "CHARGED!".into()
+        };
         world.push_floating_text(
             origin + Vec3::new(0.0, 2.3, 0.0),
-            "CHARGED!",
+            lbl,
             [1.0, 0.68, 0.18, 1.0],
         );
     }
@@ -2091,6 +3331,7 @@ fn try_cast_player_skill(
     }
     world.skills.start_cooldown(&sid, def.scaled_cooldown(rank));
     let col = def.element.color();
+    let tier = crate::skills::SkillDef::tier_level(rank);
     // Mobility / Blink skills physically dash/teleport through walkable terrain before triggering impact.
     let dash_dir_dist: Option<(Vec3, f32)> = if def.kind == SkillKind::Blink {
         if sid == "dash" {
@@ -2133,31 +3374,52 @@ fn try_cast_player_skill(
         _ => (bk, 3.0, (dmg * 0.18).max(4.0)),
     });
     let yaw = fwd.x.atan2(fwd.z);
+    let armor_shred_skill = matches!(sid.as_str(), "howl" | "raze" | "eviscerate" | "sunder");
     match def.kind {
         SkillKind::MeleeArc => {
+            let impact_center = cast_origin + fwd * (def.range * 0.55);
+            let impact_rad = eff_rad.max(2.0);
             world.particles.spawn_burst(
                 cast_origin + fwd * 1.4 + Vec3::new(0.0, 0.9, 0.0),
                 18,
                 col,
                 5.2,
             );
-            apply_aoe_damage(
+            apply_aoe_damage_elem(
                 world,
                 pid,
                 Faction::Player,
-                cast_origin + fwd * (def.range * 0.55),
-                eff_rad.max(2.0),
+                impact_center,
+                impact_rad,
                 dmg,
                 5.5,
+                def.element,
                 events,
             );
-            if engineer_empowered && sid == "flamehammer" {
-                // Empowered Flame Hammer spawns 3 extra flaming splinter projectiles!
-                for i in -1..=1 {
-                    let a = yaw + i as f32 * 0.28;
+            if armor_shred_skill {
+                for e in &mut world.entities {
+                    if e.is_alive()
+                        && e.faction == Faction::Hostile
+                        && e.transform.position.distance(impact_center) <= impact_rad + e.radius
+                    {
+                        e.armor_shred_pct = (e.armor_shred_pct + 0.35).min(0.75);
+                        e.armor_shred_timer = 6.0;
+                    }
+                }
+            }
+            if sid == "flamehammer" {
+                // Flame Hammer spawns tier-scaled flaming splinters (extra when Charged!).
+                let splinter_n = if engineer_empowered {
+                    3 + tier as i32 * 2
+                } else if tier >= 1 {
+                    1 + tier as i32
+                } else {
+                    0
+                };
+                for i in 0..splinter_n {
+                    let a = yaw + (i as f32 - (splinter_n as f32 - 1.0) * 0.5) * 0.24;
                     let dir = Vec3::new(a.sin(), 0.0, a.cos());
                     world.spawn_projectile(Projectile {
-                        id: 0,
                         owner: pid,
                         faction: Faction::Player,
                         pos: cast_origin + Vec3::new(0.0, 0.9, 0.0) + dir * 0.8,
@@ -2170,14 +3432,18 @@ fn try_cast_player_skill(
                         aoe_radius: 1.2,
                         debuff,
                         color: col,
-                        hit_ids: Vec::new(),
+                        element: crate::Element::Fire,
+                        ..Default::default()
                     });
                 }
             }
         }
         SkillKind::Projectile => {
+            let is_glaive = matches!(sid.as_str(), "glaivethrow" | "ricochet" | "glaivesweep");
+            let is_boomerang = sid == "shadowshot";
+            let is_homing = matches!(sid.as_str(), "prismaticbolt" | "wolfpack");
+            let life = (def.range / 17.5).clamp(0.55, 1.6);
             world.spawn_projectile(Projectile {
-                id: 0,
                 owner: pid,
                 faction: Faction::Player,
                 pos: cast_origin + Vec3::new(0.0, 1.05, 0.0) + fwd * 0.7,
@@ -2185,22 +3451,56 @@ fn try_cast_player_skill(
                 radius: 0.42,
                 damage: dmg,
                 knockback: 4.5,
-                lifetime: (def.range / 17.5).clamp(0.5, 1.6),
-                piercing: def.aoe_is_piercing(rank),
+                lifetime: life,
+                piercing: def.aoe_is_piercing(rank) || is_boomerang,
                 aoe_radius: eff_rad,
                 debuff,
                 color: col,
-                hit_ids: Vec::new(),
+                element: def.element,
+                bounces: if is_glaive { 3 + tier } else { 0 },
+                homing: is_homing,
+                boomerang_return_at: if is_boomerang { life * 0.52 } else { 0.0 },
+                ..Default::default()
             });
         }
         SkillKind::MultiShot => {
-            let n = def.scaled_count(rank).max(3) as i32;
+            let is_prismatic = sid == "prismaticbolt";
+            let is_wolfpack = sid == "wolfpack";
+            let is_bouncing = matches!(
+                sid.as_str(),
+                "shockbolts" | "arcbeam" | "glaivethrow" | "ricochet"
+            );
+            let n = if is_prismatic {
+                5
+            } else {
+                def.scaled_count(rank).max(3) as i32
+            };
             let spread = (0.20f32 * 5.0 / (n as f32).max(3.0)).clamp(0.11, 0.24);
+            let prism_elems = [
+                crate::Element::Fire,
+                crate::Element::Ice,
+                crate::Element::Electric,
+                crate::Element::Poison,
+                crate::Element::Physical,
+            ];
             for i in 0..n {
                 let a = yaw + (i - n / 2) as f32 * spread;
                 let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                let pelem = if is_prismatic {
+                    prism_elems[(i as usize) % prism_elems.len()]
+                } else {
+                    def.element
+                };
+                let pcol = if is_prismatic { pelem.color() } else { col };
+                let pdeb = if is_prismatic {
+                    pelem.debuff().map(|bk| match bk {
+                        BuffKind::Freeze => (bk, 2.2, 0.30),
+                        _ => (bk, 2.5, (dmg * 0.14).max(3.0)),
+                    })
+                } else {
+                    debuff
+                };
                 world.spawn_projectile(Projectile {
-                    id: 0,
                     owner: pid,
                     faction: Faction::Player,
                     pos: cast_origin + Vec3::new(0.0, 1.05, 0.0) + dir * 0.65,
@@ -2208,13 +3508,32 @@ fn try_cast_player_skill(
                     radius: 0.34,
                     damage: dmg,
                     knockback: 2.5,
-                    lifetime: (def.range / 16.5).clamp(0.45, 1.4),
+                    lifetime: (def.range / 16.5).clamp(0.55, 1.45),
                     piercing: def.aoe_is_piercing(rank)
-                        || (eff_rad <= 0.05 && def.element == crate::Element::Ice),
+                        || (eff_rad <= 0.05 && pelem == crate::Element::Ice),
                     aoe_radius: eff_rad,
-                    debuff,
-                    color: col,
-                    hit_ids: Vec::new(),
+                    debuff: pdeb,
+                    color: pcol,
+                    element: pelem,
+                    homing: is_prismatic || is_wolfpack,
+                    bounces: if is_bouncing { 2 + tier } else { 0 },
+                    ..Default::default()
+                });
+            }
+            // Emberquake also leaves a burning magma fissure hazard around the caster!
+            if sid == "emberquake" {
+                if world.hazards.len() >= 6 {
+                    world.hazards.remove(0);
+                }
+                world.hazards.push(GroundHazard {
+                    owner: pid,
+                    pos: cast_origin,
+                    radius: 3.8,
+                    remaining: 4.5,
+                    tick_accum: 0.65,
+                    damage: dmg * 0.45,
+                    element: crate::Element::Fire,
+                    color: [1.0, 0.38, 0.12, 1.0],
                 });
             }
         }
@@ -2224,26 +3543,39 @@ fn try_cast_player_skill(
             } else {
                 cast_origin + fwd * (def.range * 0.6).min(6.5)
             };
+            let rad = eff_rad.max(2.6);
             world
                 .particles
                 .spawn_burst(center + Vec3::new(0.0, 0.6, 0.0), 26, col, 6.0);
-            apply_aoe_damage(
+            apply_aoe_damage_elem(
                 world,
                 pid,
                 Faction::Player,
                 center,
-                eff_rad.max(2.6),
+                rad,
                 dmg,
                 5.0,
+                def.element,
                 events,
             );
             if let Some((bk, dur, mag)) = debuff {
                 for e in &mut world.entities {
                     if e.is_alive()
                         && e.faction == Faction::Hostile
-                        && e.transform.position.distance(center) <= eff_rad.max(2.6) + e.radius
+                        && e.transform.position.distance(center) <= rad + e.radius
                     {
                         e.apply_buff(bk, dur, mag);
+                    }
+                }
+            }
+            if armor_shred_skill {
+                for e in &mut world.entities {
+                    if e.is_alive()
+                        && e.faction == Faction::Hostile
+                        && e.transform.position.distance(center) <= rad + e.radius
+                    {
+                        e.armor_shred_pct = (e.armor_shred_pct + 0.35).min(0.75);
+                        e.armor_shred_timer = 6.0;
                     }
                 }
             }
@@ -2253,7 +3585,7 @@ fn try_cast_player_skill(
             world
                 .particles
                 .spawn_burst(cast_origin + Vec3::new(0.0, 0.7, 0.0), 28, col, 6.8);
-            apply_aoe_damage(
+            apply_aoe_damage_elem(
                 world,
                 pid,
                 Faction::Player,
@@ -2261,6 +3593,7 @@ fn try_cast_player_skill(
                 rad,
                 dmg,
                 6.5,
+                def.element,
                 events,
             );
             if let Some((bk, dur, mag)) = debuff {
@@ -2270,6 +3603,17 @@ fn try_cast_player_skill(
                         && e.transform.position.distance(cast_origin) <= rad + e.radius
                     {
                         e.apply_buff(bk, dur, mag);
+                    }
+                }
+            }
+            if armor_shred_skill {
+                for e in &mut world.entities {
+                    if e.is_alive()
+                        && e.faction == Faction::Hostile
+                        && e.transform.position.distance(cast_origin) <= rad + e.radius
+                    {
+                        e.armor_shred_pct = (e.armor_shred_pct + 0.35).min(0.75);
+                        e.armor_shred_timer = 6.0;
                     }
                 }
             }
@@ -2291,7 +3635,7 @@ fn try_cast_player_skill(
                 owner: pid,
                 pos: center,
                 radius: rad,
-                remaining: 5.5 + crate::skills::SkillDef::tier_level(rank) as f32 * 1.2,
+                remaining: 5.5 + tier as f32 * 1.2,
                 tick_accum: 0.65,
                 damage: dmg,
                 element: def.element,
@@ -2326,6 +3670,7 @@ fn try_cast_player_skill(
     }
     events.push(SimEvent::SkillCast {
         skill_id: sid,
+        rank,
         pos: cast_origin,
         color: col,
     });
@@ -3021,6 +4366,7 @@ mod tests {
             debuff: None,
             color: [1.0, 0.5, 0.1, 1.0],
             hit_ids: Vec::new(),
+            ..Default::default()
         });
 
         let mut hit_count = 0usize;
@@ -3034,6 +4380,179 @@ mod tests {
         assert_eq!(
             hit_count, 1,
             "piercing explosive projectile must only hit a target once across overlapping frames"
+        );
+    }
+
+    #[test]
+    fn elem_armor_shred_shatter_bounces_homing_procs_and_boss_ai_work() {
+        let mut world = GameWorld::new();
+        let mut hero = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        hero.hp = 300.0;
+        hero.max_hp = 300.0;
+        hero.mp = 200.0;
+        hero.max_mp = 200.0;
+        hero.damage = 40.0;
+        hero.facing_yaw = 0.0;
+        let pid = world.spawn_entity(hero);
+
+        // 1. Fire armor mitigates Fire damage; armor_shred_pct reduces that mitigation.
+        let mut mob = Entity::new(
+            "FireGolem",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(0.0, 0.0, 3.0),
+        );
+        mob.hp = 500.0;
+        mob.max_hp = 500.0;
+        mob.elem_armor = [120.0, 0.0, 0.0, 0.0]; // 50% fire reduction
+        let mid = world.spawn_entity(mob);
+        let mut evs = Vec::new();
+        world.derived.crit_chance = 0.0;
+        world.derived.fumble_chance = 0.0;
+        apply_direct_damage_elem(
+            &mut world,
+            pid,
+            mid,
+            100.0,
+            Vec3::ZERO,
+            false,
+            crate::Element::Fire,
+            &mut evs,
+        );
+        let dmg_armored = 500.0 - world.entities.iter().find(|e| e.id == mid).unwrap().hp;
+        assert!(
+            (dmg_armored - 50.0).abs() < 2.0,
+            "120 fire armor should mitigate 50% of 100 fire dmg, got {dmg_armored}"
+        );
+        world
+            .entities
+            .iter_mut()
+            .find(|e| e.id == mid)
+            .unwrap()
+            .armor_shred_pct = 0.50;
+        let hp_before_shred = world.entities.iter().find(|e| e.id == mid).unwrap().hp;
+        apply_direct_damage_elem(
+            &mut world,
+            pid,
+            mid,
+            100.0,
+            Vec3::ZERO,
+            false,
+            crate::Element::Fire,
+            &mut evs,
+        );
+        let dmg_shredded =
+            hp_before_shred - world.entities.iter().find(|e| e.id == mid).unwrap().hp;
+        assert!(
+            dmg_shredded > dmg_armored + 12.0,
+            "50% shredded armor should take more damage ({dmg_shredded} vs {dmg_armored})"
+        );
+
+        // 2. Freeze SHATTER crit (+35% bonus).
+        world
+            .entities
+            .iter_mut()
+            .find(|e| e.id == mid)
+            .unwrap()
+            .apply_buff(BuffKind::Freeze, 4.0, 0.35);
+        let hp_pre_shatter = world.entities.iter().find(|e| e.id == mid).unwrap().hp;
+        apply_direct_damage_elem(
+            &mut world,
+            pid,
+            mid,
+            100.0,
+            Vec3::ZERO,
+            true,
+            crate::Element::Ice,
+            &mut evs,
+        );
+        let dmg_shatter = hp_pre_shatter - world.entities.iter().find(|e| e.id == mid).unwrap().hp;
+        assert!(
+            dmg_shatter >= 134.0,
+            "crit on Frozen target should shatter for +35%, got {dmg_shatter}"
+        );
+        assert!(world
+            .floating_texts
+            .iter()
+            .any(|f| f.text.contains("SHATTER")));
+
+        // 3. Bouncing Glaive Throw hits 2 enemies in sequence.
+        let mut mob2 = Entity::new(
+            "GoblinB",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(2.0, 0.0, 3.0),
+        );
+        mob2.hp = 200.0;
+        mob2.max_hp = 200.0;
+        let mid2 = world.spawn_entity(mob2);
+        world.spawn_projectile(Projectile {
+            owner: pid,
+            faction: Faction::Player,
+            pos: Vec3::new(0.0, 0.9, 2.2),
+            vel: Vec3::new(0.0, 0.0, 14.0),
+            radius: 0.45,
+            damage: 25.0,
+            lifetime: 1.5,
+            bounces: 2,
+            element: crate::Element::Poison,
+            ..Default::default()
+        });
+        for _ in 0..30 {
+            step_gameplay(&mut world, 0.03, &SimInput::default());
+        }
+        assert!(
+            world.entities.iter().find(|e| e.id == mid2).unwrap().hp < 200.0,
+            "bouncing glaive should ricochet from mob1 to mob2"
+        );
+
+        // 4. ThornsReflect proc + Reflective champion do NOT infinitely recurse (`in_proc` guard).
+        world.derived.active_procs = vec![
+            crate::ProcKind::ThornsReflect,
+            crate::ProcKind::MeteorStrike,
+            crate::ProcKind::ChainLightning,
+        ];
+        world
+            .entities
+            .iter_mut()
+            .find(|e| e.id == mid2)
+            .unwrap()
+            .elite_affix = Some(crate::EliteAffix::Reflective);
+        apply_direct_damage_elem(
+            &mut world,
+            mid2,
+            pid,
+            20.0,
+            Vec3::ZERO,
+            false,
+            crate::Element::Physical,
+            &mut evs,
+        );
+        assert!(
+            !world.in_proc,
+            "in_proc guard must reset cleanly after procs"
+        );
+
+        // 5. Netherlord 3-phase boss executes specialized multi-phase attacks.
+        let mut boss = Entity::new(
+            "Netherlord",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(0.0, 0.0, 6.0),
+        );
+        boss.promote_tier(MonsterTier::Boss);
+        boss.boss_profile = crate::BossProfile::from_name("Netherlord");
+        boss.hp = 500.0;
+        boss.max_hp = 500.0;
+        boss.ai_skill_cooldown = 0.0;
+        world.spawn_entity(boss);
+        step_gameplay(&mut world, 0.05, &SimInput::default());
+        assert!(
+            world
+                .floating_texts
+                .iter()
+                .any(|f| f.text.contains("NETHER")),
+            "Netherlord boss should trigger its custom multi-phase attack script"
         );
     }
 }
