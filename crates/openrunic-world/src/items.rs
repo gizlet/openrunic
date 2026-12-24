@@ -2278,7 +2278,7 @@ pub fn roll_loot_item(
 /// and the Dogfish pet-return fish (`FISH_RETURN_FORM_ID`), optionally hydrated by real `fish/*.dat`.
 pub fn roll_caught_fish(seed: u64, uid: u64) -> ItemInstance {
     let r = splitmix64(seed);
-    let form_id = if (r % 20) == 0 {
+    let form_id = if r.is_multiple_of(20) {
         FISH_RETURN_FORM_ID
     } else {
         ((r >> 4) % 16) as u8

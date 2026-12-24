@@ -387,6 +387,7 @@ impl QuestDef {
         let mut start_dungeon = None;
         let mut target_dungeon = None;
         let mut prereq_quests = Vec::new();
+        #[allow(clippy::too_many_arguments)]
         fn walk(
             n: &DatNode,
             summary: &mut String,

@@ -652,6 +652,217 @@ pub const LOADING_TIPS: &[(&str, &str)] = &[
     ),
 ];
 
+/// One playable overworld, town, boss arena, or multi-floor dungeon hydrated from `QUICK_ZONES`
+/// and all 187 `MEDIA/DUNGEONS/*.DAT` definitions.
+#[derive(Clone, Debug)]
+pub struct DungeonAtlasEntry {
+    pub name_en: String,
+    pub name_zh: String,
+    pub act: u8, // 1..=4 for Acts 1-4, 5 for Endgame / Mapworks / Phase Beast
+    pub min_level: u32,
+    pub max_level: u32,
+    pub layout_path: String,
+    pub floors: Vec<String>,
+    pub is_town: bool,
+    pub is_boss: bool,
+}
+
+fn resolve_dungeon_floor_path(vfs: &Vfs, raw: &str) -> Option<String> {
+    let norm = normalize_path(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    if norm.ends_with(".layout") && vfs.exists(&norm) {
+        return Some(norm);
+    }
+    if (norm.ends_with(".template") || norm.ends_with(".levelset") || norm.ends_with(".ruleset"))
+        && vfs.exists(&norm)
+    {
+        let is_handcrafted = [
+            "town",
+            "city",
+            "enclave",
+            "zeryphesh",
+            "pass1",
+            "pass2",
+            "pass3",
+        ]
+        .iter()
+        .any(|k| norm.contains(k));
+        if !is_handcrafted {
+            return Some(norm);
+        }
+        if let Some((parent, _)) = norm.rsplit_once('/') {
+            let prefix = format!("{parent}/");
+            let mut cands: Vec<String> = vfs
+                .filter_suffixes(&[".layout"])
+                .into_iter()
+                .filter(|p| {
+                    p.starts_with(&prefix)
+                        && !p.contains("environment")
+                        && !p.contains("env.layout")
+                })
+                .collect();
+            cands.sort();
+            if let Some(hit) = cands
+                .iter()
+                .find(|p| p.contains("_lm_a") || p.contains("single_room"))
+                .or_else(|| cands.first())
+            {
+                return Some(hit.clone());
+            }
+        }
+        return Some(norm);
+    }
+    None
+}
+
+/// Build the complete Act 1–4 + Endgame World & Dungeon Atlas by combining curated `QUICK_ZONES`
+/// with all 187 `MEDIA/DUNGEONS/*.DAT` files verified against `Vfs`.
+pub fn build_dungeon_atlas(
+    vfs: &Vfs,
+    item_db: &mut openrunic_formats::rpg_data::ItemDatabase,
+) -> Vec<DungeonAtlasEntry> {
+    let mut out: Vec<DungeonAtlasEntry> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    // 1. Seed curated Act 1–4 & Endgame zones with authentic zh-CN localization.
+    for &(en, zh_n, path) in QUICK_ZONES {
+        if !vfs.exists(path) {
+            continue;
+        }
+        let norm = normalize_path(path);
+        seen_paths.insert(norm.clone());
+        let is_endgame = en.starts_with("Endgame");
+        let act = if is_endgame { 5 } else { act_for_zone(&norm) };
+        let rec_lv = zone_recommended_level(&norm, 0);
+        let is_boss = en.contains("Boss")
+            || en.contains("Grell")
+            || en.contains("Artificer")
+            || en.contains("Netherlord")
+            || en.contains("Djinni")
+            || en.contains("Tarroch");
+        out.push(DungeonAtlasEntry {
+            name_en: en.to_string(),
+            name_zh: zh_n.to_string(),
+            act,
+            min_level: rec_lv,
+            max_level: rec_lv + 3,
+            layout_path: norm.clone(),
+            floors: vec![norm],
+            is_town: zone_is_town(path),
+            is_boss,
+        });
+    }
+
+    // 2. Hydrate all 187 `MEDIA/DUNGEONS/*.DAT` entries (resolving multi-floor chains!).
+    let all_dungeons = item_db.load_all_dungeons(vfs);
+    for dd in all_dungeons {
+        let id_lc = dd.id.to_ascii_lowercase();
+        if id_lc.contains("mainmenu")
+            || id_lc.contains("test")
+            || id_lc.contains("cinematic")
+            || id_lc.contains("cutscene")
+            || id_lc.contains("debug")
+        {
+            continue;
+        }
+        let mut resolved_floors: Vec<String> = Vec::new();
+        for f in &dd.floors {
+            if let Some(rp) = resolve_dungeon_floor_path(vfs, f) {
+                if !resolved_floors.contains(&rp) {
+                    resolved_floors.push(rp);
+                }
+            }
+        }
+        if resolved_floors.is_empty() {
+            if let Some(ref rs) = dd.ruleset {
+                if let Some(rp) = resolve_dungeon_floor_path(vfs, rs) {
+                    resolved_floors.push(rp);
+                }
+            }
+        }
+        let Some(primary) = resolved_floors.first().cloned() else {
+            continue;
+        };
+
+        // If this DAT matches an existing curated entry, enrich it with multi-floor links!
+        if let Some(existing) = out.iter_mut().find(|e| e.layout_path == primary) {
+            if resolved_floors.len() > existing.floors.len() {
+                existing.floors = resolved_floors;
+            }
+            if dd.min_level > 1 && existing.min_level <= 1 {
+                existing.min_level = dd.min_level;
+                existing.max_level = dd.max_level.max(dd.min_level + 2);
+            }
+            continue;
+        }
+        if !seen_paths.insert(primary.clone()) {
+            continue;
+        }
+        let act = if primary.contains("maproom")
+            || primary.contains("phase_beast")
+            || primary.contains("phasebeast")
+            || primary.contains("tarroch")
+            || id_lc.contains("maproom")
+            || id_lc.contains("phase")
+        {
+            5
+        } else if dd.town_dungeon.contains("ACT4") || id_lc.starts_with("a4") {
+            4
+        } else if dd.town_dungeon.contains("ACT3") || id_lc.starts_with("a3") {
+            3
+        } else if dd.town_dungeon.contains("ACT2") || id_lc.starts_with("a2") {
+            2
+        } else if dd.town_dungeon.contains("ACT1") || id_lc.starts_with("a1") {
+            1
+        } else {
+            act_for_zone(&primary)
+        };
+        let is_boss = dd.dungeon_type.contains("BOSS")
+            || primary.contains("boss")
+            || id_lc.contains("boss")
+            || id_lc.contains("lair");
+        let display_en = if dd.display_name.is_empty() {
+            zone_display_name(&primary, false)
+        } else {
+            dd.display_name.clone()
+        };
+        let act_prefix_en = match act {
+            1 => "Act 1",
+            2 => "Act 2",
+            3 => "Act 3",
+            4 => "Act 4",
+            _ => "Endgame",
+        };
+        let act_prefix_zh = match act {
+            1 => "第一章",
+            2 => "第二章",
+            3 => "第三章",
+            4 => "第四章",
+            _ => "终局",
+        };
+        let name_en = format!("{act_prefix_en} · {display_en}");
+        let name_zh = format!("{act_prefix_zh} · {display_en}");
+        out.push(DungeonAtlasEntry {
+            name_en,
+            name_zh,
+            act,
+            min_level: dd.min_level.max(zone_recommended_level(&primary, 0)),
+            max_level: dd
+                .max_level
+                .max(dd.min_level + 2)
+                .max(zone_recommended_level(&primary, 0) + 2),
+            layout_path: primary,
+            floors: resolved_floors,
+            is_town: zone_is_town(&dd.dungeon_type),
+            is_boss,
+        });
+    }
+
+    out
+}
+
 /// Complete Act 1–4 + Endgame waypoint destinations for fast travel.
 pub const QUICK_ZONES: &[(&str, &str, &str)] = &[
     // ── Act 1: Vilderan ────────────────────────────────────────────────────
@@ -3238,6 +3449,7 @@ fn populate_zone_encounters(
         let has_chest = world.scene.interactables.iter().any(|it| {
             !it.action.eq_ignore_ascii_case("LeaveArea")
                 && !it.action.eq_ignore_ascii_case("PhasePortal")
+                && !it.action.eq_ignore_ascii_case("PullLever")
         });
         if !has_chest {
             let cp = origin + Vec3::new(3.2, 0.0, 2.0);
@@ -3254,6 +3466,115 @@ fn populate_zone_encounters(
                     target: String::new(),
                     used: false,
                 });
+        }
+        // Dungeon Logic VM: Lever-operated locked gate in regular dungeons!
+        if is_dungeon && !is_boss_room && world.logic.doors.is_empty() {
+            let lever_id = 0x1E7E_0001u64;
+            let door_id = 0xD00D_0010u64;
+            let lp_pos = origin + Vec3::new(-3.2, 0.0, 3.0);
+            let lgy = world
+                .collision
+                .sample_ground_y_near(lp_pos.x, lp_pos.z, origin.y);
+            let dp_pos = origin + Vec3::new(0.0, 0.0, 6.2);
+            let dgy = world
+                .collision
+                .sample_ground_y_near(dp_pos.x, dp_pos.z, origin.y);
+            world.collision.add_dynamic_aabb(
+                door_id,
+                dp_pos.x - 1.1,
+                dp_pos.x + 1.1,
+                dp_pos.z - 0.5,
+                dp_pos.z + 0.5,
+            );
+            world.logic.doors.push(openrunic_world::LockedDoor {
+                id: door_id,
+                label: "Dungeon Vault Gate".into(),
+                pos: Vec3::new(dp_pos.x, dgy, dp_pos.z),
+                collider_id: door_id,
+                locked: true,
+                lever_id: Some(lever_id),
+                unlock_on_wave_clear: false,
+            });
+            world
+                .scene
+                .interactables
+                .push(openrunic_world::scene::Interactable {
+                    id: lever_id,
+                    position: Vec3::new(lp_pos.x, lgy, lp_pos.z),
+                    radius: 2.5,
+                    label: "Dungeon Gate Lever".into(),
+                    action: "PullLever".into(),
+                    target: String::new(),
+                    used: false,
+                });
+        }
+        // Phase Beast challenge rooms: 2-wave WaveRoom arena + 45s timed survival trial!
+        if (lp.contains("phasebeast") || lp.contains("phase_beast"))
+            && world.logic.wave_rooms.is_empty()
+        {
+            world.logic.wave_rooms.push(openrunic_world::WaveRoom {
+                id: 0x9A5E_1001,
+                name: "Phase Beast Arena".into(),
+                center: origin,
+                radius: 8.5,
+                waves_total: 2,
+                waves_spawned: 0,
+                active: false,
+                cleared: false,
+                door_ids: Vec::new(),
+            });
+            world.logic.survival = Some(openrunic_world::SurvivalObjective {
+                id: 0x9A5E_2001,
+                label_en: "Phase Beast Survival Trial".into(),
+                label_zh: "相位兽秘境生存试炼".into(),
+                total_secs: 45.0,
+                remaining_secs: 45.0,
+                active: true,
+                completed: false,
+            });
+        }
+    }
+}
+
+/// If the loaded world is Floor 1 of a multi-floor dungeon in `atlas`, spawn a glowing
+/// `"Descend to Floor 2"` portal leading directly into the next floor!
+pub fn attach_multifloor_portal(world: &mut GameWorld, atlas: &[DungeonAtlasEntry]) {
+    let cur = normalize_path(&world.scene.source_path);
+    for entry in atlas {
+        if entry.floors.len() >= 2 {
+            if let Some(pos) = entry.floors.iter().position(|f| f == &cur) {
+                if let Some(next_floor) = entry.floors.get(pos + 1) {
+                    if world
+                        .scene
+                        .interactables
+                        .iter()
+                        .any(|it| normalize_path(&it.target) == *next_floor)
+                    {
+                        return;
+                    }
+                    let origin = world
+                        .player()
+                        .map(|p| p.transform.position)
+                        .unwrap_or(Vec3::ZERO);
+                    let ppos = origin + Vec3::new(4.2, 0.0, -3.6);
+                    let gy = world
+                        .collision
+                        .sample_ground_y_near(ppos.x, ppos.z, origin.y);
+                    world
+                        .scene
+                        .interactables
+                        .push(openrunic_world::scene::Interactable {
+                            id: 0xF100_0000 + (pos as u64 + 2),
+                            position: Vec3::new(ppos.x, gy, ppos.z),
+                            radius: 2.8,
+                            label: format!("Descend: Floor {}", pos + 2),
+                            action: "LeaveArea".into(),
+                            target: next_floor.clone(),
+                            used: false,
+                        });
+                    return;
+                }
+            }
         }
     }
 }
@@ -3636,6 +3957,44 @@ pub fn hydrate_world_quests(vfs: &Vfs, world: &mut GameWorld) {
                     .hydrate_from_dat(qid, &qd.title, dlg, qd.reward_xp, qd.reward_gold);
             }
         }
+    }
+}
+
+/// Hydrate playable dynamic sidequests from all 184 `MEDIA/QUESTS/*.DAT` files in `DATA.PAK`.
+pub fn hydrate_all_dat_quests(
+    vfs: &Vfs,
+    item_db: &mut openrunic_formats::rpg_data::ItemDatabase,
+    world: &mut GameWorld,
+) {
+    if !world.quests.dat_sidequests.is_empty() {
+        return;
+    }
+    let all_q = item_db.load_all_quests(vfs);
+    for qd in all_q {
+        if qd.id.is_empty()
+            || qd.title.trim().is_empty()
+            || qd.is_main
+            || qd.id.contains("test")
+            || qd.id.contains("debug")
+            || qd.id.contains("tutorial")
+        {
+            continue;
+        }
+        let hint = if !qd.objective_hint.is_empty() {
+            qd.objective_hint.as_str()
+        } else if !qd.summary.is_empty() {
+            qd.summary.as_str()
+        } else {
+            qd.title.as_str()
+        };
+        world.quests.register_dat_sidequest(
+            &qd.id,
+            &qd.title,
+            qd.act_hint,
+            qd.reward_xp,
+            qd.reward_gold,
+            hint,
+        );
     }
 }
 
@@ -4810,7 +5169,7 @@ pub fn roll_caught_fish(
                 }
                 (h % 12) as u8
             };
-            let is_perm = fdef.permanent || (!fdef.is_return_fish && (seed % 7 == 0));
+            let is_perm = fdef.permanent || (!fdef.is_return_fish && seed.is_multiple_of(7));
             item.kind = openrunic_world::ItemKind::Fish {
                 form_id,
                 permanent: is_perm
@@ -5124,5 +5483,48 @@ mod tests {
         scale_existing_zone_monsters(&mut world2, hp_s, dmg_s);
         let lm_after = world2.entities.iter().find(|e| e.id == lmid).unwrap();
         assert!(lm_after.max_hp > 300.0 && lm_after.damage > 45.0);
+    }
+
+    #[test]
+    #[ignore = "requires OPENRUNIC_DATA pointing at a local Torchlight II install"]
+    fn q1_q3_pak_hydration_sets_fish_dungeons_and_quests() {
+        let Some(root) = std::env::var_os("OPENRUNIC_DATA") else {
+            return;
+        };
+        let vfs = Vfs::open_game_dir(std::path::Path::new(&root)).unwrap();
+        let mut db = openrunic_formats::rpg_data::ItemDatabase::index(&vfs);
+        let mut world = GameWorld::new();
+        hydrate_world_sets(&vfs, &mut db, &mut world);
+        eprintln!(
+            "[q1-q3-test] sets={} fish_files={} dungeon_files={} quest_files={}",
+            world.sets.sets.len(),
+            db.fish_items.len(),
+            db.dungeons.len(),
+            db.quests.len()
+        );
+        assert!(
+            world.sets.sets.len() >= 80,
+            "expected >= 80 hydrated item sets, got {}",
+            world.sets.sets.len()
+        );
+        assert!(
+            db.fish_items.len() >= 40,
+            "expected >= 40 fish .DAT entries, got {}",
+            db.fish_items.len()
+        );
+        let atlas = build_dungeon_atlas(&vfs, &mut db);
+        eprintln!("[q1-q3-test] playable atlas entries={}", atlas.len());
+        assert!(
+            atlas.len() >= 45,
+            "expected >= 45 playable World Atlas dungeons/overworlds, got {}",
+            atlas.len()
+        );
+        hydrate_all_dat_quests(&vfs, &mut db, &mut world);
+        let side_n = world.quests.available_sidequests(0).len();
+        eprintln!("[q1-q3-test] playable sidequests={side_n}");
+        assert!(
+            side_n >= 50,
+            "expected >= 50 playable sidequests (30 curated + DAT-hydrated), got {side_n}"
+        );
     }
 }

@@ -43,8 +43,8 @@ pub use items::{
     FISH_RETURN_FORM_ID, MAX_BAG_SLOTS,
 };
 pub use logic::{
-    Affix, DestructibleProp, LogicGroup, LogicOp, LogicRuntime, LogicWire, SkillEvent, Timeline,
-    TriggerBox, WorldTrap,
+    Affix, DestructibleProp, LockedDoor, LogicGroup, LogicOp, LogicRuntime, LogicWire, SkillEvent,
+    SurvivalObjective, Timeline, TriggerBox, WaveRoom, WorldTrap,
 };
 pub use particles::{Particle, ParticleEmitter, ParticleSystem};
 pub use quest::{QuestLog, QuestObjective, QuestState, TutorialTip};

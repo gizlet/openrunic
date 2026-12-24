@@ -1212,6 +1212,7 @@ enum DialogAction {
     Gamble,
     Transmute,
     GemDissolver,
+    QuestBoard,
     Respec,
     Mapworks,
     Stash,
@@ -1382,6 +1383,7 @@ fn build_dialog_options(speaker: &str, in_town: bool, zh: bool) -> Vec<(DialogAc
     let is_gambler = lc.contains("gambler") || lc.contains("basko");
     let is_transmuter = lc.contains("transmut") || lc.contains("stoker");
     let is_dissolver = lc.contains("jurick") || lc.contains("dissolv");
+    let is_bounty = lc.contains("bounty") || lc.contains("vale") || lc.contains("regent");
     let is_respec = lc.contains("respec") || lc.contains("mystic");
     let is_mapworks = lc.contains("mapworks") || lc.contains("cartographer");
     let is_ench = lc.contains("enchanter") || lc.contains("borris") || lc.contains("alchemist");
@@ -1397,6 +1399,16 @@ fn build_dialog_options(speaker: &str, in_town: bool, zh: bool) -> Vec<(DialogAc
                 "地图工坊与多周目 (NG+)"
             } else {
                 "Mapworks & New Game+"
+            }
+            .into(),
+        ));
+    } else if is_bounty {
+        opts.push((
+            DialogAction::QuestBoard,
+            if zh {
+                "支线与悬赏任务板"
+            } else {
+                "Sidequest & Bounty Board"
             }
             .into(),
         ));
@@ -1509,6 +1521,7 @@ enum AppScreen {
         from_pause: bool,
     },
     ZoneSelect {
+        tab: usize,
         cursor: usize,
         from_pause: bool,
     },
@@ -1550,6 +1563,10 @@ enum AppScreen {
         tab: usize,
         cursor: usize,
     },
+    QuestBoard {
+        tab: usize,
+        cursor: usize,
+    },
     Respec {
         cursor: usize,
     },
@@ -1588,6 +1605,7 @@ impl AppScreen {
             Self::Gamble { .. } => "gamble",
             Self::Transmute { .. } => "transmute",
             Self::GemDissolver { .. } => "gemdissolver",
+            Self::QuestBoard { .. } => "questboard",
             Self::Respec { .. } => "respec",
             Self::Mapworks { .. } => "mapworks",
             Self::SharedStash { .. } => "stash",
@@ -1865,7 +1883,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             cursor: 0,
             from_pause: false,
         },
-        Some("zones" | "zone") => AppScreen::ZoneSelect {
+        Some("zones" | "zone" | "atlas") => AppScreen::ZoneSelect {
+            tab: 0,
             cursor: 0,
             from_pause: false,
         },
@@ -1902,6 +1921,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         Some("gemdissolver" | "jurick" | "dissolver") => {
             AppScreen::GemDissolver { tab: 0, cursor: 0 }
         }
+        Some("questboard" | "quests" | "bounty") => AppScreen::QuestBoard { tab: 0, cursor: 0 },
         Some("respec") => AppScreen::Respec { cursor: 0 },
         Some("mapworks") => AppScreen::Mapworks { cursor: 0 },
         Some("stash") => AppScreen::SharedStash { tab: 0, cursor: 0 },
@@ -1956,6 +1976,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     };
     if let (Some(v), Some(db)) = (vfs.as_ref(), item_db.as_mut()) {
         loader::hydrate_world_sets(v, db, &mut world);
+        loader::hydrate_all_dat_quests(v, db, &mut world);
         loader::recompute_world_stats(&mut world);
     }
     localize_world_profile(&mut world, &strings);
@@ -2089,14 +2110,31 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     );
 
     let mut input_host = InputHost::new();
-    let available_zones: Vec<(&'static str, &'static str, &'static str)> = match &vfs {
-        Some(v) => loader::QUICK_ZONES
+    let dungeon_atlas: Vec<loader::DungeonAtlasEntry> = match (&vfs, &mut item_db) {
+        (Some(v), Some(db)) => loader::build_dungeon_atlas(v, db),
+        (Some(v), None) => loader::QUICK_ZONES
             .iter()
             .copied()
             .filter(|(_, _, p)| v.exists(p))
+            .map(|(en, zn, p)| loader::DungeonAtlasEntry {
+                name_en: en.to_string(),
+                name_zh: zn.to_string(),
+                act: if en.starts_with("Endgame") {
+                    5
+                } else {
+                    loader::act_for_zone(p)
+                },
+                min_level: loader::zone_recommended_level(p, 0),
+                max_level: loader::zone_recommended_level(p, 0) + 3,
+                layout_path: p.to_string(),
+                floors: vec![p.to_string()],
+                is_town: loader::zone_is_town(p),
+                is_boss: en.contains("Boss"),
+            })
             .collect(),
-        None => Vec::new(),
+        _ => Vec::new(),
     };
+    loader::attach_multifloor_portal(&mut world, &dungeon_atlas);
 
     let mut toast: Option<(String, f32)> = None;
     let mut prev_stick_dir: (i8, i8) = (0, 0);
@@ -2616,7 +2654,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 },
             ));
         }
-        if !available_zones.is_empty() {
+        if !dungeon_atlas.is_empty() {
             pause_actions.push((
                 PauseAction::Mapworks,
                 if zh {
@@ -3161,18 +3199,31 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     });
                 }
             }
-            AppScreen::ZoneSelect { cursor, from_pause } => {
-                let n = available_zones.len();
-                if n == 0 {
-                    next_screen = Some(if *from_pause {
-                        AppScreen::Paused {
-                            cursor: 0,
-                            show_controls: false,
-                        }
-                    } else {
-                        AppScreen::MainMenu { cursor: 0 }
-                    });
-                } else {
+            AppScreen::ZoneSelect {
+                tab,
+                cursor,
+                from_pause,
+            } => {
+                if nav.tab_l || nav.left {
+                    *tab = (*tab + 4) % 5;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.tab_r || nav.right {
+                    *tab = (*tab + 1) % 5;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                let target_act = (*tab + 1) as u8;
+                let filtered: Vec<&loader::DungeonAtlasEntry> = dungeon_atlas
+                    .iter()
+                    .filter(|e| e.act == target_act)
+                    .collect();
+                let n = filtered.len();
+                if n > 0 {
+                    if *cursor >= n {
+                        *cursor = n - 1;
+                    }
                     if nav.up {
                         *cursor = (*cursor + n - 1) % n;
                         play_click(&mut audio, vfs.as_ref());
@@ -3183,11 +3234,15 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                     if nav.confirm {
                         play_click(&mut audio, vfs.as_ref());
-                        let (_, _, zpath) = available_zones[*cursor];
-                        let lp = zpath.to_string();
+                        let entry = filtered[*cursor];
+                        let lp = entry.layout_path.clone();
                         tip_counter += 1;
                         next_screen = Some(AppScreen::Loading {
-                            zone_title: loader::zone_display_name(&lp, zh),
+                            zone_title: if zh {
+                                entry.name_zh.clone()
+                            } else {
+                                entry.name_en.clone()
+                            },
                             art_idx: loading_art_for(&lp),
                             bgm: Some(default_bgm_for_layout(&lp)),
                             layout: lp,
@@ -3197,17 +3252,18 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             is_new_game: false,
                             frames_shown: 0,
                         });
-                    } else if nav.cancel {
-                        play_click(&mut audio, vfs.as_ref());
-                        next_screen = Some(if *from_pause {
-                            AppScreen::Paused {
-                                cursor: 0,
-                                show_controls: false,
-                            }
-                        } else {
-                            AppScreen::MainMenu { cursor: 0 }
-                        });
                     }
+                }
+                if nav.cancel {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(if *from_pause {
+                        AppScreen::Paused {
+                            cursor: 0,
+                            show_controls: false,
+                        }
+                    } else {
+                        AppScreen::MainMenu { cursor: 0 }
+                    });
                 }
             }
             AppScreen::Paused {
@@ -3386,7 +3442,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 next_screen = Some(AppScreen::Mapworks { cursor: 0 });
                             }
                             PauseAction::Zones => {
+                                let act_tab = loader::act_for_zone(&world.scene.source_path)
+                                    .saturating_sub(1)
+                                    .min(4) as usize;
                                 next_screen = Some(AppScreen::ZoneSelect {
+                                    tab: act_tab,
                                     cursor: 0,
                                     from_pause: true,
                                 });
@@ -3900,6 +3960,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         },
                         DialogAction::Transmute => AppScreen::Transmute { cursor: 0 },
                         DialogAction::GemDissolver => AppScreen::GemDissolver { tab: 0, cursor: 0 },
+                        DialogAction::QuestBoard => AppScreen::QuestBoard { tab: 0, cursor: 0 },
                         DialogAction::Respec => AppScreen::Respec { cursor: 0 },
                         DialogAction::Mapworks => AppScreen::Mapworks { cursor: 0 },
                         DialogAction::Stash => AppScreen::SharedStash { tab: 0, cursor: 0 },
@@ -4867,6 +4928,66 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     next_screen = Some(AppScreen::Playing);
                 }
             }
+            AppScreen::QuestBoard { tab, cursor } => {
+                if nav.tab_l || nav.left {
+                    *tab = (*tab + 2) % 3;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.tab_r || nav.right {
+                    *tab = (*tab + 1) % 3;
+                    *cursor = 0;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                let cur_act = loader::act_for_zone(&world.scene.source_path);
+                let list = match *tab {
+                    0 => world.quests.available_sidequests(cur_act),
+                    1 => world.quests.available_sidequests(0),
+                    _ => world.quests.active.clone(),
+                };
+                if !list.is_empty() {
+                    if *cursor >= list.len() {
+                        *cursor = list.len() - 1;
+                    }
+                    if nav.up {
+                        *cursor = (*cursor + list.len() - 1) % list.len();
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.down {
+                        *cursor = (*cursor + 1) % list.len();
+                        play_click(&mut audio, vfs.as_ref());
+                    }
+                    if nav.confirm && *tab < 2 {
+                        let q = &list[*cursor];
+                        if world.quests.active.len() >= 10 {
+                            toast = Some((
+                                if zh {
+                                    "当前追踪任务已满 (10/10)，请先完成部分任务".into()
+                                } else {
+                                    "Quest log full (10/10) — complete active quests first".into()
+                                },
+                                2.2,
+                            ));
+                        } else if world.quests.accept_sidequest(&q.id) {
+                            need_save = true;
+                            play_click(&mut audio, vfs.as_ref());
+                            let title = if zh { &q.title_zh } else { &q.title_en };
+                            toast = Some((
+                                if zh {
+                                    format!("已接取支线：{title}")
+                                } else {
+                                    format!("Accepted Quest: {title}")
+                                },
+                                2.4,
+                            ));
+                        }
+                    }
+                }
+                if nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
             AppScreen::SharedStash { tab, cursor } => {
                 if nav.tab_l || nav.left {
                     *tab = (*tab + 2) % 3;
@@ -5237,7 +5358,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 }
                 if let (Some(v), Some(db)) = (vfs.as_ref(), item_db.as_mut()) {
                     loader::hydrate_world_sets(v, db, &mut world);
+                    loader::hydrate_all_dat_quests(v, db, &mut world);
                 }
+                loader::attach_multifloor_portal(&mut world, &dungeon_atlas);
                 if let Some(sd) = pending_save {
                     apply_save_to_world(&mut world, &sd, &strings, vfs.as_ref(), pack.as_ref());
                     toast = Some((
@@ -5309,6 +5432,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         advance_quest(&mut world, "visit_pass2", 1, zh, &mut toast);
                     } else if lower.contains("defiledcrypt") {
                         advance_quest(&mut world, "visit_crypt", 1, zh, &mut toast);
+                    } else if lower.contains("frosted") {
+                        advance_quest(&mut world, "visit_frosted", 1, zh, &mut toast);
+                    } else if lower.contains("phasebeast") || lower.contains("phase_beast") {
+                        advance_quest(&mut world, "visit_phase_beast", 1, zh, &mut toast);
+                    } else if lower.contains("tarroch") {
+                        advance_quest(&mut world, "visit_tarroch", 1, zh, &mut toast);
                     } else if lower.contains("pass3") || lower.contains("crow") {
                         advance_quest(&mut world, "visit_pass3", 1, zh, &mut toast);
                     } else if lower.contains("esthshrine") || lower.contains("wellspring") {
@@ -5445,6 +5574,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             | AppScreen::Gamble { .. }
             | AppScreen::Transmute { .. }
             | AppScreen::GemDissolver { .. }
+            | AppScreen::QuestBoard { .. }
             | AppScreen::Respec { .. }
             | AppScreen::Mapworks { .. }
             | AppScreen::SharedStash { .. }
@@ -5659,6 +5789,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 4.5,
                             ));
                         }
+                    }
+                    if tier == MonsterTier::Champion
+                        && advance_quest(&mut world, "slay_champion", 1, zh, &mut toast)
+                    {
+                        quest_autosave = true;
                     }
                     if advance_quest(&mut world, "slay_foes", 1, zh, &mut toast) {
                         quest_autosave = true;
@@ -5920,6 +6055,32 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         && !target.is_empty()
                     {
                         pending_warp = Some(target);
+                    } else if action.eq_ignore_ascii_case("PullLever") {
+                        if let Some(it) = world.scene.interactables.iter_mut().find(|x| x.id == id)
+                        {
+                            it.used = true;
+                        }
+                        let unlocked = world.logic.activate_lever(id);
+                        for (_, cid) in &unlocked {
+                            world.collision.set_dynamic_enabled(*cid, false);
+                        }
+                        if let Some(ppos) = world.player().map(|p| p.transform.position) {
+                            world.particles.spawn_burst(
+                                ppos + Vec3::new(0.0, 1.0, 0.0),
+                                22,
+                                [1.0, 0.84, 0.28, 1.0],
+                                5.0,
+                            );
+                        }
+                        play_click(&mut audio, vfs.as_ref());
+                        toast = Some((
+                            if zh {
+                                "机关已拉动！地牢密室大门已开启！".into()
+                            } else {
+                                "Lever pulled! Dungeon vault gate unlocked!".into()
+                            },
+                            2.5,
+                        ));
                     } else if action.eq_ignore_ascii_case("Fish") {
                         let seed = world.profile.world_seed
                             ^ loot_seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -5969,6 +6130,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             world.profile.gold += gold_amt;
                             if !world.profile.opened_props.contains(&id) {
                                 world.profile.opened_props.push(id);
+                                if advance_quest(&mut world, "open_chest", 1, zh, &mut toast) {
+                                    quest_autosave = true;
+                                }
                             }
                             let txt = if zh {
                                 format!("+{gold_amt} 金币")
@@ -6202,12 +6366,65 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                 }
             }
+            // Tick Logic VM Wave Rooms (auto-lock gates & spawn waves) and timed Survival trials!
+            if matches!(screen, AppScreen::Playing) {
+                if let Some(ppos) = world.player().map(|p| p.transform.position) {
+                    let living_hostiles = world
+                        .entities
+                        .iter()
+                        .filter(|e| {
+                            e.kind == EntityKind::Monster
+                                && e.faction == Faction::Hostile
+                                && e.is_alive()
+                        })
+                        .count();
+                    let (wave_spawns, door_updates) =
+                        world.logic.step_wave_rooms(ppos, living_hostiles);
+                    for (cid, locked) in door_updates {
+                        world.collision.set_dynamic_enabled(cid, locked);
+                    }
+                    if !wave_spawns.is_empty() {
+                        if let Some(ref v) = vfs {
+                            let prof = world.profile.clone();
+                            for (wpos, cnt) in wave_spawns {
+                                loader::spawn_boss_adds(
+                                    v,
+                                    pack.as_ref(),
+                                    &mut world,
+                                    wpos,
+                                    cnt,
+                                    &prof,
+                                );
+                            }
+                        }
+                        toast = Some((
+                            if zh {
+                                "竞技场新一波敌人已涌现！".into()
+                            } else {
+                                "Arena Wave incoming!".into()
+                            },
+                            2.2,
+                        ));
+                    }
+                    if world.logic.step_survival(dt) {
+                        let bonus_xp = 350 + world.profile.level * 45;
+                        let bonus_gold = 400 + world.profile.level * 50;
+                        world.profile.gold += bonus_gold;
+                        apply_xp_and_level_up(&mut world, bonus_xp, zh);
+                        toast = Some((
+                            if zh {
+                                format!("生存试炼完成！奖励 +{bonus_xp} XP · +{bonus_gold}G")
+                            } else {
+                                format!("Survival Trial Complete! +{bonus_xp} XP · +{bonus_gold}G")
+                            },
+                            3.2,
+                        ));
+                    }
+                }
+            }
+
             let menu_refs: Vec<&str> = menu_actions.iter().map(|(_, s)| s.as_str()).collect();
             let pause_refs: Vec<&str> = pause_actions.iter().map(|(_, s)| s.as_str()).collect();
-            let zone_refs: Vec<&str> = available_zones
-                .iter()
-                .map(|(en, zh_n, _)| if zh { *zh_n } else { *en })
-                .collect();
             let class_cards: Vec<ClassCard<'_>> = loader::HERO_CLASSES
                 .iter()
                 .map(|c| ClassCard {
@@ -6321,6 +6538,122 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 delta: it.compare_against_equipped(&world.inventory, zh),
                             });
                         }
+                    }
+                }
+                AppScreen::ZoneSelect { tab, .. } => {
+                    let target_act = (*tab + 1) as u8;
+                    for entry in dungeon_atlas.iter().filter(|e| e.act == target_act) {
+                        let floor_tag = if entry.floors.len() >= 2 {
+                            format!("{}F", entry.floors.len())
+                        } else if entry.is_boss {
+                            "BOSS".into()
+                        } else if entry.is_town {
+                            if zh { "主城" } else { "TOWN" }.into()
+                        } else {
+                            format!("Lv.{}", entry.min_level)
+                        };
+                        let col = if entry.is_boss {
+                            [1.0, 0.56, 0.24, 1.0]
+                        } else if entry.is_town {
+                            [0.44, 0.96, 0.62, 1.0]
+                        } else {
+                            [0.72, 0.88, 1.0, 1.0]
+                        };
+                        service_entries.push(ServiceEntry {
+                            name: if zh {
+                                entry.name_zh.clone()
+                            } else {
+                                entry.name_en.clone()
+                            },
+                            sub: format!(
+                                "Lv.{}-{} · {}",
+                                entry.min_level,
+                                entry.max_level,
+                                if entry.floors.len() >= 2 {
+                                    if zh {
+                                        format!("{} 层地牢", entry.floors.len())
+                                    } else {
+                                        format!("{}-Floor Dungeon", entry.floors.len())
+                                    }
+                                } else if entry.is_boss {
+                                    if zh {
+                                        "首领决战区域"
+                                    } else {
+                                        "Boss Encounter"
+                                    }
+                                    .to_string()
+                                } else if entry.is_town {
+                                    if zh {
+                                        "安全城镇枢纽"
+                                    } else {
+                                        "Safe Town Hub"
+                                    }
+                                    .to_string()
+                                } else if zh {
+                                    "野外 / 随机地牢".to_string()
+                                } else {
+                                    "Overworld / Dungeon".to_string()
+                                }
+                            ),
+                            price_label: floor_tag,
+                            color: col,
+                            icon: "map".into(),
+                            is_gem: false,
+                            delta: None,
+                        });
+                    }
+                }
+                AppScreen::QuestBoard { tab, .. } => {
+                    let cur_act = loader::act_for_zone(&world.scene.source_path);
+                    let list = match *tab {
+                        0 => world.quests.available_sidequests(cur_act),
+                        1 => world.quests.available_sidequests(0),
+                        _ => world.quests.active.clone(),
+                    };
+                    for q in list {
+                        let obj_str = q
+                            .objectives
+                            .first()
+                            .map(|o| {
+                                format!(
+                                    "{} ({}/{})",
+                                    if zh { &o.label_zh } else { &o.label_en },
+                                    o.current,
+                                    o.target
+                                )
+                            })
+                            .unwrap_or_default();
+                        service_entries.push(ServiceEntry {
+                            name: format!(
+                                "[A{}] {}",
+                                q.act.max(1),
+                                if zh { &q.title_zh } else { &q.title_en }
+                            ),
+                            sub: format!("{} · +{}XP", obj_str, q.reward_xp),
+                            price_label: format!("+{}G", q.reward_gold),
+                            color: if *tab == 2 {
+                                [0.46, 0.96, 0.62, 1.0]
+                            } else {
+                                [1.0, 0.84, 0.36, 1.0]
+                            },
+                            icon: "quest".into(),
+                            is_gem: false,
+                            delta: Some((
+                                if *tab == 2 {
+                                    if zh {
+                                        "进行中"
+                                    } else {
+                                        "ACTIVE"
+                                    }
+                                } else if zh {
+                                    "可接取"
+                                } else {
+                                    "ACCEPT"
+                                }
+                                .into(),
+                                true,
+                            )),
+                        });
                     }
                 }
                 AppScreen::Enchant { tab, .. } => {
@@ -6855,6 +7188,16 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             } else {
                 ["Salvage Gems", "Destroy Gems"]
             };
+            let atlas_tabs = if zh {
+                ["第一章", "第二章", "第三章", "第四章", "终局"]
+            } else {
+                ["Act 1", "Act 2", "Act 3", "Act 4", "Endgame"]
+            };
+            let quest_tabs = if zh {
+                ["本章支线", "全部支线", "进行中"]
+            } else {
+                ["This Act", "All Quests", "Active"]
+            };
             let stash_tabs = if zh {
                 ["储物箱 1", "储物箱 2", "行囊"]
             } else {
@@ -6948,9 +7291,28 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     render_scale_pct: (active_render_scale * 100.0).round() as u32,
                     show_telemetry: settings.show_telemetry,
                 },
-                AppScreen::ZoneSelect { cursor, .. } => UiScreen::ZoneSelect {
+                AppScreen::ZoneSelect { tab, cursor, .. } => UiScreen::ServiceList {
+                    title: if zh {
+                        "世界与地牢图鉴 · 187座遗迹"
+                    } else {
+                        "WORLD & DUNGEON ATLAS"
+                    },
+                    tabs: &atlas_tabs,
+                    tab: *tab,
                     cursor: *cursor,
-                    zones: &zone_refs,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: if zh {
+                        "该章节暂无可用区域"
+                    } else {
+                        "No zones in this Act"
+                    },
+                    hint: if zh {
+                        "[上下] 选区域  [L1/R1] 切换章节  [A] 立即传送  [B] 返回"
+                    } else {
+                        "[Up/Dn] Zone  [L1/R1] Act Tab  [A] Travel  [B] Back"
+                    },
                 },
                 AppScreen::Playing => UiScreen::Playing,
                 AppScreen::Paused {
@@ -7047,6 +7409,29 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         "[上下] 选装备  [L1/R1] 取宝/清孔  [A] 执行拆解  [B] 关闭"
                     } else {
                         "[Up/Dn] Item  [L1/R1] Mode  [A] Dissolve  [B] Close"
+                    },
+                },
+                AppScreen::QuestBoard { tab, cursor } => UiScreen::ServiceList {
+                    title: if zh {
+                        "城镇悬赏与支线任务板"
+                    } else {
+                        "SIDEQUEST & BOUNTY BOARD"
+                    },
+                    tabs: &quest_tabs,
+                    tab: *tab,
+                    cursor: *cursor,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: if zh {
+                        "暂无可接取或进行中的支线任务"
+                    } else {
+                        "No sidequests available in this tab"
+                    },
+                    hint: if zh {
+                        "[上下] 选任务  [L1/R1] 章节/全部/进行中  [A] 接取  [B] 关闭"
+                    } else {
+                        "[Up/Dn] Quest  [L1/R1] Filter  [A] Accept  [B] Close"
                     },
                 },
                 AppScreen::Gamble { cursor, .. } => UiScreen::ServiceList {

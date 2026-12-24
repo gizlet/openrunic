@@ -1457,7 +1457,7 @@ fn execute_boss_skill(
 
     match profile {
         crate::BossProfile::Generic | crate::BossProfile::GeneralGrell => {
-            if step % 2 == 0 {
+            if step.is_multiple_of(2) {
                 callouts.push((origin, "SMASH!", [1.0, 0.36, 0.16, 1.0]));
                 telegraphs.push(AoETelegraph {
                     owner: e.id,
@@ -1535,7 +1535,7 @@ fn execute_boss_skill(
             e.ai_skill_cooldown = base_cd;
         }
         crate::BossProfile::WellspringGuardian | crate::BossProfile::ManaGuardian => {
-            if step % 2 == 0 {
+            if step.is_multiple_of(2) {
                 callouts.push((origin, "ARCANE SURGE!", [0.38, 0.88, 1.0, 1.0]));
                 let count = if phase >= 1 { 5 } else { 3 };
                 for i in 0..count {
@@ -1614,7 +1614,7 @@ fn execute_boss_skill(
             e.ai_skill_cooldown = base_cd * 0.95;
         }
         crate::BossProfile::SiegeArtificer | crate::BossProfile::ClockworkGolem => {
-            if step % 2 == 0 {
+            if step.is_multiple_of(2) {
                 callouts.push((origin, "MORTAR BARRAGE!", [1.0, 0.46, 0.14, 1.0]));
                 let drops = if phase >= 1 { 3 } else { 2 };
                 for i in 0..drops {
@@ -1660,7 +1660,7 @@ fn execute_boss_skill(
             e.ai_skill_cooldown = base_cd;
         }
         crate::BossProfile::EmberColossus => {
-            if step % 2 == 0 {
+            if step.is_multiple_of(2) {
                 callouts.push((origin, "MAGMA FISSURE!", [1.0, 0.32, 0.10, 1.0]));
                 let rings = if phase >= 1 { 8 } else { 6 };
                 for i in 0..rings {
@@ -1820,7 +1820,7 @@ fn execute_boss_skill(
             e.ai_skill_cooldown = base_cd * 0.90;
         }
         crate::BossProfile::Tarroch | crate::BossProfile::WraithKing => {
-            if step % 2 == 0 {
+            if step.is_multiple_of(2) {
                 callouts.push((origin, "SOUL REAP!", [0.46, 0.94, 0.78, 1.0]));
                 telegraphs.push(AoETelegraph {
                     owner: e.id,
