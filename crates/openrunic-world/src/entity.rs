@@ -233,7 +233,9 @@ impl AnimController {
             .unwrap_or_else(|| skel.bind_pose());
         if let Some((ref pname, ptime, ploop)) = self.prev {
             if self.blend_duration > 1e-4 {
-                let alpha = (self.blend_elapsed / self.blend_duration).clamp(0.0, 1.0);
+                let raw = (self.blend_elapsed / self.blend_duration).clamp(0.0, 1.0);
+                // Cubic Hermite smoothstep for fluid easing between Idle/Run/Attack/Hit poses.
+                let alpha = raw * raw * (3.0 - 2.0 * raw);
                 if let Some(pi) = skel.find_animation(pname) {
                     let prev_pose = skel.sample_animation(pi, ptime, ploop);
                     return blend_poses(&prev_pose, &cur_pose, alpha);

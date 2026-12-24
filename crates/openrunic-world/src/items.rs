@@ -1408,7 +1408,7 @@ pub fn roll_loot_item(
     let identified = rarity <= Rarity::Magic;
 
     // Rare/Unique equipment can roll authentic Torchlight II Set affiliation!
-    let set_id = if rarity >= Rarity::Rare && (r0 >> 20) % 3 == 0 {
+    let set_id = if rarity >= Rarity::Rare && (r0 >> 20).is_multiple_of(3) {
         let pool = [
             "estherian_valor",
             "desert_nomad",
@@ -1446,7 +1446,7 @@ pub fn roll_loot_item(
 /// Roll a fish caught at a Fishing Hole (normal, giant, or permanent transformation fish).
 pub fn roll_caught_fish(seed: u64, uid: u64) -> ItemInstance {
     let form_id = (seed % 6) as u8;
-    let permanent = (seed >> 8) % 6 == 0;
+    let permanent = (seed >> 8).is_multiple_of(6);
     let (en, _, _, _, _) = fish_form_info(form_id);
     let prefix = if permanent { "Giant " } else { "" };
     ItemInstance {

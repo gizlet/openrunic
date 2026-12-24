@@ -311,6 +311,7 @@ fn mk(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn psv(
     id: &str,
     dat_key: &str,

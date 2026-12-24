@@ -1741,7 +1741,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         },
         Some("loading") => AppScreen::Loading {
             layout: opening_layout.clone(),
-            bgm: Some(default_bgm_for_layout(&opening_layout).into()),
+            bgm: Some(default_bgm_for_layout(&opening_layout)),
             zone_title: loader::zone_display_name(&opening_layout, zh),
             art_idx: loading_art_for(&opening_layout),
             preserve_player: false,
@@ -2622,7 +2622,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 next_screen = Some(AppScreen::Loading {
                                     zone_title: loader::zone_display_name(&lp, zh),
                                     art_idx: loading_art_for(&lp),
-                                    bgm: Some(default_bgm_for_layout(&lp).into()),
+                                    bgm: Some(default_bgm_for_layout(&lp)),
                                     layout: lp,
                                     preserve_player: false,
                                     pending_profile: Some(Box::new(profile_from_save(&sd))),
@@ -2785,7 +2785,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         next_screen = Some(AppScreen::Loading {
                             zone_title: loader::zone_display_name(&opening_layout, zh),
                             art_idx: loading_art_for(&opening_layout),
-                            bgm: Some(default_bgm_for_layout(&opening_layout).into()),
+                            bgm: Some(default_bgm_for_layout(&opening_layout)),
                             layout: opening_layout.clone(),
                             preserve_player: false,
                             pending_profile: Some(Box::new(prof)),
@@ -2875,7 +2875,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             next_screen = Some(AppScreen::Loading {
                                 zone_title: loader::zone_display_name(&lp, zh),
                                 art_idx: loading_art_for(&lp),
-                                bgm: Some(default_bgm_for_layout(&lp).into()),
+                                bgm: Some(default_bgm_for_layout(&lp)),
                                 layout: lp,
                                 preserve_player: false,
                                 pending_profile: Some(Box::new(profile_from_save(&sd))),
@@ -2914,7 +2914,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     next_screen = Some(AppScreen::Loading {
                         zone_title: loader::zone_display_name(&lp, zh),
                         art_idx: loading_art_for(&lp),
-                        bgm: Some(default_bgm_for_layout(&lp).into()),
+                        bgm: Some(default_bgm_for_layout(&lp)),
                         layout: lp,
                         preserve_player: false,
                         pending_profile: Some(pending_profile.clone()),
@@ -3049,7 +3049,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         next_screen = Some(AppScreen::Loading {
                             zone_title: loader::zone_display_name(&lp, zh),
                             art_idx: loading_art_for(&lp),
-                            bgm: Some(default_bgm_for_layout(&lp).into()),
+                            bgm: Some(default_bgm_for_layout(&lp)),
                             layout: lp,
                             preserve_player: *from_pause,
                             pending_profile: None,
@@ -3484,7 +3484,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         next_screen = Some(AppScreen::Loading {
                             zone_title: loader::zone_display_name(&lp, zh),
                             art_idx: 1,
-                            bgm: Some(default_bgm_for_layout(&lp).into()),
+                            bgm: Some(default_bgm_for_layout(&lp)),
                             layout: lp,
                             preserve_player: true,
                             pending_profile: None,
@@ -5349,7 +5349,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             ^ (world.time.to_bits() as u64);
                         loot_seq = loot_seq.wrapping_add(1);
                         let uid = world.inventory.alloc_uid();
-                        let caught = if seed % 4 == 0 {
+                        let caught = if seed.is_multiple_of(4) {
                             openrunic_world::roll_spell_scroll(seed >> 3, uid)
                         } else {
                             openrunic_world::roll_caught_fish(seed, uid)

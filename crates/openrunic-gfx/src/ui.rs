@@ -2082,6 +2082,40 @@ fn draw_playing_widgets(
             if let Some(co) = art.hud.charge_overlay[ci] {
                 batch.sprite_ref(co, cx0, cy0, cw, ch, WHITE);
             }
+            // P5: Per-class Charge identity readout (Engineer 5 orbs, Embermage Overcharge, Berserker Frenzy).
+            if world.profile.class_id == 0 {
+                let orbs = world.skills.engineer_charge_orbs();
+                for oi in 0..5u8 {
+                    let ox = cx - 22.0 * s + oi as f32 * 11.0 * s;
+                    let oy = cy0 - 5.5 * s;
+                    let col = if oi < orbs {
+                        [1.0, 0.78, 0.22, 0.98]
+                    } else {
+                        [0.22, 0.24, 0.30, 0.80]
+                    };
+                    batch.circle(atlas, ox, oy, 3.2 * s, 8, col);
+                }
+            } else if world.skills.embermage_overcharged() {
+                draw_centered(
+                    batch,
+                    atlas,
+                    cx,
+                    cy0 - 12.0 * s,
+                    ty.micro,
+                    [0.42, 0.92, 1.0, 1.0],
+                    tr(zh, "0 MP OVERCHARGE!", "零蓝过载！"),
+                );
+            } else if world.skills.berserker_frenzied() {
+                draw_centered(
+                    batch,
+                    atlas,
+                    cx,
+                    cy0 - 12.0 * s,
+                    ty.micro,
+                    [1.0, 0.34, 0.24, 1.0],
+                    tr(zh, "100% CRIT FRENZY!", "百暴狂怒！"),
+                );
+            }
             cy0 - 1.0 * s
         } else {
             let ch_y = bar_y - 6.0 * s;
