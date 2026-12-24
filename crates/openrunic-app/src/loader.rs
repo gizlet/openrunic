@@ -2688,7 +2688,7 @@ fn populate_zone_encounters(
     };
 
     // Scale monster level & stats by zone recommendation + difficulty + NG+ cycle.
-    let zone_lvl = zone_recommended_level(lp, 0).max(profile.level);
+    let zone_lvl = zone_recommended_level(lp, profile.ng_plus).max(profile.level);
     let act_hp_scale = 1.0 + (zone_lvl.saturating_sub(1) as f32) * 0.14;
     let act_dmg_scale = 1.0 + (zone_lvl.saturating_sub(1) as f32) * 0.10;
     let (hp_mult, dmg_mult) = profile.difficulty_multipliers();

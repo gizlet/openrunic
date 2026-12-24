@@ -1127,6 +1127,7 @@ enum DialogAction {
     Gamble,
     Transmute,
     Respec,
+    Mapworks,
     Stash,
     Close,
 }
@@ -1294,13 +1295,19 @@ fn build_dialog_options(speaker: &str, in_town: bool, zh: bool) -> Vec<(DialogAc
     let is_gambler = lc.contains("gambler") || lc.contains("basko");
     let is_transmuter = lc.contains("transmut") || lc.contains("stoker");
     let is_respec = lc.contains("respec") || lc.contains("mystic");
+    let is_mapworks = lc.contains("mapworks") || lc.contains("cartographer");
     let is_ench = lc.contains("enchanter") || lc.contains("borris") || lc.contains("alchemist");
     let is_shop = lc.contains("merchant")
         || lc.contains("vendor")
         || lc.contains("quartermaster")
         || lc.contains("trader")
         || lc.contains("smith");
-    if is_gambler {
+    if is_mapworks {
+        opts.push((
+            DialogAction::Mapworks,
+            if zh { "地图工坊与多周目 (NG+)" } else { "Mapworks & New Game+" }.into(),
+        ));
+    } else if is_gambler {
         opts.push((
             DialogAction::Gamble,
             if zh { "神秘赌博" } else { "Gamble" }.into(),
@@ -1438,6 +1445,9 @@ enum AppScreen {
     Respec {
         cursor: usize,
     },
+    Mapworks {
+        cursor: usize,
+    },
     SharedStash {
         tab: usize,
         cursor: usize,
@@ -1470,6 +1480,7 @@ impl AppScreen {
             Self::Gamble { .. } => "gamble",
             Self::Transmute { .. } => "transmute",
             Self::Respec { .. } => "respec",
+            Self::Mapworks { .. } => "mapworks",
             Self::SharedStash { .. } => "stash",
             Self::Death { .. } => "death",
         }
@@ -1503,6 +1514,7 @@ enum PauseAction {
     Skills,
     SwapWeapons,
     PetStance,
+    Mapworks,
     TownPortal,
     SendPet,
     Zones,
@@ -1777,6 +1789,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         },
         Some("transmute") => AppScreen::Transmute { cursor: 0 },
         Some("respec") => AppScreen::Respec { cursor: 0 },
+        Some("mapworks") => AppScreen::Mapworks { cursor: 0 },
         Some("stash") => AppScreen::SharedStash { tab: 0, cursor: 0 },
         Some("death") => AppScreen::Death {
             cursor: 0,
@@ -2471,6 +2484,28 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             ));
         }
         if !available_zones.is_empty() {
+            pause_actions.push((
+                PauseAction::Mapworks,
+                if zh {
+                    format!(
+                        "地图工坊 / 多周目{}",
+                        if world.profile.ng_plus > 0 {
+                            format!(" [{}]", world.profile.ng_plus_label())
+                        } else {
+                            String::new()
+                        }
+                    )
+                } else {
+                    format!(
+                        "Mapworks / NG+{}",
+                        if world.profile.ng_plus > 0 {
+                            format!(" [{}]", world.profile.ng_plus_label())
+                        } else {
+                            String::new()
+                        }
+                    )
+                },
+            ));
             pause_actions.push((
                 PauseAction::Zones,
                 strings.tr("Waypoint Travel", "传送点旅行").to_string(),
@@ -3207,6 +3242,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 }
                                 next_screen = Some(AppScreen::Playing);
                             }
+                            PauseAction::Mapworks => {
+                                next_screen = Some(AppScreen::Mapworks { cursor: 0 });
+                            }
                             PauseAction::Zones => {
                                 next_screen = Some(AppScreen::ZoneSelect {
                                     cursor: 0,
@@ -3606,6 +3644,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         },
                         DialogAction::Transmute => AppScreen::Transmute { cursor: 0 },
                         DialogAction::Respec => AppScreen::Respec { cursor: 0 },
+                        DialogAction::Mapworks => AppScreen::Mapworks { cursor: 0 },
                         DialogAction::Stash => AppScreen::SharedStash { tab: 0, cursor: 0 },
                         DialogAction::Close => AppScreen::Playing,
                     });
@@ -4242,6 +4281,103 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     next_screen = Some(AppScreen::Playing);
                 }
             }
+            AppScreen::Mapworks { cursor } => {
+                let n = loader::MAPWORKS_SCROLLS.len() + 1;
+                if *cursor >= n {
+                    *cursor = 0;
+                }
+                if nav.up {
+                    *cursor = (*cursor + n - 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.down {
+                    *cursor = (*cursor + 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.confirm {
+                    if *cursor < loader::MAPWORKS_SCROLLS.len() {
+                        let (en, cn, tpl, _base_lv) = loader::MAPWORKS_SCROLLS[*cursor];
+                        let cost = 150 + (*cursor as u32) * 50;
+                        if world.profile.gold < cost {
+                            toast = Some((
+                                if zh {
+                                    format!("金币不足（需要 {cost}G）")
+                                } else {
+                                    format!("Need {cost}G to buy map scroll")
+                                },
+                                1.8,
+                            ));
+                        } else if vfs.as_ref().is_some_and(|v| v.exists(tpl)) {
+                            world.profile.gold -= cost;
+                            world.profile.world_seed = world
+                                .profile
+                                .world_seed
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
+                            need_save = true;
+                            play_click(&mut audio, vfs.as_ref());
+                            tip_counter += 1;
+                            let lp = tpl.to_string();
+                            next_screen = Some(AppScreen::Loading {
+                                zone_title: if zh { cn.into() } else { en.into() },
+                                art_idx: loading_art_for(&lp),
+                                bgm: Some(default_bgm_for_layout(&lp)),
+                                layout: lp,
+                                preserve_player: true,
+                                pending_profile: None,
+                                pending_save: None,
+                                is_new_game: false,
+                                frames_shown: 0,
+                            });
+                        }
+                    } else if world.profile.ng_plus >= 5 {
+                        toast = Some((
+                            if zh {
+                                "已达到最高周目 NG+++++！".into()
+                            } else {
+                                "Already at maximum NG+++++ cycle!".into()
+                            },
+                            2.2,
+                        ));
+                    } else {
+                        world.profile.ng_plus = (world.profile.ng_plus + 1).min(5);
+                        world.profile.world_seed = world
+                            .profile
+                            .world_seed
+                            .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                            .wrapping_add(1);
+                        world.profile.opened_props.clear();
+                        world.quests.reset_for_ng_plus();
+                        need_save = true;
+                        let ng_lbl = world.profile.ng_plus_label();
+                        play_click(&mut audio, vfs.as_ref());
+                        toast = Some((
+                            if zh {
+                                format!("开启 {ng_lbl}！保留角色装备与技能，世界全面强化！")
+                            } else {
+                                format!("Entered {ng_lbl}! Hero & gear kept — monsters scaled up!")
+                            },
+                            3.5,
+                        ));
+                        let lp = loader::OPENING_LAYOUT.to_string();
+                        next_screen = Some(AppScreen::Loading {
+                            zone_title: format!("{} [{ng_lbl}]", loader::zone_display_name(&lp, zh)),
+                            art_idx: loading_art_for(&lp),
+                            bgm: Some(default_bgm_for_layout(&lp)),
+                            layout: lp,
+                            preserve_player: true,
+                            pending_profile: None,
+                            pending_save: None,
+                            is_new_game: false,
+                            frames_shown: 0,
+                        });
+                    }
+                }
+                if nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
             AppScreen::SharedStash { tab, cursor } => {
                 if nav.tab_l || nav.tab_r || nav.left || nav.right {
                     *tab = (*tab + 1) % 2;
@@ -4707,13 +4843,37 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         );
                     }
                     let zname = loader::zone_display_name(&layout, zh);
+                    let act_num = loader::act_for_zone(&layout);
+                    let act_banner = if act_num == 2 && lower.contains("act2_town") {
+                        Some(if zh {
+                            "第二幕 · 魔力荒原：抵达泽拉菲什，追寻曼提柯尔与灯神之谜！"
+                        } else {
+                            "Act II · Mana Wastes: Welcome to Zeryphesh — hunt the Manticore & Djinni!"
+                        })
+                    } else if act_num == 3 && lower.contains("act3_town") {
+                        Some(if zh {
+                            "第三幕 · 格伦海姆：集结帝国营地，穿越疫病沼泽与战争熔炉！"
+                        } else {
+                            "Act III · Grunnheim: Rally at Imperial Camp and storm the Warforge!"
+                        })
+                    } else if act_num == 4 && lower.contains("act4_town") {
+                        Some(if zh {
+                            "第四幕 · 发条核心：自矿井营地深入发条核心，终结冥王奥达克！"
+                        } else {
+                            "Act IV · Clockwork Core: Descend into the Core to face the Netherlord!"
+                        })
+                    } else {
+                        None
+                    };
                     toast = Some((
-                        if zh {
+                        if let Some(banner) = act_banner {
+                            banner.to_string()
+                        } else if zh {
                             format!("进入 {zname}")
                         } else {
                             format!("Entered {zname}")
                         },
-                        2.2,
+                        if act_banner.is_some() { 3.6 } else { 2.2 },
                     ));
                 }
                 if let (Some(ref mut rep), Some(p)) = (&mut replay, world.player()) {
@@ -4757,6 +4917,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             | AppScreen::Gamble { .. }
             | AppScreen::Transmute { .. }
             | AppScreen::Respec { .. }
+            | AppScreen::Mapworks { .. }
             | AppScreen::SharedStash { .. }
             | AppScreen::ZoneSelect { .. }
             | AppScreen::Death { .. } => Vec::new(),
@@ -4833,7 +4994,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     let wp = info.map(|(p, _)| p);
                     let tier = info.map(|(_, t)| t).unwrap_or(MonsterTier::Normal);
                     play_bank_sfx(&mut audio, "GoblinDeath", SFX_DEATH, 1.0, wp);
-                    let zone_lvl = loader::zone_recommended_level(&world.scene.source_path, 0);
+                    let zone_lvl = loader::zone_recommended_level(
+                        &world.scene.source_path,
+                        world.profile.ng_plus,
+                    );
                     let base_xp = match tier {
                         MonsterTier::Normal => 32,
                         MonsterTier::Champion => 88,
@@ -4996,7 +5160,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                 }
                 SimEvent::SkillCast { skill_id, pos, .. } => {
-                    play_bank_sfx(&mut audio, "SwordSwing", SFX_SWING, 1.0, Some(pos));
+                    let sfx_name = match world.skills.get_def(&skill_id).map(|d| d.element) {
+                        Some(openrunic_world::Element::Fire) => "Fireball",
+                        Some(openrunic_world::Element::Ice) => "IceCast",
+                        Some(openrunic_world::Element::Electric) => "Lightning",
+                        Some(openrunic_world::Element::Poison) => "PoisonCast",
+                        _ => "SwordSwing",
+                    };
+                    play_bank_sfx(&mut audio, sfx_name, SFX_SWING, 1.0, Some(pos));
                     if let Some(ref v) = vfs {
                         loader::spawn_skill_vfx(v, &mut world, &skill_id, pos);
                         if matches!(
@@ -5838,6 +6009,82 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         delta: None,
                     });
                 }
+                AppScreen::Mapworks { .. } => {
+                    const MODS_EN: [&str; 6] = [
+                        "+40% Magic Find, +25% Monster DMG",
+                        "+50% Gold Find, +30% Monster HP",
+                        "+35% XP Gain, Elemental Fury",
+                        "+60% Magic Find, Champion Packs",
+                        "+45% XP & Gold, Faster Foes",
+                        "Boss Gauntlet · +100% Unique Odds",
+                    ];
+                    const MODS_ZH: [&str; 6] = [
+                        "+40% 寻宝率，怪物伤害 +25%",
+                        "+50% 掉金率，怪物生命 +30%",
+                        "+35% 经验值，元素狂暴词缀",
+                        "+60% 寻宝率，精英怪群强化",
+                        "+45% 经验与金币，敌人加速",
+                        "终极 Boss 试炼 · 暗金爆率翻倍",
+                    ];
+                    let ng_off = world.profile.ng_plus as u32 * 25;
+                    for (i, &(en, cn, _, base_lv)) in loader::MAPWORKS_SCROLLS.iter().enumerate() {
+                        let lv = (base_lv + ng_off).min(150);
+                        let cost = 150 + i as u32 * 50;
+                        service_entries.push(ServiceEntry {
+                            name: format!("{} (Lv.{lv})", if zh { cn } else { en }),
+                            sub: if zh { MODS_ZH[i] } else { MODS_EN[i] }.into(),
+                            price_label: format!("{cost}G"),
+                            color: if i == 5 {
+                                [1.0, 0.56, 0.24, 1.0]
+                            } else {
+                                [0.46, 0.90, 1.0, 1.0]
+                            },
+                            icon: "map".into(),
+                            is_gem: false,
+                            delta: Some((
+                                if zh { "开启副本" } else { "OPEN" }.into(),
+                                world.profile.gold >= cost,
+                            )),
+                        });
+                    }
+                    let next_ng = (world.profile.ng_plus + 1).min(5);
+                    let ng_name = match next_ng {
+                        1 => "NG+",
+                        2 => "NG++",
+                        3 => "NG+++",
+                        4 => "NG++++",
+                        _ => "NG+++++",
+                    };
+                    service_entries.push(ServiceEntry {
+                        name: if zh {
+                            format!("开启下周目挑战（进入 {ng_name}）")
+                        } else {
+                            format!("Advance to New Game+ ({ng_name})")
+                        },
+                        sub: if zh {
+                            "保留等级/装备/技能/仓库，重置主线，全图怪物大幅强化".into()
+                        } else {
+                            "Keep level, gear, skills & stash; reset Acts 1-4 with stronger foes".into()
+                        },
+                        price_label: if world.profile.ng_plus >= 5 {
+                            "MAX".into()
+                        } else {
+                            ng_name.into()
+                        },
+                        color: [1.0, 0.82, 0.26, 1.0],
+                        icon: "ngplus".into(),
+                        is_gem: false,
+                        delta: Some((
+                            if world.profile.ng_plus < 5 {
+                                if zh { "可进阶" } else { "READY" }
+                            } else {
+                                "MAX"
+                            }
+                            .into(),
+                            world.profile.ng_plus < 5,
+                        )),
+                    });
+                }
                 AppScreen::SharedStash { tab, .. } => {
                     if *tab == 0 {
                         for (i, raw) in stash.items.iter().enumerate() {
@@ -6123,6 +6370,25 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         "[上下] 选择  [A] 确认重置  [B] 关闭"
                     } else {
                         "[Up/Dn] Choose  [A] Respec  [B] Close"
+                    },
+                },
+                AppScreen::Mapworks { cursor } => UiScreen::ServiceList {
+                    title: if zh {
+                        "地图工坊 · 终局刷图与多周目"
+                    } else {
+                        "THE MAPWORKS · ENDGAME & NG+"
+                    },
+                    tabs: &[],
+                    tab: 0,
+                    cursor: *cursor,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: "",
+                    hint: if zh {
+                        "[上下] 选择卷轴/周目  [A] 开启传送  [B] 关闭"
+                    } else {
+                        "[Up/Dn] Select Map/NG+  [A] Open Portal  [B] Close"
                     },
                 },
                 AppScreen::SharedStash { tab, cursor } => UiScreen::ServiceList {
