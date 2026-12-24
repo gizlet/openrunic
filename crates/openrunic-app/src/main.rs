@@ -6216,6 +6216,52 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         player_died_now = true;
                     }
                 }
+                // Tick Logic VM Wave Rooms and timed Survival trials independently of rendering
+                // so `--headless-sim` simulates identical encounters!
+                let living_hostiles = world
+                    .entities
+                    .iter()
+                    .filter(|e| {
+                        e.kind == EntityKind::Monster
+                            && e.faction == Faction::Hostile
+                            && e.is_alive()
+                    })
+                    .count();
+                let (wave_spawns, door_updates) =
+                    world.logic.step_wave_rooms(ppos, living_hostiles);
+                for (cid, locked) in door_updates {
+                    world.collision.set_dynamic_enabled(cid, locked);
+                }
+                if !wave_spawns.is_empty() {
+                    if let Some(ref v) = vfs {
+                        let prof = world.profile.clone();
+                        for (wpos, cnt) in wave_spawns {
+                            loader::spawn_boss_adds(v, pack.as_ref(), &mut world, wpos, cnt, &prof);
+                        }
+                    }
+                    toast = Some((
+                        if zh {
+                            "竞技场新一波敌人已涌现！".into()
+                        } else {
+                            "Arena Wave incoming!".into()
+                        },
+                        2.2,
+                    ));
+                }
+                if world.logic.step_survival(dt) {
+                    let bonus_xp = 350 + world.profile.level * 45;
+                    let bonus_gold = 400 + world.profile.level * 50;
+                    world.profile.gold += bonus_gold;
+                    apply_xp_and_level_up(&mut world, bonus_xp, zh);
+                    toast = Some((
+                        if zh {
+                            format!("生存试炼完成！奖励 +{bonus_xp} XP · +{bonus_gold}G")
+                        } else {
+                            format!("Survival Trial Complete! +{bonus_xp} XP · +{bonus_gold}G")
+                        },
+                        3.2,
+                    ));
+                }
             }
         }
         if !world.logic.pending_actions.is_empty() {
@@ -6279,7 +6325,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         }
         if let Some(target) = pending_warp {
             if let Some(ref v) = vfs {
-                let resolved = if (target.ends_with(".layout") || target.ends_with(".template"))
+                let resolved = if (target.ends_with(".layout")
+                    || target.ends_with(".template")
+                    || target.ends_with(".levelset")
+                    || target.ends_with(".ruleset"))
                     && v.exists(&target)
                 {
                     Some((target.clone(), None))
@@ -6366,63 +6415,6 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                 }
             }
-            // Tick Logic VM Wave Rooms (auto-lock gates & spawn waves) and timed Survival trials!
-            if matches!(screen, AppScreen::Playing) {
-                if let Some(ppos) = world.player().map(|p| p.transform.position) {
-                    let living_hostiles = world
-                        .entities
-                        .iter()
-                        .filter(|e| {
-                            e.kind == EntityKind::Monster
-                                && e.faction == Faction::Hostile
-                                && e.is_alive()
-                        })
-                        .count();
-                    let (wave_spawns, door_updates) =
-                        world.logic.step_wave_rooms(ppos, living_hostiles);
-                    for (cid, locked) in door_updates {
-                        world.collision.set_dynamic_enabled(cid, locked);
-                    }
-                    if !wave_spawns.is_empty() {
-                        if let Some(ref v) = vfs {
-                            let prof = world.profile.clone();
-                            for (wpos, cnt) in wave_spawns {
-                                loader::spawn_boss_adds(
-                                    v,
-                                    pack.as_ref(),
-                                    &mut world,
-                                    wpos,
-                                    cnt,
-                                    &prof,
-                                );
-                            }
-                        }
-                        toast = Some((
-                            if zh {
-                                "竞技场新一波敌人已涌现！".into()
-                            } else {
-                                "Arena Wave incoming!".into()
-                            },
-                            2.2,
-                        ));
-                    }
-                    if world.logic.step_survival(dt) {
-                        let bonus_xp = 350 + world.profile.level * 45;
-                        let bonus_gold = 400 + world.profile.level * 50;
-                        world.profile.gold += bonus_gold;
-                        apply_xp_and_level_up(&mut world, bonus_xp, zh);
-                        toast = Some((
-                            if zh {
-                                format!("生存试炼完成！奖励 +{bonus_xp} XP · +{bonus_gold}G")
-                            } else {
-                                format!("Survival Trial Complete! +{bonus_xp} XP · +{bonus_gold}G")
-                            },
-                            3.2,
-                        ));
-                    }
-                }
-            }
-
             let menu_refs: Vec<&str> = menu_actions.iter().map(|(_, s)| s.as_str()).collect();
             let pause_refs: Vec<&str> = pause_actions.iter().map(|(_, s)| s.as_str()).collect();
             let class_cards: Vec<ClassCard<'_>> = loader::HERO_CLASSES

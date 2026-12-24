@@ -1231,7 +1231,17 @@ fn step_hazards(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
             .particles
             .spawn_burst(pos + Vec3::new(0.0, 0.5, 0.0), 10, col, 3.8);
         if dmg > 0.5 {
-            apply_aoe_damage(world, owner, Faction::Player, pos, radius, dmg, 1.5, events);
+            apply_aoe_damage_elem(
+                world,
+                owner,
+                Faction::Player,
+                pos,
+                radius,
+                dmg,
+                1.5,
+                elem,
+                events,
+            );
             if let Some(bk) = elem.debuff() {
                 for e in &mut world.entities {
                     if e.is_alive()
@@ -2017,10 +2027,12 @@ fn execute_monster_role_skill(
     false
 }
 
-/// Trigger equipped Legendary / Unique / Set `ProcKind` effects on hit or when struck.
+/// Trigger equipped Legendary / Unique / Set `ProcKind` effects on hit, on kill, or when struck.
+#[allow(clippy::too_many_arguments)]
 fn fire_combat_procs(
     world: &mut GameWorld,
     is_offense: bool,
+    died: bool,
     attacker: u32,
     target_pos: Vec3,
     base_dmg: f32,
@@ -2132,7 +2144,7 @@ fn fire_combat_procs(
                         }
                     }
                 }
-                crate::ProcKind::VenomCloud if roll < 22.0 => {
+                crate::ProcKind::VenomCloud if died && roll < 38.0 => {
                     world.push_floating_text(
                         target_pos + Vec3::new(0.0, 2.3, 0.0),
                         "VENOM CLOUD!",
@@ -2164,7 +2176,7 @@ fn fire_combat_procs(
                         );
                     }
                 }
-                crate::ProcKind::SummonSpirit if roll < 14.0 => {
+                crate::ProcKind::SummonSpirit if died && roll < 28.0 => {
                     let active_summons = world
                         .entities
                         .iter()
@@ -2446,6 +2458,8 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
         }
         keep.push(pr);
     }
+    // Preserve any newly spawned projectiles (e.g., Chaos Rift procs fired during hit resolution).
+    keep.append(&mut world.projectiles);
     world.projectiles = keep;
 }
 
@@ -2769,21 +2783,26 @@ pub fn apply_direct_damage_elem(
             }
         }
     }
-    if world.entities[idx].kind == EntityKind::Player {
-        let poison_shred = if world.entities[idx]
-            .buffs
-            .iter()
-            .any(|b| b.kind == BuffKind::Poison)
-        {
-            0.80
-        } else {
-            1.0
-        };
-        let eff_player_armor = world.effective_player_armor();
-        if eff_player_armor > 0.0 {
-            let eff_arm = eff_player_armor * poison_shred;
-            let mit = (eff_arm / (eff_arm + 100.0)).clamp(0.0, 0.72);
-            final_dmg = (final_dmg * (1.0 - mit)).max(1.0);
+    if matches!(
+        world.entities[idx].kind,
+        EntityKind::Player | EntityKind::Pet
+    ) {
+        if world.entities[idx].kind == EntityKind::Player {
+            let poison_shred = if world.entities[idx]
+                .buffs
+                .iter()
+                .any(|b| b.kind == BuffKind::Poison)
+            {
+                0.80
+            } else {
+                1.0
+            };
+            let eff_player_armor = world.effective_player_armor();
+            if eff_player_armor > 0.0 {
+                let eff_arm = eff_player_armor * poison_shred;
+                let mit = (eff_arm / (eff_arm + 100.0)).clamp(0.0, 0.72);
+                final_dmg = (final_dmg * (1.0 - mit)).max(1.0);
+            }
         }
         let arm_up = world.entities[idx].buff_magnitude(BuffKind::ArmorUp);
         if arm_up > 0.0 {
@@ -2905,7 +2924,9 @@ pub fn apply_direct_damage_elem(
                 p.apply_buff(BuffKind::Freeze, 2.0, 0.25);
             }
         }
-        fire_combat_procs(world, false, attacker, pos, final_dmg, rng_bits, events);
+        fire_combat_procs(
+            world, false, died, attacker, pos, final_dmg, rng_bits, events,
+        );
     } else if is_player_atk && !is_player {
         // Reflective champion returns 14% damage to player (guarded by `in_proc`).
         if !world.in_proc && target_affix == Some(crate::EliteAffix::Reflective) {
@@ -2961,7 +2982,9 @@ pub fn apply_direct_damage_elem(
                 world.in_proc = false;
             }
         }
-        fire_combat_procs(world, true, attacker, pos, final_dmg, rng_bits, events);
+        fire_combat_procs(
+            world, true, died, attacker, pos, final_dmg, rng_bits, events,
+        );
     }
 
     if died {
@@ -3175,7 +3198,7 @@ fn step_telegraphs(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
 }
 
 fn step_buffs(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
-    let mut dot_hits: Vec<(u32, f32)> = Vec::new();
+    let mut dot_hits: Vec<(u32, f32, crate::Element)> = Vec::new();
     let mut status_vfx: Vec<(Vec3, [f32; 4])> = Vec::new();
     for e in &mut world.entities {
         if !e.is_alive() || e.buffs.is_empty() {
@@ -3192,10 +3215,19 @@ fn step_buffs(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
                 if b.tick_accum >= 0.65 {
                     b.tick_accum -= 0.65;
                     status_vfx.push((epos, b.kind.color()));
-                    if matches!(b.kind, BuffKind::Burn | BuffKind::Poison | BuffKind::Shock)
-                        && b.magnitude > 0.0
-                    {
-                        dot_hits.push((e.id, b.magnitude));
+                    if b.magnitude > 0.0 {
+                        match b.kind {
+                            BuffKind::Burn => {
+                                dot_hits.push((e.id, b.magnitude, crate::Element::Fire))
+                            }
+                            BuffKind::Poison => {
+                                dot_hits.push((e.id, b.magnitude, crate::Element::Poison))
+                            }
+                            BuffKind::Shock => {
+                                dot_hits.push((e.id, b.magnitude, crate::Element::Electric))
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -3206,8 +3238,8 @@ fn step_buffs(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
         world.particles.spawn_burst(pos, 4, col, 2.2);
     }
     let atk = world.player_id.unwrap_or(0);
-    for (tid, dmg) in dot_hits {
-        apply_direct_damage(world, atk, tid, dmg, Vec3::ZERO, false, events);
+    for (tid, dmg, elem) in dot_hits {
+        apply_direct_damage_elem(world, atk, tid, dmg, Vec3::ZERO, false, elem, events);
     }
 }
 
@@ -4553,6 +4585,150 @@ mod tests {
                 .iter()
                 .any(|f| f.text.contains("NETHER")),
             "Netherlord boss should trigger its custom multi-phase attack script"
+        );
+    }
+
+    #[test]
+    fn codex_p2_regressions_chaos_rift_dot_elements_on_kill_and_pet_armor_up() {
+        // 1. Chaos Rift triggered during `step_projectiles` preserves newly spawned projectiles!
+        let mut world = GameWorld::new();
+        let hero = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        let pid = world.spawn_entity(hero);
+        let mut mob = Entity::new(
+            "Target",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        mob.hp = 500.0;
+        mob.max_hp = 500.0;
+        let mid = world.spawn_entity(mob);
+        // Load multiple ChaosRift procs so deterministic roll succeeds reliably.
+        world.derived.active_procs = vec![crate::ProcKind::ChaosRift; 16];
+        world.spawn_projectile(Projectile {
+            owner: pid,
+            faction: Faction::Player,
+            pos: Vec3::new(0.0, 0.9, 0.7),
+            vel: Vec3::new(0.0, 0.0, 12.0),
+            radius: 0.45,
+            damage: 20.0,
+            lifetime: 0.5,
+            ..Default::default()
+        });
+        let mut evs = Vec::new();
+        step_projectiles(&mut world, 0.03, &mut evs);
+        assert!(
+            world.projectiles.len() >= 4,
+            "Chaos Rift projectiles spawned during projectile hit resolution must be preserved, got {}",
+            world.projectiles.len()
+        );
+
+        // 2. Fire ground hazard & Burn DoT respect monster Fire armor, NOT physical armor.
+        let mut w2 = GameWorld::new();
+        let h2 = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        let p2 = w2.spawn_entity(h2);
+        w2.derived.crit_chance = 0.0;
+        w2.derived.fumble_chance = 0.0;
+        let mut fire_immune = Entity::new(
+            "FireMob",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(0.0, 0.0, 2.0),
+        );
+        fire_immune.hp = 400.0;
+        fire_immune.max_hp = 400.0;
+        fire_immune.phys_armor = 0.0;
+        fire_immune.elem_armor = [120.0, 0.0, 0.0, 0.0]; // 50% fire reduction
+        let m_fire = w2.spawn_entity(fire_immune);
+        w2.hazards.push(GroundHazard {
+            owner: p2,
+            pos: Vec3::new(0.0, 0.0, 2.0),
+            radius: 3.0,
+            remaining: 2.0,
+            tick_accum: 0.65,
+            damage: 100.0,
+            element: crate::Element::Fire,
+            color: [1.0, 0.4, 0.1, 1.0],
+        });
+        let mut ev2 = Vec::new();
+        step_hazards(&mut w2, 0.05, &mut ev2);
+        let dmg_haz = 400.0 - w2.entities.iter().find(|e| e.id == m_fire).unwrap().hp;
+        assert!(
+            (dmg_haz - 50.0).abs() < 2.0,
+            "Fire hazard must mitigate against Fire armor (50%), got {dmg_haz}"
+        );
+        // Burn DoT tick also respects Fire armor (50% of 40 = 20).
+        w2.entities
+            .iter_mut()
+            .find(|e| e.id == m_fire)
+            .unwrap()
+            .buffs
+            .clear();
+        let hp_pre_dot = w2.entities.iter().find(|e| e.id == m_fire).unwrap().hp;
+        w2.entities
+            .iter_mut()
+            .find(|e| e.id == m_fire)
+            .unwrap()
+            .apply_buff(BuffKind::Burn, 2.0, 40.0);
+        step_buffs(&mut w2, 0.70, &mut ev2);
+        let dmg_dot = hp_pre_dot - w2.entities.iter().find(|e| e.id == m_fire).unwrap().hp;
+        assert!(
+            (dmg_dot - 20.0).abs() < 2.0,
+            "Burn DoT must mitigate against Fire armor (50%), got {dmg_dot}"
+        );
+
+        // 3. On-kill procs (VenomCloud, SummonSpirit) do NOT fire on non-lethal hits, DO fire on kills!
+        w2.derived.active_procs = vec![crate::ProcKind::VenomCloud; 12];
+        w2.hazards.clear();
+        apply_direct_damage_elem(
+            &mut w2,
+            p2,
+            m_fire,
+            10.0,
+            Vec3::ZERO,
+            false,
+            crate::Element::Physical,
+            &mut ev2,
+        );
+        assert!(
+            w2.hazards.is_empty(),
+            "VenomCloud (on-kill) must NOT trigger on non-lethal hit"
+        );
+        apply_direct_damage_elem(
+            &mut w2,
+            p2,
+            m_fire,
+            5000.0,
+            Vec3::ZERO,
+            false,
+            crate::Element::Physical,
+            &mut ev2,
+        );
+        assert!(
+            !w2.hazards.is_empty(),
+            "VenomCloud (on-kill) should trigger on lethal kill"
+        );
+
+        // 4. Forcefield `ArmorUp` mitigates incoming damage on Pet targets!
+        let mut pet = Entity::new("Wolf", EntityKind::Pet, Faction::Player, Vec3::ZERO);
+        pet.hp = 200.0;
+        pet.max_hp = 200.0;
+        pet.apply_buff(BuffKind::ArmorUp, 10.0, 0.50);
+        let pet_id = w2.spawn_entity(pet);
+        apply_direct_damage_elem(
+            &mut w2,
+            mid,
+            pet_id,
+            100.0,
+            Vec3::ZERO,
+            false,
+            crate::Element::Physical,
+            &mut ev2,
+        );
+        let pet_hp = w2.entities.iter().find(|e| e.id == pet_id).unwrap().hp;
+        assert!(
+            (pet_hp - 150.0).abs() < 1.5,
+            "Pet with 50% ArmorUp should only take 50 of 100 damage, hp={pet_hp}"
         );
     }
 }

@@ -1225,7 +1225,12 @@ pub fn resolve_dungeon_target(vfs: &Vfs, target: &str) -> Option<(String, Option
         return None;
     }
     let norm = normalize_path(trimmed);
-    if norm.ends_with(".layout") && vfs.exists(&norm) {
+    if (norm.ends_with(".layout")
+        || norm.ends_with(".template")
+        || norm.ends_with(".levelset")
+        || norm.ends_with(".ruleset"))
+        && vfs.exists(&norm)
+    {
         return Some((norm, None));
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -5152,11 +5157,12 @@ pub fn roll_caught_fish(
                 openrunic_world::FISH_RETURN_FORM_ID
             } else if fdef.transform_unit.is_none() && !fdef.stat_buffs.is_empty() {
                 let bt = fdef.stat_buffs[0].0.to_ascii_uppercase();
+                // Align with `fish_form_info`: 12=Crit, 13=Armor, 14=Gold Find, 15=Speed.
                 if bt.contains("CRIT") {
                     12
-                } else if bt.contains("SPEED") || bt.contains("CAST") || bt.contains("ATTACK") {
-                    13
                 } else if bt.contains("ARMOR") || bt.contains("DEFENSE") || bt.contains("RESIST") {
+                    13
+                } else if bt.contains("GOLD") || bt.contains("MAGIC") {
                     14
                 } else {
                     15
