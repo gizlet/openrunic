@@ -781,9 +781,6 @@ impl PlayerInventory {
     }
 
     pub fn ensure_starter_gear(&mut self, class_id: u8) {
-        if self.equipped[EquipSlot::MainHand as usize].is_some() {
-            return;
-        }
         let (name, mesh, icon, min_d, max_d) = match class_id {
             0 => (
                 "Iron Greathammer",
@@ -814,30 +811,33 @@ impl PlayerInventory {
                 23.0,
             ),
         };
-        let uid = self.alloc_uid();
-        self.equipped[EquipSlot::MainHand as usize] = Some(ItemInstance {
-            uid,
-            template_id: format!("starter_class_{class_id}"),
-            name: name.into(),
-            kind: ItemKind::Equipment(EquipSlot::MainHand),
-            rarity: Rarity::Normal,
-            level: 1,
-            icon: icon.into(),
-            mesh: mesh.into(),
-            wardrobe_mesh: String::new(),
-            min_dmg: min_d,
-            max_dmg: max_d,
-            armor: 0.0,
-            sockets: 1,
-            socketed_gems: Vec::new(),
-            affixes: Vec::new(),
-            enchants: 0,
-            identified: true,
-            value: 25,
-            set_id: None,
-        });
-        // Starter secondary weapon set B so W-key weapon swap works immediately.
-        if self.weapon_set_b[0].is_none() {
+        let created_primary = self.equipped[EquipSlot::MainHand as usize].is_none();
+        if created_primary {
+            let uid = self.alloc_uid();
+            self.equipped[EquipSlot::MainHand as usize] = Some(ItemInstance {
+                uid,
+                template_id: format!("starter_class_{class_id}"),
+                name: name.into(),
+                kind: ItemKind::Equipment(EquipSlot::MainHand),
+                rarity: Rarity::Normal,
+                level: 1,
+                icon: icon.into(),
+                mesh: mesh.into(),
+                wardrobe_mesh: String::new(),
+                min_dmg: min_d,
+                max_dmg: max_d,
+                armor: 0.0,
+                sockets: 1,
+                socketed_gems: Vec::new(),
+                affixes: Vec::new(),
+                enchants: 0,
+                identified: true,
+                value: 25,
+                set_id: None,
+            });
+        }
+        // Starter secondary weapon set B so weapon swap works immediately for both new & legacy saves.
+        if self.weapon_set_b[0].is_none() && self.weapon_set_b[1].is_none() {
             let uid_b = self.alloc_uid();
             let (n2, m2, ic2) = match class_id {
                 0 => (
@@ -883,7 +883,7 @@ impl PlayerInventory {
                 set_id: None,
             });
         }
-        if self.bag.is_empty() {
+        if created_primary && self.bag.is_empty() {
             let gid = self.alloc_uid();
             self.bag.push(ItemInstance {
                 uid: gid,
@@ -957,8 +957,9 @@ impl PlayerInventory {
         {
             slot = EquipSlot::OffHand;
         }
-        let mut new_item = self.bag.remove(idx);
-        new_item.kind = ItemKind::Equipment(slot);
+        // Keep the item's intrinsic `kind` intact (never rewrite a 1H MainHand weapon to OffHand)
+        // so displacing it back to the bag with a shield preserves its MainHand eligibility!
+        let new_item = self.bag.remove(idx);
         if let Some(old) = self.equipped[slot as usize].replace(new_item) {
             self.bag.insert(idx.min(self.bag.len()), old);
         }
@@ -1164,8 +1165,20 @@ impl PlayerInventory {
     pub fn encode_equipped(&self) -> Vec<String> {
         self.equipped
             .iter()
-            .flatten()
-            .map(ItemInstance::encode_compact)
+            .enumerate()
+            .filter_map(|(idx, opt)| {
+                let it = opt.as_ref()?;
+                let raw = it.encode_compact();
+                let intrinsic_slot = match it.kind {
+                    ItemKind::Equipment(s) => Some(s as usize),
+                    _ => None,
+                };
+                if intrinsic_slot != Some(idx) {
+                    Some(format!("S{idx}|{raw}"))
+                } else {
+                    Some(raw)
+                }
+            })
             .collect()
     }
 
@@ -1195,9 +1208,21 @@ impl PlayerInventory {
         self.id_scrolls = id_scrolls;
         self.tp_scrolls = tp_scrolls;
         for raw in equipped {
+            let (explicit_slot, compact) = raw
+                .strip_prefix('S')
+                .and_then(|rest| rest.split_once('|'))
+                .and_then(|(n, c)| {
+                    n.parse::<usize>()
+                        .ok()
+                        .filter(|&i| i < 11)
+                        .map(|i| (Some(i), c))
+                })
+                .unwrap_or((None, raw.as_str()));
             let uid = self.alloc_uid();
-            if let Some(it) = ItemInstance::decode_compact(raw, uid) {
-                if let ItemKind::Equipment(slot) = it.kind {
+            if let Some(it) = ItemInstance::decode_compact(compact, uid) {
+                if let Some(slot_idx) = explicit_slot {
+                    self.equipped[slot_idx] = Some(it);
+                } else if let ItemKind::Equipment(slot) = it.kind {
                     if slot == EquipSlot::Ring1
                         && self.equipped[EquipSlot::Ring1 as usize].is_some()
                     {
@@ -1887,6 +1912,76 @@ mod tests {
         assert_eq!(
             ws_inv2.get_equipped(EquipSlot::MainHand).unwrap().name,
             "Upgraded Ember Hammer"
+        );
+
+        // Legacy save with MainHand equipped but empty weapon_set_b receives starter set B!
+        let mut legacy = PlayerInventory::default();
+        let legacy_mh = roll_loot_item(10, 42, 0, ItemSlotTag::MainHand, None);
+        legacy.set_equipped(EquipSlot::MainHand, Some(legacy_mh));
+        assert!(legacy.weapon_set_b[0].is_none());
+        legacy.ensure_starter_gear(3);
+        assert!(legacy.weapon_set_b[0].is_some());
+        assert!(legacy.swap_weapon_set());
+
+        // Dual-wielding a 1H weapon into OffHand preserves its MainHand eligibility after displacement & reload!
+        let mut dw = PlayerInventory::default();
+        dw.ensure_starter_gear(3); // MainHand = Iron Axe
+        let mut off_claw = ItemInstance {
+            uid: 901,
+            template_id: "claw_1h".into(),
+            name: "Razor Claw".into(),
+            kind: ItemKind::Equipment(EquipSlot::MainHand),
+            rarity: Rarity::Rare,
+            level: 5,
+            icon: "icon_weapon_claw01".into(),
+            mesh: "media/models/weapons/_fists/fist01.mesh".into(),
+            wardrobe_mesh: String::new(),
+            min_dmg: 18.0,
+            max_dmg: 24.0,
+            armor: 0.0,
+            sockets: 0,
+            socketed_gems: Vec::new(),
+            affixes: Vec::new(),
+            enchants: 0,
+            identified: true,
+            value: 50,
+            set_id: None,
+        };
+        let mut shield = off_claw.clone();
+        shield.uid = 902;
+        shield.name = "Tower Shield".into();
+        shield.kind = ItemKind::Equipment(EquipSlot::OffHand);
+        shield.min_dmg = 0.0;
+        shield.max_dmg = 0.0;
+        shield.armor = 35.0;
+        dw.bag.clear();
+        off_claw.identified = true;
+        dw.add_to_bag(off_claw);
+        assert_eq!(dw.equip_from_bag(0), Some(EquipSlot::OffHand));
+        assert_eq!(
+            dw.get_equipped(EquipSlot::OffHand).unwrap().kind,
+            ItemKind::Equipment(EquipSlot::MainHand)
+        );
+        // Save & restore while dual-wielding preserves slot placement & MainHand kind!
+        let dw_eq = dw.encode_equipped();
+        let mut dw2 = PlayerInventory::default();
+        dw2.restore(&dw_eq, &[], 0, 0);
+        assert_eq!(
+            dw2.get_equipped(EquipSlot::OffHand).unwrap().name,
+            "Razor Claw"
+        );
+        assert_eq!(
+            dw2.get_equipped(EquipSlot::OffHand).unwrap().kind,
+            ItemKind::Equipment(EquipSlot::MainHand)
+        );
+        // Equipping a shield displaces Razor Claw into bag; re-equipping Razor Claw replaces MainHand!
+        dw2.add_to_bag(shield);
+        assert_eq!(dw2.equip_from_bag(0), Some(EquipSlot::OffHand));
+        assert_eq!(dw2.bag[0].name, "Razor Claw");
+        assert_eq!(dw2.equip_from_bag(0), Some(EquipSlot::MainHand));
+        assert_eq!(
+            dw2.get_equipped(EquipSlot::MainHand).unwrap().name,
+            "Razor Claw"
         );
     }
 }

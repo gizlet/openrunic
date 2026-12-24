@@ -721,6 +721,28 @@ impl QuestLog {
             }
         }
     }
+
+    /// Reconcile restored progress with the full Act 1 -> Act 4 campaign chain.
+    /// Legacy saves that completed `q_wellspring_temple` (with empty `active`) automatically
+    /// advance to `q_act2_arrival` instead of stalling without a campaign quest.
+    pub fn reconcile_campaign(&mut self) {
+        let has_active_campaign = self
+            .active
+            .iter()
+            .any(|q| CAMPAIGN_CHAIN.contains(&q.id.as_str()));
+        if has_active_campaign || self.campaign_complete() {
+            return;
+        }
+        if let Some(next_id) = CAMPAIGN_CHAIN
+            .iter()
+            .copied()
+            .find(|qid| !self.completed.iter().any(|c| c == qid))
+        {
+            if let Some(q) = make_quest(next_id) {
+                self.active.push(q);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -807,5 +829,30 @@ mod tests {
         log2.reset_for_ng_plus();
         assert!(!log2.campaign_complete());
         assert_eq!(log2.active[0].id, "q_echo_pass");
+    }
+
+    #[test]
+    fn legacy_completed_act1_save_reconciles_into_act2() {
+        let mut log = QuestLog {
+            completed: vec![
+                "q_echo_pass".into(),
+                "q_grand_regent".into(),
+                "q_temple_steppes".into(),
+                "q_defeat_boss".into(),
+                "q_wellspring_temple".into(),
+            ],
+            ..Default::default()
+        };
+        log.restore_active(&[]);
+        log.reconcile_campaign();
+        assert_eq!(log.active.len(), 1);
+        assert_eq!(log.active[0].id, "q_act2_arrival");
+        assert_eq!(log.current_act(), 2);
+
+        // Fully completed campaign does not spuriously re-add quests.
+        log.completed = CAMPAIGN_CHAIN.iter().map(|s| (*s).to_string()).collect();
+        log.active.clear();
+        log.reconcile_campaign();
+        assert!(log.active.is_empty());
     }
 }

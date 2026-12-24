@@ -572,8 +572,22 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
             };
             let pet_passive_dmg = 1.0 + world.skills.all_passive_bonuses().pet_dmg_pct;
             let pet_spells = world.skills.pet_spells.clone();
+            let owner_has_haste = world
+                .player()
+                .is_some_and(|p| p.buffs.iter().any(|b| b.kind == BuffKind::Haste));
+            let owner_has_overload = world
+                .player()
+                .is_some_and(|p| p.buffs.iter().any(|b| b.kind == BuffKind::DamageUp));
+            let active_summons = world
+                .entities
+                .iter()
+                .filter(|e| e.summon_ttl.is_some() && e.is_alive())
+                .count();
             let mut pet_attack: Option<(u32, Vec3, Vec3, f32, f32)> = None;
             let mut pet_spell_heal = false;
+            let mut pet_spell_haste = false;
+            let mut pet_spell_overload = false;
+            let mut pet_spell_skeleton: Option<Vec3> = None;
             let mut pet_spell_proj: Option<Projectile> = None;
             let mut pet_reverted_pos: Option<Vec3> = None;
             if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pet_id) {
@@ -620,13 +634,27 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                         events.push(SimEvent::PetReturned);
                     }
                 } else if pet.is_alive() {
-                    // Auto-cast learned Pet Spell Scrolls (Heal All when hero < 75% HP, or Fireball/Frostball in combat).
+                    // Auto-cast all 6 learned Pet Spell Scrolls (Heal All, Haste, Elemental Overload, Summon Skeleton, Fireball, Frostball).
                     if pet.heal_pulse_timer <= 0.0 && !pet_spells.is_empty() {
                         if owner_hp_frac < 0.78 && pet_spells.iter().any(|s| s == "healall") {
                             pet_spell_heal = true;
                             pet.heal_pulse_timer = 7.5;
                         } else if let Some(fpos) = nearest_foe {
-                            if let Some(sp) = pet_spells
+                            if !owner_has_haste && pet_spells.iter().any(|s| s == "haste") {
+                                pet_spell_haste = true;
+                                pet.apply_buff(BuffKind::Haste, 10.0, 0.25);
+                                pet.heal_pulse_timer = 11.0;
+                            } else if !owner_has_overload
+                                && pet_spells.iter().any(|s| s == "elementaloverload")
+                            {
+                                pet_spell_overload = true;
+                                pet.heal_pulse_timer = 12.0;
+                            } else if active_summons < 2
+                                && pet_spells.iter().any(|s| s == "skeleton")
+                            {
+                                pet_spell_skeleton = Some(pet.transform.position);
+                                pet.heal_pulse_timer = 11.0;
+                            } else if let Some(sp) = pet_spells
                                 .iter()
                                 .find(|s| s.as_str() == "fireball" || s.as_str() == "frostball")
                             {
@@ -763,6 +791,49 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
             }
             if let Some(pr) = pet_spell_proj {
                 world.spawn_projectile(pr);
+            }
+            if pet_spell_haste {
+                if let Some(p) = world.player_mut() {
+                    p.apply_buff(BuffKind::Haste, 10.0, 0.25);
+                }
+                world.particles.spawn_burst(
+                    ppos + Vec3::new(0.0, 1.0, 0.0),
+                    14,
+                    [0.46, 0.96, 0.84, 1.0],
+                    3.8,
+                );
+                world.push_floating_text(
+                    ppos + Vec3::new(0.0, 2.1, 0.0),
+                    "PET: HASTE",
+                    [0.46, 0.96, 0.84, 1.0],
+                );
+            }
+            if pet_spell_overload {
+                if let Some(p) = world.player_mut() {
+                    p.apply_buff(BuffKind::DamageUp, 10.0, 0.20);
+                }
+                world.particles.spawn_burst(
+                    ppos + Vec3::new(0.0, 1.0, 0.0),
+                    14,
+                    [1.0, 0.72, 0.24, 1.0],
+                    3.8,
+                );
+                world.push_floating_text(
+                    ppos + Vec3::new(0.0, 2.1, 0.0),
+                    "PET: OVERLOAD",
+                    [1.0, 0.72, 0.24, 1.0],
+                );
+            }
+            if let Some(spos) = pet_spell_skeleton {
+                let col = [0.44, 0.94, 0.44, 1.0];
+                world
+                    .particles
+                    .spawn_burst(spos + Vec3::new(0.0, 0.9, 0.0), 16, col, 4.0);
+                events.push(SimEvent::SkillCast {
+                    skill_id: "spell:skeleton".into(),
+                    pos: spos,
+                    color: col,
+                });
             }
             if let Some((aid, origin, fwd, range, dmg)) = pet_attack {
                 apply_melee_arc(
@@ -2687,6 +2758,7 @@ mod tests {
         pet.mesh_key = "media/models/monsters/spider/spider.mesh".into();
         pet.skeleton_key = Some("spider_skel".into());
         pet.pet_transform = Some(crate::PetTransform {
+            form_id: 2,
             form_name_en: "Spider".into(),
             form_name_zh: "蜘蛛".into(),
             mesh_key: "media/models/monsters/spider/spider.mesh".into(),
@@ -2696,6 +2768,12 @@ mod tests {
             speed_mult: 1.1,
             remaining: Some(0.1),
         });
+        assert_eq!(
+            crate::PetTransform::decode_compact(
+                &pet.pet_transform.as_ref().unwrap().encode_compact()
+            ),
+            Some((2, Some(0.1)))
+        );
         let pet_id = world.spawn_entity(pet);
 
         let evs = step_gameplay(&mut world, 0.2, &SimInput::default());
@@ -2795,5 +2873,56 @@ mod tests {
             charged_arm > uncharged_arm + 0.10 && charged_arm < 0.65,
             "charged Forcefield ({charged_arm}) should exceed uncharged ({uncharged_arm}) below 0.65 cap"
         );
+    }
+
+    #[test]
+    fn pet_auto_casts_haste_overload_and_skeleton_scrolls_in_combat() {
+        let mut world = GameWorld::new();
+        let hero = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        world.spawn_entity(hero);
+        let pet = Entity::new(
+            "Wolf",
+            EntityKind::Pet,
+            Faction::Player,
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        let pet_id = world.spawn_entity(pet);
+        let mut mob = Entity::new(
+            "Goblin",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(3.0, 0.0, 0.0),
+        );
+        mob.damage = 10.0;
+        world.spawn_entity(mob);
+
+        // 1. Haste
+        world.skills.pet_spells = vec!["haste".into()];
+        step_gameplay(&mut world, 0.05, &SimInput::default());
+        assert!(world.player().unwrap().buff_magnitude(BuffKind::Haste) > 0.2);
+
+        // 2. Elemental Overload
+        world.skills.pet_spells = vec!["elementaloverload".into()];
+        world
+            .entities
+            .iter_mut()
+            .find(|e| e.id == pet_id)
+            .unwrap()
+            .heal_pulse_timer = 0.0;
+        step_gameplay(&mut world, 0.05, &SimInput::default());
+        assert!(world.player().unwrap().buff_magnitude(BuffKind::DamageUp) > 0.15);
+
+        // 3. Summon Skeleton
+        world.skills.pet_spells = vec!["skeleton".into()];
+        world
+            .entities
+            .iter_mut()
+            .find(|e| e.id == pet_id)
+            .unwrap()
+            .heal_pulse_timer = 0.0;
+        let evs = step_gameplay(&mut world, 0.05, &SimInput::default());
+        assert!(evs.iter().any(
+            |e| matches!(e, SimEvent::SkillCast { skill_id, .. } if skill_id == "spell:skeleton")
+        ));
     }
 }

@@ -622,6 +622,8 @@ fn warp_to_layout(
     let prev_skills = world.skills.clone();
     let prev_quests = world.quests.clone();
     let prev_tp_return = world.town_portal_return.clone();
+    let prev_tp_map = world.town_portal_map.clone();
+    let prev_pet_transform = world.pet().and_then(|p| p.pet_transform.clone());
     let prev_vitals = world
         .player()
         .map(|p| (p.hp, p.max_hp, p.mp, p.max_mp, p.damage));
@@ -665,9 +667,29 @@ fn warp_to_layout(
         next_world.skills = prev_skills;
         next_world.quests = prev_quests;
         next_world.town_portal_return = prev_tp_return;
+        next_world.town_portal_map = prev_tp_map;
         next_world.quests.pending_tutorial = None;
         loader::recompute_world_stats(&mut next_world);
         loader::sync_player_equipment_visuals(v, pack, &mut next_world);
+        if let Some(tf) = prev_pet_transform {
+            if loader::apply_pet_fish_transform(
+                v,
+                pack,
+                &mut next_world,
+                tf.form_id,
+                tf.remaining.is_none(),
+            )
+            .is_some()
+            {
+                if let Some(pid) = next_world.pet_id {
+                    if let Some(pet) = next_world.entities.iter_mut().find(|e| e.id == pid) {
+                        if let Some(ref mut cur_tf) = pet.pet_transform {
+                            cur_tf.remaining = tf.remaining;
+                        }
+                    }
+                }
+            }
+        }
         if let (Some(p), Some((hp, max_hp, mp, max_mp, damage))) =
             (next_world.player_mut(), prev_vitals)
         {
@@ -755,6 +777,16 @@ fn build_save_data(world: &GameWorld) -> SaveData {
         hotbar: world.skills.encode_hotbar(),
         hero_spells: world.skills.hero_spells.clone(),
         pet_spells: world.skills.pet_spells.clone(),
+        pet_transform: world
+            .pet()
+            .and_then(|p| p.pet_transform.as_ref())
+            .map(openrunic_world::PetTransform::encode_compact)
+            .unwrap_or_default(),
+        active_map: world
+            .active_map
+            .as_ref()
+            .map(openrunic_world::ActiveMapModifier::encode_compact)
+            .unwrap_or_default(),
         saved_epoch_secs: SaveData::now_epoch_secs(),
     }
 }
@@ -837,9 +869,35 @@ fn apply_save_to_world(
     localize_world_profile(world, strings);
     world.quests.restore_active(&save.active_quests);
     world.quests.completed = save.completed_quests.clone();
+    world.quests.reconcile_campaign();
     world.quests.seen_tutorials = save.seen_tutorials.clone();
     world.quests.pending_tutorial = None;
     loader::apply_opened_props(world, &save.opened_props);
+    // Restore persisted pet fish transformation (permanent or timed) across reloads.
+    if let (Some(v), Some((form_id, rem))) = (
+        vfs,
+        openrunic_world::PetTransform::decode_compact(&save.pet_transform),
+    ) {
+        if loader::apply_pet_fish_transform(v, pack, world, form_id, rem.is_none()).is_some() {
+            if let Some(pid) = world.pet_id {
+                if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pid) {
+                    if let Some(ref mut tf) = pet.pet_transform {
+                        tf.remaining = rem;
+                    }
+                }
+            }
+        }
+    }
+    // Restore purchased Mapworks scroll level & modifiers when reloading inside an active map.
+    if !loader::zone_is_town(&world.scene.source_path) {
+        if let Some((scroll_idx, ng_plus)) =
+            openrunic_world::ActiveMapModifier::decode_compact(&save.active_map)
+        {
+            let map_mod = loader::mapworks_modifier(scroll_idx, ng_plus);
+            let prof_snap = world.profile.clone();
+            loader::apply_mapworks_modifier(world, &prof_snap, map_mod);
+        }
+    }
 
     let target_pos = Vec3::from_array(save.pos);
     let gy = world
@@ -1245,6 +1303,7 @@ fn cast_town_portal(world: &mut GameWorld, zh: bool, toast: &mut Option<(String,
         label_zh: format!("回城传送门：{town_zh}"),
     });
     world.town_portal_return = Some((world.scene.source_path.clone(), ppos));
+    world.town_portal_map = world.active_map.clone();
     world.particles.spawn_burst(
         portal_pos + Vec3::new(0.0, 1.0, 0.0),
         18,
@@ -4275,7 +4334,20 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 world.profile.gold -= 80;
                                 let uid = world.inventory.alloc_uid();
                                 let seed = world.profile.world_seed ^ uid.wrapping_mul(0x517c_c1b7);
-                                let tag = pick_loot_slot_tag(seed);
+                                // Restrict Set Transmutation strictly to equippable gear slots (never a Gem!).
+                                const SET_EQUIP_SLOTS: [ItemSlotTag; 10] = [
+                                    ItemSlotTag::MainHand,
+                                    ItemSlotTag::OffHand,
+                                    ItemSlotTag::Helm,
+                                    ItemSlotTag::Chest,
+                                    ItemSlotTag::Shoulders,
+                                    ItemSlotTag::Gloves,
+                                    ItemSlotTag::Belt,
+                                    ItemSlotTag::Boots,
+                                    ItemSlotTag::Amulet,
+                                    ItemSlotTag::Ring,
+                                ];
+                                let tag = SET_EQUIP_SLOTS[(seed as usize) % SET_EQUIP_SLOTS.len()];
                                 let tpl = match (item_db.as_mut(), vfs.as_ref()) {
                                     (Some(db), Some(v)) => db.pick_slot(v, tag, seed),
                                     _ => None,
@@ -5449,7 +5521,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             if let Some(ppos) = world.player().map(|p| p.transform.position) {
                                 world.town_portal_return =
                                     Some((world.scene.source_path.clone(), ppos));
+                                world.town_portal_map = world.active_map.clone();
                             }
+                        } else if let Some(saved_map) = world.town_portal_map.take() {
+                            pending_map_modifier = Some(saved_map);
                         }
                         pending_portal_dest_pos = tp.dest_pos;
                         pending_warp = Some(tp.dest_layout);

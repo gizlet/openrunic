@@ -164,6 +164,8 @@ pub fn mapworks_modifier(scroll_idx: usize, ng_plus: u8) -> openrunic_world::Act
         ),
     };
     openrunic_world::ActiveMapModifier {
+        scroll_idx: idx as u8,
+        ng_plus,
         title_en: en.into(),
         title_zh: cn.into(),
         level,
@@ -4563,6 +4565,7 @@ pub fn apply_pet_fish_transform(
             }
         }
         pet.pet_transform = Some(openrunic_world::PetTransform {
+            form_id,
             form_name_en: en.into(),
             form_name_zh: cn.into(),
             mesh_key: mesh_path.into(),

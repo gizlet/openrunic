@@ -90,6 +90,8 @@ pub struct Projectile {
 /// Active Mapworks endgame scroll modifier governing encounter level, monster stats & rewards.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveMapModifier {
+    pub scroll_idx: u8,
+    pub ng_plus: u8,
     pub title_en: String,
     pub title_zh: String,
     pub level: u32,
@@ -102,6 +104,19 @@ pub struct ActiveMapModifier {
     pub extra_champions: bool,
     pub summary_en: String,
     pub summary_zh: String,
+}
+
+impl ActiveMapModifier {
+    pub fn encode_compact(&self) -> String {
+        format!("{}:{}", self.scroll_idx, self.ng_plus)
+    }
+
+    pub fn decode_compact(raw: &str) -> Option<(usize, u8)> {
+        let (idx_s, ng_s) = raw.trim().split_once(':')?;
+        let idx = idx_s.parse::<usize>().ok()?;
+        let ng = ng_s.parse::<u8>().ok()?;
+        Some((idx, ng))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +301,8 @@ pub struct GameWorld {
     pub town_portal: Option<TownPortal>,
     /// Remembered `(field_layout, field_pos)` when player warped into town via Town Portal.
     pub town_portal_return: Option<(String, Vec3)>,
+    /// Active Mapworks modifier preserved across a Town Portal trip so returning restores the map.
+    pub town_portal_map: Option<ActiveMapModifier>,
     pub player_id: Option<u32>,
     pub pet_id: Option<u32>,
     pub camera: ArpgCamera,
@@ -336,6 +353,7 @@ impl GameWorld {
             ground_loot: Vec::new(),
             town_portal: None,
             town_portal_return: None,
+            town_portal_map: None,
             player_id: None,
             pet_id: None,
             camera: ArpgCamera::default(),

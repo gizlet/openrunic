@@ -145,6 +145,8 @@ impl PetStance {
 /// Active fish transformation on the player's pet companion (Torchlight II classic feature!).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PetTransform {
+    /// Fish catalog index (`0..=5`, matching [`crate::fish_form_info`]).
+    pub form_id: u8,
     pub form_name_en: String,
     pub form_name_zh: String,
     pub mesh_key: String,
@@ -155,6 +157,30 @@ pub struct PetTransform {
     pub speed_mult: f32,
     /// `None` = permanent transformation (Giant/Permanent fish), `Some(secs)` = timed.
     pub remaining: Option<f32>,
+}
+
+impl PetTransform {
+    pub fn encode_compact(&self) -> String {
+        match self.remaining {
+            None => format!("{}:perm", self.form_id),
+            Some(rem) => format!("{}:{:.1}", self.form_id, rem.max(0.1)),
+        }
+    }
+
+    pub fn decode_compact(raw: &str) -> Option<(u8, Option<f32>)> {
+        let (fid_s, rem_s) = raw.trim().split_once(':')?;
+        let form_id = fid_s.parse::<u8>().ok()?;
+        let remaining = if rem_s == "perm" {
+            None
+        } else {
+            let secs = rem_s.parse::<f32>().ok()?;
+            if secs <= 0.0 {
+                return None;
+            }
+            Some(secs)
+        };
+        Some((form_id, remaining))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

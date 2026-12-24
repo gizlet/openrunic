@@ -65,6 +65,10 @@ pub struct SaveData {
     pub hotbar: Vec<String>,
     pub hero_spells: Vec<String>,
     pub pet_spells: Vec<String>,
+    /// Active fish transform on the pet (`"{form_id}:perm"` or `"{form_id}:{rem_secs}"`).
+    pub pet_transform: String,
+    /// Active Mapworks scroll descriptor (`"{scroll_idx}:{ng_plus}"`).
+    pub active_map: String,
     pub saved_epoch_secs: u64,
 }
 
@@ -271,6 +275,8 @@ impl SaveData {
         field("hotbar", str_arr(&self.hotbar), true);
         field("hero_spells", str_arr(&self.hero_spells), true);
         field("pet_spells", str_arr(&self.pet_spells), true);
+        field("pet_transform", json_str(&self.pet_transform), true);
+        field("active_map", json_str(&self.active_map), true);
         field("saved_epoch_secs", self.saved_epoch_secs.to_string(), false);
         s.push_str("}\n");
         s
@@ -363,6 +369,8 @@ impl SaveData {
             hotbar: get("hotbar").map(parse_str_array).unwrap_or_default(),
             hero_spells: get("hero_spells").map(parse_str_array).unwrap_or_default(),
             pet_spells: get("pet_spells").map(parse_str_array).unwrap_or_default(),
+            pet_transform: map.get("pet_transform").cloned().unwrap_or_default(),
+            active_map: map.get("active_map").cloned().unwrap_or_default(),
             saved_epoch_secs: get("saved_epoch_secs")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
@@ -689,6 +697,8 @@ mod tests {
         s2.skill_points = 3;
         s2.learned_skills = vec!["eviscerate:2".into()];
         s2.hotbar = vec!["eviscerate".into(), "".into(), "".into()];
+        s2.pet_transform = "5:perm".into();
+        s2.active_map = "2:1".into();
         s2.saved_epoch_secs = 200;
         s2.save_slot(&dir, 1).unwrap();
         let loaded = SaveData::load_slot(&dir, 1).unwrap();
@@ -707,6 +717,8 @@ mod tests {
         );
         assert_eq!(loaded.learned_skills, vec!["eviscerate:2"]);
         assert_eq!(loaded.hotbar[0], "eviscerate");
+        assert_eq!(loaded.pet_transform, "5:perm");
+        assert_eq!(loaded.active_map, "2:1");
         let all = SaveData::list_slots(&dir);
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].slot, 1);
