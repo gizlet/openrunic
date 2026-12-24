@@ -573,18 +573,14 @@ fn start_zone_bgm(
     }
 }
 
-fn default_bgm_for_layout(layout_path: &str) -> &'static str {
+fn default_bgm_for_layout(layout_path: &str) -> String {
     let lower = layout_path.to_ascii_lowercase();
     if lower.contains("mainmenu") {
-        BGM_TITLE
-    } else if lower.contains("pass3") {
-        "music/1snow.ogg"
-    } else if lower.contains("act2") {
-        "music/2day.ogg"
+        BGM_TITLE.to_string()
     } else if lower.contains("act1_town") {
-        "music/Town.ogg"
+        "music/Town.ogg".to_string()
     } else {
-        "music/1day.ogg"
+        format!("music/{}", loader::bgm_for_zone(layout_path))
     }
 }
 
@@ -626,6 +622,8 @@ fn warp_to_layout(
     let prev_skills = world.skills.clone();
     let prev_quests = world.quests.clone();
     let prev_tp_return = world.town_portal_return.clone();
+    let prev_tp_map = world.town_portal_map.clone();
+    let prev_pet_transform = world.pet().and_then(|p| p.pet_transform.clone());
     let prev_vitals = world
         .player()
         .map(|p| (p.hp, p.max_hp, p.mp, p.max_mp, p.damage));
@@ -669,9 +667,29 @@ fn warp_to_layout(
         next_world.skills = prev_skills;
         next_world.quests = prev_quests;
         next_world.town_portal_return = prev_tp_return;
+        next_world.town_portal_map = prev_tp_map;
         next_world.quests.pending_tutorial = None;
         loader::recompute_world_stats(&mut next_world);
         loader::sync_player_equipment_visuals(v, pack, &mut next_world);
+        if let Some(tf) = prev_pet_transform {
+            if loader::apply_pet_fish_transform(
+                v,
+                pack,
+                &mut next_world,
+                tf.form_id,
+                tf.remaining.is_none(),
+            )
+            .is_some()
+            {
+                if let Some(pid) = next_world.pet_id {
+                    if let Some(pet) = next_world.entities.iter_mut().find(|e| e.id == pid) {
+                        if let Some(ref mut cur_tf) = pet.pet_transform {
+                            cur_tf.remaining = tf.remaining;
+                        }
+                    }
+                }
+            }
+        }
         if let (Some(p), Some((hp, max_hp, mp, max_mp, damage))) =
             (next_world.player_mut(), prev_vitals)
         {
@@ -689,7 +707,7 @@ fn warp_to_layout(
         audio,
         vfs,
         world,
-        bgm_override.or(Some(fallback_bgm)),
+        bgm_override.or(Some(fallback_bgm.as_str())),
         music_volume,
         current_bgm,
     );
@@ -721,6 +739,7 @@ fn build_save_data(world: &GameWorld) -> SaveData {
         pet_id: prof.pet_id,
         pet_name: prof.pet_name.clone(),
         difficulty: prof.difficulty,
+        ng_plus: prof.ng_plus,
         hardcore: prof.hardcore,
         dead: prof.dead,
         layout: world.scene.source_path.clone(),
@@ -748,12 +767,26 @@ fn build_save_data(world: &GameWorld) -> SaveData {
         completed_quests: world.quests.completed.clone(),
         seen_tutorials: world.quests.seen_tutorials.clone(),
         equipped_items: world.inventory.encode_equipped(),
+        weapon_set_b: world.inventory.encode_weapon_set_b(),
+        using_weapon_set_b: world.inventory.using_weapon_set_b,
         bag_items: world.inventory.encode_bag(),
         id_scrolls: world.inventory.id_scrolls,
         tp_scrolls: world.inventory.tp_scrolls,
         skill_points: world.skills.skill_points,
         learned_skills: world.skills.encode_ranks(),
         hotbar: world.skills.encode_hotbar(),
+        hero_spells: world.skills.hero_spells.clone(),
+        pet_spells: world.skills.pet_spells.clone(),
+        pet_transform: world
+            .pet()
+            .and_then(|p| p.pet_transform.as_ref())
+            .map(openrunic_world::PetTransform::encode_compact)
+            .unwrap_or_default(),
+        active_map: world
+            .active_map
+            .as_ref()
+            .map(openrunic_world::ActiveMapModifier::encode_compact)
+            .unwrap_or_default(),
         saved_epoch_secs: SaveData::now_epoch_secs(),
     }
 }
@@ -770,6 +803,7 @@ fn profile_from_save(save: &SaveData) -> PlayerProfile {
         pet_id: save.pet_id,
         pet_name: save.pet_name.clone(),
         difficulty: save.difficulty,
+        ng_plus: save.ng_plus,
         hardcore: save.hardcore,
         dead: save.dead,
         weapon_name: cls.weapon_name.to_string(),
@@ -811,7 +845,13 @@ fn apply_save_to_world(
         save.id_scrolls,
         save.tp_scrolls,
     );
+    world
+        .inventory
+        .restore_weapon_set_b(&save.weapon_set_b, save.using_weapon_set_b);
     world.inventory.ensure_starter_gear(save.class_id);
+    // Restore learned hero/pet spells BEFORE `skills.restore` so bound `spell:*` hotbar slots survive reload.
+    world.skills.hero_spells = save.hero_spells.clone();
+    world.skills.pet_spells = save.pet_spells.clone();
     world.skills.restore(
         save.class_id,
         save.skill_points,
@@ -829,9 +869,35 @@ fn apply_save_to_world(
     localize_world_profile(world, strings);
     world.quests.restore_active(&save.active_quests);
     world.quests.completed = save.completed_quests.clone();
+    world.quests.reconcile_campaign();
     world.quests.seen_tutorials = save.seen_tutorials.clone();
     world.quests.pending_tutorial = None;
     loader::apply_opened_props(world, &save.opened_props);
+    // Restore persisted pet fish transformation (permanent or timed) across reloads.
+    if let (Some(v), Some((form_id, rem))) = (
+        vfs,
+        openrunic_world::PetTransform::decode_compact(&save.pet_transform),
+    ) {
+        if loader::apply_pet_fish_transform(v, pack, world, form_id, rem.is_none()).is_some() {
+            if let Some(pid) = world.pet_id {
+                if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pid) {
+                    if let Some(ref mut tf) = pet.pet_transform {
+                        tf.remaining = rem;
+                    }
+                }
+            }
+        }
+    }
+    // Restore purchased Mapworks scroll level & modifiers when reloading inside an active map.
+    if !loader::zone_is_town(&world.scene.source_path) {
+        if let Some((scroll_idx, ng_plus)) =
+            openrunic_world::ActiveMapModifier::decode_compact(&save.active_map)
+        {
+            let map_mod = loader::mapworks_modifier(scroll_idx, ng_plus);
+            let prof_snap = world.profile.clone();
+            loader::apply_mapworks_modifier(world, &prof_snap, map_mod);
+        }
+    }
 
     let target_pos = Vec3::from_array(save.pos);
     let gy = world
@@ -943,6 +1009,7 @@ fn make_new_profile(
         pet_id,
         pet_name: pet_name.to_string(),
         difficulty: difficulty.min(3),
+        ng_plus: 0,
         hardcore,
         dead: false,
         weapon_name: cls.weapon_name.to_string(),
@@ -1124,6 +1191,7 @@ enum DialogAction {
     Gamble,
     Transmute,
     Respec,
+    Mapworks,
     Stash,
     Close,
 }
@@ -1223,14 +1291,19 @@ fn cast_town_portal(world: &mut GameWorld, zh: bool, toast: &mut Option<(String,
     let pz = ppos.z + fwd.z * 1.9;
     let gy = world.collision.sample_ground_y_near(px, pz, ppos.y);
     let portal_pos = Vec3::new(px, gy, pz);
+    let act = loader::act_for_zone(&world.scene.source_path);
+    let town_layout = loader::town_for_act(act);
+    let town_en = loader::zone_display_name(town_layout, false);
+    let town_zh = loader::zone_display_name(town_layout, true);
     world.town_portal = Some(TownPortal {
         pos: portal_pos,
-        dest_layout: loader::TOWN_ACT1_LAYOUT.to_string(),
+        dest_layout: town_layout.to_string(),
         dest_pos: None,
-        label_en: "Town Portal: Estherian Enclave".into(),
-        label_zh: "回城传送门：埃斯特里安飞地".into(),
+        label_en: format!("Town Portal: {town_en}"),
+        label_zh: format!("回城传送门：{town_zh}"),
     });
     world.town_portal_return = Some((world.scene.source_path.clone(), ppos));
+    world.town_portal_map = world.active_map.clone();
     world.particles.spawn_burst(
         portal_pos + Vec3::new(0.0, 1.0, 0.0),
         18,
@@ -1287,13 +1360,24 @@ fn build_dialog_options(speaker: &str, in_town: bool, zh: bool) -> Vec<(DialogAc
     let is_gambler = lc.contains("gambler") || lc.contains("basko");
     let is_transmuter = lc.contains("transmut") || lc.contains("stoker");
     let is_respec = lc.contains("respec") || lc.contains("mystic");
+    let is_mapworks = lc.contains("mapworks") || lc.contains("cartographer");
     let is_ench = lc.contains("enchanter") || lc.contains("borris") || lc.contains("alchemist");
     let is_shop = lc.contains("merchant")
         || lc.contains("vendor")
         || lc.contains("quartermaster")
         || lc.contains("trader")
         || lc.contains("smith");
-    if is_gambler {
+    if is_mapworks {
+        opts.push((
+            DialogAction::Mapworks,
+            if zh {
+                "地图工坊与多周目 (NG+)"
+            } else {
+                "Mapworks & New Game+"
+            }
+            .into(),
+        ));
+    } else if is_gambler {
         opts.push((
             DialogAction::Gamble,
             if zh { "神秘赌博" } else { "Gamble" }.into(),
@@ -1431,6 +1515,9 @@ enum AppScreen {
     Respec {
         cursor: usize,
     },
+    Mapworks {
+        cursor: usize,
+    },
     SharedStash {
         tab: usize,
         cursor: usize,
@@ -1463,6 +1550,7 @@ impl AppScreen {
             Self::Gamble { .. } => "gamble",
             Self::Transmute { .. } => "transmute",
             Self::Respec { .. } => "respec",
+            Self::Mapworks { .. } => "mapworks",
             Self::SharedStash { .. } => "stash",
             Self::Death { .. } => "death",
         }
@@ -1494,6 +1582,9 @@ enum PauseAction {
     Save,
     Bag,
     Skills,
+    SwapWeapons,
+    PetStance,
+    Mapworks,
     TownPortal,
     SendPet,
     Zones,
@@ -1516,6 +1607,7 @@ struct NavInput {
     bag: bool,
     skills: bool,
     portal: bool,
+    swap_weapons: bool,
     delete: bool,
     tab_l: bool,
     tab_r: bool,
@@ -1719,7 +1811,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         },
         Some("loading") => AppScreen::Loading {
             layout: opening_layout.clone(),
-            bgm: Some(default_bgm_for_layout(&opening_layout).into()),
+            bgm: Some(default_bgm_for_layout(&opening_layout)),
             zone_title: loader::zone_display_name(&opening_layout, zh),
             art_idx: loading_art_for(&opening_layout),
             preserve_player: false,
@@ -1767,6 +1859,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         },
         Some("transmute") => AppScreen::Transmute { cursor: 0 },
         Some("respec") => AppScreen::Respec { cursor: 0 },
+        Some("mapworks") => AppScreen::Mapworks { cursor: 0 },
         Some("stash") => AppScreen::SharedStash { tab: 0, cursor: 0 },
         Some("death") => AppScreen::Death {
             cursor: 0,
@@ -1932,9 +2025,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     };
     let mut current_bgm: Option<String> = None;
     let init_bgm = if matches!(screen, AppScreen::IntroCutscene { .. }) {
-        Some(BGM_INTRO)
+        Some(BGM_INTRO.to_string())
     } else if world.showcase_mode {
-        Some(BGM_TITLE)
+        Some(BGM_TITLE.to_string())
     } else {
         Some(default_bgm_for_layout(&world.scene.source_path))
     };
@@ -1942,7 +2035,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         &mut audio,
         vfs.as_ref(),
         &world,
-        init_bgm,
+        init_bgm.as_deref(),
         settings.music_volume,
         &mut current_bgm,
     );
@@ -1975,6 +2068,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     let mut rmb_down = false;
     let mut logical_w = args.width.max(1) as f32;
     let mut logical_h = args.height.max(1) as f32;
+    let mut pending_map_modifier: Option<openrunic_world::ActiveMapModifier> = None;
 
     if let (Some(ref mut rep), Some(p)) = (&mut replay, world.player()) {
         rep.reset_walk_tracking(p.transform.position.to_array());
@@ -2039,6 +2133,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             nav.skills = true;
                         } else if scancode == SCANCODE_T && is_playing {
                             nav.portal = true;
+                        } else if scancode == SCANCODE_Q && is_playing && !world.camera.free_cam {
+                            nav.swap_weapons = true;
                         } else if scancode == SCANCODE_UP || scancode == SCANCODE_W {
                             nav.up = true;
                         } else if scancode == SCANCODE_DOWN || scancode == SCANCODE_S {
@@ -2061,6 +2157,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             sim_in.cast_skill = Some(0);
                         } else if is_playing && scancode == SCANCODE_4 {
                             sim_in.cast_skill = Some(1);
+                        } else if is_playing && scancode == SCANCODE_4 + 1 {
+                            sim_in.cast_skill = Some(2);
                         } else if is_playing
                             && (scancode == SCANCODE_F
                                 || (scancode == SCANCODE_E && !world.camera.free_cam))
@@ -2209,7 +2307,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         sim_in.attack_pressed = true;
                     }
                     if gframe.presses[Button::Y as usize] {
-                        sim_in.cast_skill = Some(0);
+                        if gframe.mapped.down(Button::R1) {
+                            sim_in.cast_skill = Some(2);
+                        } else {
+                            sim_in.cast_skill = Some(0);
+                        }
                     }
                     if gframe.presses[Button::B as usize] {
                         sim_in.cast_skill = Some(1);
@@ -2402,11 +2504,39 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             PauseAction::Skills,
             strings.tr("Skill Tree", "技能树").to_string(),
         ));
-        let in_town_now = world
-            .scene
-            .source_path
-            .to_ascii_lowercase()
-            .contains("town");
+        pause_actions.push((
+            PauseAction::SwapWeapons,
+            if zh {
+                format!(
+                    "切换武器组 [{}] (Q)",
+                    if world.inventory.using_weapon_set_b {
+                        "II"
+                    } else {
+                        "I"
+                    }
+                )
+            } else {
+                format!(
+                    "Swap Weapon Set [{}] (Q)",
+                    if world.inventory.using_weapon_set_b {
+                        "II"
+                    } else {
+                        "I"
+                    }
+                )
+            },
+        ));
+        if let Some(stance_lbl) = world.pet().map(|p| p.pet_stance.label(zh)) {
+            pause_actions.push((
+                PauseAction::PetStance,
+                if zh {
+                    format!("宠物姿态：{stance_lbl}")
+                } else {
+                    format!("Pet Stance: {stance_lbl}")
+                },
+            ));
+        }
+        let in_town_now = loader::zone_is_town(&world.scene.source_path);
         if !in_town_now
             && world.inventory.tp_scrolls > 0
             && vfs
@@ -2439,6 +2569,28 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             ));
         }
         if !available_zones.is_empty() {
+            pause_actions.push((
+                PauseAction::Mapworks,
+                if zh {
+                    format!(
+                        "地图工坊 / 多周目{}",
+                        if world.profile.ng_plus > 0 {
+                            format!(" [{}]", world.profile.ng_plus_label())
+                        } else {
+                            String::new()
+                        }
+                    )
+                } else {
+                    format!(
+                        "Mapworks / NG+{}",
+                        if world.profile.ng_plus > 0 {
+                            format!(" [{}]", world.profile.ng_plus_label())
+                        } else {
+                            String::new()
+                        }
+                    )
+                },
+            ));
             pause_actions.push((
                 PauseAction::Zones,
                 strings.tr("Waypoint Travel", "传送点旅行").to_string(),
@@ -2506,6 +2658,33 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     });
                 } else if nav.portal && cast_town_portal(&mut world, zh, &mut toast) {
                     play_click(&mut audio, vfs.as_ref());
+                } else if nav.swap_weapons && world.inventory.swap_weapon_set() {
+                    loader::recompute_world_stats(&mut world);
+                    if let Some(ref v) = vfs {
+                        loader::sync_player_equipment_visuals(v, pack.as_ref(), &mut world);
+                        if let (Some(pid), Some(r), Some(g)) =
+                            (world.player_id, renderer.as_mut(), gpu.as_mut())
+                        {
+                            r.evict_entity(g, pid);
+                        }
+                    }
+                    play_click(&mut audio, vfs.as_ref());
+                    let set_tag = if world.inventory.using_weapon_set_b {
+                        "II"
+                    } else {
+                        "I"
+                    };
+                    toast = Some((
+                        if zh {
+                            format!("已切换至武器组 {set_tag}：{}", world.profile.weapon_name)
+                        } else {
+                            format!(
+                                "Swapped to Weapon Set {set_tag}: {}",
+                                world.profile.weapon_name
+                            )
+                        },
+                        1.8,
+                    ));
                 }
             }
             AppScreen::MainMenu { cursor } => {
@@ -2535,7 +2714,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 next_screen = Some(AppScreen::Loading {
                                     zone_title: loader::zone_display_name(&lp, zh),
                                     art_idx: loading_art_for(&lp),
-                                    bgm: Some(default_bgm_for_layout(&lp).into()),
+                                    bgm: Some(default_bgm_for_layout(&lp)),
                                     layout: lp,
                                     preserve_player: false,
                                     pending_profile: Some(Box::new(profile_from_save(&sd))),
@@ -2698,7 +2877,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         next_screen = Some(AppScreen::Loading {
                             zone_title: loader::zone_display_name(&opening_layout, zh),
                             art_idx: loading_art_for(&opening_layout),
-                            bgm: Some(default_bgm_for_layout(&opening_layout).into()),
+                            bgm: Some(default_bgm_for_layout(&opening_layout)),
                             layout: opening_layout.clone(),
                             preserve_player: false,
                             pending_profile: Some(Box::new(prof)),
@@ -2788,7 +2967,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             next_screen = Some(AppScreen::Loading {
                                 zone_title: loader::zone_display_name(&lp, zh),
                                 art_idx: loading_art_for(&lp),
-                                bgm: Some(default_bgm_for_layout(&lp).into()),
+                                bgm: Some(default_bgm_for_layout(&lp)),
                                 layout: lp,
                                 preserve_player: false,
                                 pending_profile: Some(Box::new(profile_from_save(&sd))),
@@ -2827,7 +3006,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     next_screen = Some(AppScreen::Loading {
                         zone_title: loader::zone_display_name(&lp, zh),
                         art_idx: loading_art_for(&lp),
-                        bgm: Some(default_bgm_for_layout(&lp).into()),
+                        bgm: Some(default_bgm_for_layout(&lp)),
                         layout: lp,
                         preserve_player: false,
                         pending_profile: Some(pending_profile.clone()),
@@ -2962,7 +3141,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         next_screen = Some(AppScreen::Loading {
                             zone_title: loader::zone_display_name(&lp, zh),
                             art_idx: loading_art_for(&lp),
-                            bgm: Some(default_bgm_for_layout(&lp).into()),
+                            bgm: Some(default_bgm_for_layout(&lp)),
                             layout: lp,
                             preserve_player: *from_pause,
                             pending_profile: None,
@@ -3051,6 +3230,61 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     cursor: 0,
                                 });
                             }
+                            PauseAction::SwapWeapons => {
+                                if world.inventory.swap_weapon_set() {
+                                    loader::recompute_world_stats(&mut world);
+                                    if let Some(ref v) = vfs {
+                                        loader::sync_player_equipment_visuals(
+                                            v,
+                                            pack.as_ref(),
+                                            &mut world,
+                                        );
+                                        if let (Some(pid), Some(r), Some(g)) =
+                                            (world.player_id, renderer.as_mut(), gpu.as_mut())
+                                        {
+                                            r.evict_entity(g, pid);
+                                        }
+                                    }
+                                    let set_tag = if world.inventory.using_weapon_set_b {
+                                        "II"
+                                    } else {
+                                        "I"
+                                    };
+                                    toast = Some((
+                                        if zh {
+                                            format!(
+                                                "已切换至武器组 {set_tag}：{}",
+                                                world.profile.weapon_name
+                                            )
+                                        } else {
+                                            format!(
+                                                "Swapped to Weapon Set {set_tag}: {}",
+                                                world.profile.weapon_name
+                                            )
+                                        },
+                                        2.0,
+                                    ));
+                                }
+                                next_screen = Some(AppScreen::Playing);
+                            }
+                            PauseAction::PetStance => {
+                                if let Some(pid) = world.pet_id {
+                                    if let Some(pet) =
+                                        world.entities.iter_mut().find(|e| e.id == pid)
+                                    {
+                                        pet.pet_stance = pet.pet_stance.next();
+                                        let lbl = pet.pet_stance.label(zh);
+                                        toast = Some((
+                                            if zh {
+                                                format!("宠物姿态切换为：{lbl}")
+                                            } else {
+                                                format!("Pet stance set to: {lbl}")
+                                            },
+                                            1.8,
+                                        ));
+                                    }
+                                }
+                            }
                             PauseAction::TownPortal => {
                                 if cast_town_portal(&mut world, zh, &mut toast) {
                                     play_click(&mut audio, vfs.as_ref());
@@ -3099,6 +3333,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     ));
                                 }
                                 next_screen = Some(AppScreen::Playing);
+                            }
+                            PauseAction::Mapworks => {
+                                next_screen = Some(AppScreen::Mapworks { cursor: 0 });
                             }
                             PauseAction::Zones => {
                                 next_screen = Some(AppScreen::ZoneSelect {
@@ -3182,6 +3419,96 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     1.8,
                                 ));
                             }
+                        } else if let ItemKind::Fish { form_id, permanent } = it.kind {
+                            if let Some(ref v) = vfs {
+                                if let Some((en, cn)) = loader::apply_pet_fish_transform(
+                                    v,
+                                    pack.as_ref(),
+                                    &mut world,
+                                    form_id,
+                                    permanent,
+                                ) {
+                                    if let (Some(pet_id), Some(r), Some(g)) =
+                                        (world.pet_id, renderer.as_mut(), gpu.as_mut())
+                                    {
+                                        r.evict_entity(g, pet_id);
+                                    }
+                                    world.inventory.bag.remove(sel_idx);
+                                    play_click(&mut audio, vfs.as_ref());
+                                    toast = Some((
+                                        if zh {
+                                            format!(
+                                                "宠物吃下鱼获，变身为【{cn}】{}！",
+                                                if permanent {
+                                                    "（永久）"
+                                                } else {
+                                                    "（120秒）"
+                                                }
+                                            )
+                                        } else {
+                                            format!(
+                                                "Pet transformed into {en}{}!",
+                                                if permanent { " (Permanent)" } else { " (120s)" }
+                                            )
+                                        },
+                                        2.6,
+                                    ));
+                                }
+                            }
+                        } else if let ItemKind::SpellScroll { spell_id } = it.kind {
+                            let (key, en, cn) = openrunic_world::spell_scroll_info(spell_id);
+                            if world.skills.learn_spell_scroll(key, false) {
+                                let sid = openrunic_world::shared_spell_id(key);
+                                let bound_note = match world.skills.hotbar_slot_of(&sid) {
+                                    Some(0) => {
+                                        if zh {
+                                            "并自动绑定至 [Y/3]"
+                                        } else {
+                                            " (bound to [Y/3])"
+                                        }
+                                    }
+                                    Some(1) => {
+                                        if zh {
+                                            "并自动绑定至 [B/4]"
+                                        } else {
+                                            " (bound to [B/4])"
+                                        }
+                                    }
+                                    Some(2) => {
+                                        if zh {
+                                            "并自动绑定至 [R1+Y/5]"
+                                        } else {
+                                            " (bound to [R1+Y/5])"
+                                        }
+                                    }
+                                    _ => {
+                                        if zh {
+                                            "（可在技能→通用法术中绑定）"
+                                        } else {
+                                            " (bind in Skills -> Spells)"
+                                        }
+                                    }
+                                };
+                                world.inventory.bag.remove(sel_idx);
+                                play_click(&mut audio, vfs.as_ref());
+                                toast = Some((
+                                    if zh {
+                                        format!("主角习得 {cn}{bound_note}")
+                                    } else {
+                                        format!("Hero learned {en}{bound_note}")
+                                    },
+                                    2.6,
+                                ));
+                            } else {
+                                toast = Some((
+                                    if zh {
+                                        format!("主角已学会 {cn}（按 X 可教给宠物）")
+                                    } else {
+                                        format!("Hero already knows {en} (press X to teach Pet)")
+                                    },
+                                    2.2,
+                                ));
+                            }
                         } else if matches!(it.kind, ItemKind::Gem { .. }) {
                             if let Some(target_name) =
                                 world.inventory.socket_gem_into_equipped(sel_idx)
@@ -3230,22 +3557,49 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 }
                 if nav.action {
                     if sel_idx < world.inventory.bag.len() {
-                        let dropped = world.inventory.bag.remove(sel_idx);
-                        let dname = dropped.display_name(zh);
-                        let dpos = world
-                            .player()
-                            .map(|p| p.transform.position + Vec3::new(0.4, 0.0, 0.4))
-                            .unwrap_or(Vec3::ZERO);
-                        world.spawn_ground_loot(dpos, Some(dropped), 0);
-                        play_click(&mut audio, vfs.as_ref());
-                        toast = Some((
-                            if zh {
-                                format!("已丢弃：{dname}")
+                        if let ItemKind::SpellScroll { spell_id } =
+                            world.inventory.bag[sel_idx].kind
+                        {
+                            let (key, en, cn) = openrunic_world::spell_scroll_info(spell_id);
+                            if world.skills.learn_spell_scroll(key, true) {
+                                world.inventory.bag.remove(sel_idx);
+                                play_click(&mut audio, vfs.as_ref());
+                                toast = Some((
+                                    if zh {
+                                        format!("宠物已习得 {cn}！战斗中将自动施放")
+                                    } else {
+                                        format!("Pet learned {en}! Will auto-cast in combat")
+                                    },
+                                    2.4,
+                                ));
                             } else {
-                                format!("Dropped: {dname}")
-                            },
-                            1.6,
-                        ));
+                                toast = Some((
+                                    if zh {
+                                        format!("宠物已学会 {cn}")
+                                    } else {
+                                        format!("Pet already knows {en}")
+                                    },
+                                    1.8,
+                                ));
+                            }
+                        } else {
+                            let dropped = world.inventory.bag.remove(sel_idx);
+                            let dname = dropped.display_name(zh);
+                            let dpos = world
+                                .player()
+                                .map(|p| p.transform.position + Vec3::new(0.4, 0.0, 0.4))
+                                .unwrap_or(Vec3::ZERO);
+                            world.spawn_ground_loot(dpos, Some(dropped), 0);
+                            play_click(&mut audio, vfs.as_ref());
+                            toast = Some((
+                                if zh {
+                                    format!("已丢弃：{dname}")
+                                } else {
+                                    format!("Dropped: {dname}")
+                                },
+                                1.6,
+                            ));
+                        }
                     } else if world.inventory.tp_scrolls > 0
                         && vfs
                             .as_ref()
@@ -3269,7 +3623,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         next_screen = Some(AppScreen::Loading {
                             zone_title: loader::zone_display_name(&lp, zh),
                             art_idx: 1,
-                            bgm: Some(default_bgm_for_layout(&lp).into()),
+                            bgm: Some(default_bgm_for_layout(&lp)),
                             layout: lp,
                             preserve_player: true,
                             pending_profile: None,
@@ -3301,22 +3655,32 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             }
             AppScreen::SkillTree { tree_idx, cursor } => {
                 if nav.tab_l || nav.left {
-                    *tree_idx = (*tree_idx + 2) % 3;
+                    *tree_idx = (*tree_idx + 3) % 4;
                     *cursor = 0;
                     play_click(&mut audio, vfs.as_ref());
                 }
                 if nav.tab_r || nav.right {
-                    *tree_idx = (*tree_idx + 1) % 3;
+                    *tree_idx = (*tree_idx + 1) % 4;
                     *cursor = 0;
                     play_click(&mut audio, vfs.as_ref());
                 }
-                let ids: Vec<String> = world
-                    .skills
-                    .defs
-                    .iter()
-                    .filter(|d| d.tree_idx == *tree_idx % 3)
-                    .map(|d| d.id.clone())
-                    .collect();
+                let is_spell_tab = *tree_idx % 4 == 3;
+                let ids: Vec<String> = if is_spell_tab {
+                    world
+                        .skills
+                        .spell_defs
+                        .iter()
+                        .map(|d| d.id.clone())
+                        .collect()
+                } else {
+                    world
+                        .skills
+                        .defs
+                        .iter()
+                        .filter(|d| d.tree_idx == *tree_idx % 4)
+                        .map(|d| d.id.clone())
+                        .collect()
+                };
                 if !ids.is_empty() {
                     if nav.up {
                         *cursor = (*cursor + ids.len() - 1) % ids.len();
@@ -3328,7 +3692,41 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                     let sid = &ids[*cursor % ids.len()];
                     if nav.confirm {
-                        if world.skills.learn(sid) {
+                        if is_spell_tab {
+                            if world.skills.rank(sid) > 0 {
+                                let cur_slot = world.skills.hotbar_slot_of(sid);
+                                let next_slot = match cur_slot {
+                                    Some(0) => 1,
+                                    Some(1) => 2,
+                                    _ => 0,
+                                };
+                                if world.skills.bind_hotbar(next_slot, sid) {
+                                    play_click(&mut audio, vfs.as_ref());
+                                    let key = match next_slot {
+                                        0 => "Y/3",
+                                        1 => "B/4",
+                                        _ => "R1+Y/5",
+                                    };
+                                    toast = Some((
+                                        if zh {
+                                            format!("法术已绑定至按键 [{key}]")
+                                        } else {
+                                            format!("Spell bound to [{key}]")
+                                        },
+                                        1.6,
+                                    ));
+                                }
+                            } else {
+                                toast = Some((
+                                    if zh {
+                                        "需在背包中阅读对应法术卷轴习得".into()
+                                    } else {
+                                        "Read the matching Spell Scroll in Bag to learn".into()
+                                    },
+                                    2.0,
+                                ));
+                            }
+                        } else if world.skills.learn(sid) {
                             loader::recompute_world_stats(&mut world);
                             play_click(&mut audio, vfs.as_ref());
                             let dname = world
@@ -3359,7 +3757,13 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         if world.skills.rank(sid) == 0 {
                             toast = Some((
                                 if zh {
-                                    "请先学习该技能".into()
+                                    if is_spell_tab {
+                                        "需先阅读对应法术卷轴习得".into()
+                                    } else {
+                                        "请先学习该技能".into()
+                                    }
+                                } else if is_spell_tab {
+                                    "Learn this spell from a Spell Scroll first".into()
                                 } else {
                                     "Learn this skill first".into()
                                 },
@@ -3369,12 +3773,16 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             let cur_slot = world.skills.hotbar_slot_of(sid);
                             let next_slot = match cur_slot {
                                 Some(0) => 1,
-                                Some(1) => 0,
+                                Some(1) => 2,
                                 _ => 0,
                             };
                             if world.skills.bind_hotbar(next_slot, sid) {
                                 play_click(&mut audio, vfs.as_ref());
-                                let key = if next_slot == 0 { "Y" } else { "B" };
+                                let key = match next_slot {
+                                    0 => "Y/3",
+                                    1 => "B/4",
+                                    _ => "R1+Y/5",
+                                };
                                 toast = Some((
                                     if zh {
                                         format!("已绑定至按键 [{key}]")
@@ -3429,6 +3837,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         },
                         DialogAction::Transmute => AppScreen::Transmute { cursor: 0 },
                         DialogAction::Respec => AppScreen::Respec { cursor: 0 },
+                        DialogAction::Mapworks => AppScreen::Mapworks { cursor: 0 },
                         DialogAction::Stash => AppScreen::SharedStash { tab: 0, cursor: 0 },
                         DialogAction::Close => AppScreen::Playing,
                     });
@@ -3745,7 +4154,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 }
             }
             AppScreen::Transmute { cursor } => {
-                let n = 3usize;
+                let n = 4usize;
                 if *cursor >= n {
                     *cursor = 0;
                 }
@@ -3887,6 +4296,91 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 ));
                             }
                         }
+                        2 => {
+                            // Authentic TL2 recipe: `2sets_1randomset.dat` (2 Set Items -> 1 Random Set Item).
+                            let set_indices: Vec<usize> = world
+                                .inventory
+                                .bag
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, it)| it.set_id.is_some())
+                                .map(|(i, _)| i)
+                                .take(2)
+                                .collect();
+                            if set_indices.len() < 2 {
+                                toast = Some((
+                                    if zh {
+                                        "需要背包中至少 2 件套装装备".into()
+                                    } else {
+                                        "Need 2 Set items in bag".into()
+                                    },
+                                    1.8,
+                                ));
+                            } else if world.profile.gold < 80 {
+                                toast = Some((
+                                    if zh {
+                                        "金币不足（需要 80G）".into()
+                                    } else {
+                                        "Need 80G to transmute set".into()
+                                    },
+                                    1.8,
+                                ));
+                            } else {
+                                let mut lvl = world.profile.level.max(1);
+                                for &idx in set_indices.iter().rev() {
+                                    let rem = world.inventory.bag.remove(idx);
+                                    lvl = lvl.max(rem.level);
+                                }
+                                world.profile.gold -= 80;
+                                let uid = world.inventory.alloc_uid();
+                                let seed = world.profile.world_seed ^ uid.wrapping_mul(0x517c_c1b7);
+                                // Restrict Set Transmutation strictly to equippable gear slots (never a Gem!).
+                                const SET_EQUIP_SLOTS: [ItemSlotTag; 10] = [
+                                    ItemSlotTag::MainHand,
+                                    ItemSlotTag::OffHand,
+                                    ItemSlotTag::Helm,
+                                    ItemSlotTag::Chest,
+                                    ItemSlotTag::Shoulders,
+                                    ItemSlotTag::Gloves,
+                                    ItemSlotTag::Belt,
+                                    ItemSlotTag::Boots,
+                                    ItemSlotTag::Amulet,
+                                    ItemSlotTag::Ring,
+                                ];
+                                let tag = SET_EQUIP_SLOTS[(seed as usize) % SET_EQUIP_SLOTS.len()];
+                                let tpl = match (item_db.as_mut(), vfs.as_ref()) {
+                                    (Some(db), Some(v)) => db.pick_slot(v, tag, seed),
+                                    _ => None,
+                                };
+                                let mut forged =
+                                    roll_loot_item(lvl + 1, seed, 200, tag, tpl.as_ref());
+                                if forged.rarity < Rarity::Rare {
+                                    forged.rarity = Rarity::Rare;
+                                }
+                                let pool = [
+                                    "estherian_valor",
+                                    "desert_nomad",
+                                    "grunnheim_forge",
+                                    "clockwork_sovereign",
+                                ];
+                                forged.set_id =
+                                    Some(pool[(seed as usize) % pool.len()].to_string());
+                                forged.identified = true;
+                                forged.uid = uid;
+                                let nm = forged.name.clone();
+                                world.inventory.add_to_bag(forged);
+                                need_save = true;
+                                play_click(&mut audio, vfs.as_ref());
+                                toast = Some((
+                                    if zh {
+                                        format!("套装合成成功：{nm}！")
+                                    } else {
+                                        format!("Set Transmuted: {nm}!")
+                                    },
+                                    2.4,
+                                ));
+                            }
+                        }
                         _ => {
                             if world.profile.potions_hp < 2 || world.profile.potions_mp < 2 {
                                 toast = Some((
@@ -3912,15 +4406,39 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 world.profile.gold -= 20;
                                 world.inventory.tp_scrolls += 2;
                                 world.inventory.id_scrolls += 2;
+                                let uid = world.inventory.alloc_uid();
+                                let scroll = openrunic_world::roll_spell_scroll(
+                                    world.profile.world_seed ^ uid,
+                                    uid,
+                                );
+                                let sname = scroll.name.clone();
+                                let dropped_floor = !world.inventory.add_to_bag(scroll.clone());
+                                if dropped_floor {
+                                    let dpos = world
+                                        .player()
+                                        .map(|p| p.transform.position + Vec3::new(0.4, 0.0, 0.4))
+                                        .unwrap_or(Vec3::ZERO);
+                                    world.spawn_ground_loot(dpos, Some(scroll), 0);
+                                }
                                 need_save = true;
                                 play_click(&mut audio, vfs.as_ref());
                                 toast = Some((
                                     if zh {
-                                        "提炼成功：+2 回城卷轴，+2 鉴定卷轴！".into()
+                                        if dropped_floor {
+                                            format!(
+                                                "提炼成功：+2 回城/鉴定卷轴，背包已满，{sname} 已掉落脚边！"
+                                            )
+                                        } else {
+                                            format!("提炼成功：+2 回城/鉴定卷轴 + {sname}！")
+                                        }
+                                    } else if dropped_floor {
+                                        format!(
+                                            "Distilled +2 TP/ID Scrolls ({sname} dropped on ground — bag full)!"
+                                        )
                                     } else {
-                                        "Distilled +2 Portal Scrolls & +2 ID Scrolls!".into()
+                                        format!("Distilled +2 TP/ID Scrolls + {sname}!")
                                     },
-                                    2.2,
+                                    2.4,
                                 ));
                             }
                         }
@@ -3981,6 +4499,109 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     } else {
                         play_click(&mut audio, vfs.as_ref());
                         next_screen = Some(AppScreen::Playing);
+                    }
+                }
+                if nav.cancel || nav.pause {
+                    play_click(&mut audio, vfs.as_ref());
+                    next_screen = Some(AppScreen::Playing);
+                }
+            }
+            AppScreen::Mapworks { cursor } => {
+                let n = loader::MAPWORKS_SCROLLS.len() + 1;
+                if *cursor >= n {
+                    *cursor = 0;
+                }
+                if nav.up {
+                    *cursor = (*cursor + n - 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.down {
+                    *cursor = (*cursor + 1) % n;
+                    play_click(&mut audio, vfs.as_ref());
+                }
+                if nav.confirm {
+                    if *cursor < loader::MAPWORKS_SCROLLS.len() {
+                        let (en, cn, tpl, _base_lv) = loader::MAPWORKS_SCROLLS[*cursor];
+                        let map_mod = loader::mapworks_modifier(*cursor, world.profile.ng_plus);
+                        let cost = 150 + (*cursor as u32) * 50;
+                        if world.profile.gold < cost {
+                            toast = Some((
+                                if zh {
+                                    format!("金币不足（需要 {cost}G）")
+                                } else {
+                                    format!("Need {cost}G to buy map scroll")
+                                },
+                                1.8,
+                            ));
+                        } else if vfs.as_ref().is_some_and(|v| v.exists(tpl)) {
+                            world.profile.gold -= cost;
+                            world.profile.world_seed = world
+                                .profile
+                                .world_seed
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
+                            let lv = map_mod.level;
+                            pending_map_modifier = Some(map_mod);
+                            need_save = true;
+                            play_click(&mut audio, vfs.as_ref());
+                            tip_counter += 1;
+                            let lp = tpl.to_string();
+                            next_screen = Some(AppScreen::Loading {
+                                zone_title: format!("{} (Lv.{lv})", if zh { cn } else { en }),
+                                art_idx: loading_art_for(&lp),
+                                bgm: Some(default_bgm_for_layout(&lp)),
+                                layout: lp,
+                                preserve_player: true,
+                                pending_profile: None,
+                                pending_save: None,
+                                is_new_game: false,
+                                frames_shown: 0,
+                            });
+                        }
+                    } else if world.profile.ng_plus >= 5 {
+                        toast = Some((
+                            if zh {
+                                "已达到最高周目 NG+++++！".into()
+                            } else {
+                                "Already at maximum NG+++++ cycle!".into()
+                            },
+                            2.2,
+                        ));
+                    } else {
+                        world.profile.ng_plus = (world.profile.ng_plus + 1).min(5);
+                        world.profile.world_seed = world
+                            .profile
+                            .world_seed
+                            .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                            .wrapping_add(1);
+                        world.profile.opened_props.clear();
+                        world.quests.reset_for_ng_plus();
+                        need_save = true;
+                        let ng_lbl = world.profile.ng_plus_label();
+                        play_click(&mut audio, vfs.as_ref());
+                        toast = Some((
+                            if zh {
+                                format!("开启 {ng_lbl}！保留角色装备与技能，世界全面强化！")
+                            } else {
+                                format!("Entered {ng_lbl}! Hero & gear kept — monsters scaled up!")
+                            },
+                            3.5,
+                        ));
+                        let lp = loader::OPENING_LAYOUT.to_string();
+                        next_screen = Some(AppScreen::Loading {
+                            zone_title: format!(
+                                "{} [{ng_lbl}]",
+                                loader::zone_display_name(&lp, zh)
+                            ),
+                            art_idx: loading_art_for(&lp),
+                            bgm: Some(default_bgm_for_layout(&lp)),
+                            layout: lp,
+                            preserve_player: true,
+                            pending_profile: None,
+                            pending_save: None,
+                            is_new_game: false,
+                            frames_shown: 0,
+                        });
                     }
                 }
                 if nav.cancel || nav.pause {
@@ -4283,6 +4904,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 ..
             } = std::mem::replace(&mut screen, AppScreen::Playing)
             {
+                let active_map_to_apply = pending_map_modifier.take();
                 if vfs.is_some() {
                     if let Err(e) = warp_to_layout(
                         &layout,
@@ -4312,6 +4934,21 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             },
                             2.4,
                         ));
+                    } else if let Some(map_mod) = active_map_to_apply {
+                        let summary = if zh {
+                            format!(
+                                "{} (Lv.{}) · {}",
+                                map_mod.title_zh, map_mod.level, map_mod.summary_zh
+                            )
+                        } else {
+                            format!(
+                                "{} (Lv.{}) · {}",
+                                map_mod.title_en, map_mod.level, map_mod.summary_en
+                            )
+                        };
+                        let prof_snap = world.profile.clone();
+                        loader::apply_mapworks_modifier(&mut world, &prof_snap, map_mod);
+                        toast = Some((summary, 3.6));
                     }
                 } else {
                     world.showcase_mode = false;
@@ -4355,8 +4992,16 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     if lower.contains("pass1") {
                         world.quests.trigger_tutorial(TUT_MOVE);
                     }
-                    if lower.contains("act1_town") {
-                        advance_quest(&mut world, "enter_town", 1, zh, &mut toast);
+                    if loader::zone_is_town(&lower) {
+                        if lower.contains("act1_town") {
+                            advance_quest(&mut world, "enter_town", 1, zh, &mut toast);
+                        } else if lower.contains("act2_town") {
+                            advance_quest(&mut world, "visit_act2_town", 1, zh, &mut toast);
+                        } else if lower.contains("act3_town") {
+                            advance_quest(&mut world, "visit_act3_town", 1, zh, &mut toast);
+                        } else if lower.contains("act4_town") {
+                            advance_quest(&mut world, "visit_act4_town", 1, zh, &mut toast);
+                        }
                         // Spawn a glowing bidirectional return portal beside town spawn if the
                         // hero arrived from a field/dungeon Town Portal.
                         if let Some((ref ret_layout, ret_pos)) = world.town_portal_return.clone() {
@@ -4381,10 +5026,36 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         }
                     } else if lower.contains("pass2") {
                         advance_quest(&mut world, "visit_pass2", 1, zh, &mut toast);
+                    } else if lower.contains("defiledcrypt") {
+                        advance_quest(&mut world, "visit_crypt", 1, zh, &mut toast);
                     } else if lower.contains("pass3") || lower.contains("crow") {
                         advance_quest(&mut world, "visit_pass3", 1, zh, &mut toast);
                     } else if lower.contains("esthshrine") || lower.contains("wellspring") {
                         advance_quest(&mut world, "visit_wellspring", 1, zh, &mut toast);
+                    } else if lower.contains("ossean") {
+                        advance_quest(&mut world, "visit_ossean", 1, zh, &mut toast);
+                    } else if lower.contains("manticore") {
+                        advance_quest(&mut world, "visit_manticore", 1, zh, &mut toast);
+                    } else if lower.contains("salt_barren") {
+                        advance_quest(&mut world, "visit_salt_barrens", 1, zh, &mut toast);
+                    } else if lower.contains("genie") {
+                        advance_quest(&mut world, "visit_luminous", 1, zh, &mut toast);
+                    } else if lower.contains("vaultofsouls") {
+                        advance_quest(&mut world, "visit_vault_souls", 1, zh, &mut toast);
+                    } else if lower.contains("blightbog") {
+                        advance_quest(&mut world, "visit_blightbogs", 1, zh, &mut toast);
+                    } else if lower.contains("scrapworks") {
+                        advance_quest(&mut world, "visit_scrapworks", 1, zh, &mut toast);
+                    } else if lower.contains("sundered") {
+                        advance_quest(&mut world, "visit_battlefield", 1, zh, &mut toast);
+                    } else if lower.contains("warforge") {
+                        advance_quest(&mut world, "visit_warforge", 1, zh, &mut toast);
+                    } else if lower.contains("alchemist") {
+                        advance_quest(&mut world, "visit_alchemist", 1, zh, &mut toast);
+                    } else if lower.contains("finalboss") {
+                        advance_quest(&mut world, "visit_final_boss", 1, zh, &mut toast);
+                    } else if lower.contains("clockwork") {
+                        advance_quest(&mut world, "visit_clockwork", 1, zh, &mut toast);
                     }
                     if let Some(ret_pos) = pending_portal_dest_pos.take() {
                         let gy = world
@@ -4419,13 +5090,37 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         );
                     }
                     let zname = loader::zone_display_name(&layout, zh);
+                    let act_num = loader::act_for_zone(&layout);
+                    let act_banner = if act_num == 2 && lower.contains("act2_town") {
+                        Some(if zh {
+                            "第二幕 · 魔力荒原：抵达泽拉菲什，追寻曼提柯尔与灯神之谜！"
+                        } else {
+                            "Act II · Mana Wastes: Welcome to Zeryphesh — hunt the Manticore & Djinni!"
+                        })
+                    } else if act_num == 3 && lower.contains("act3_town") {
+                        Some(if zh {
+                            "第三幕 · 格伦海姆：集结帝国营地，穿越疫病沼泽与战争熔炉！"
+                        } else {
+                            "Act III · Grunnheim: Rally at Imperial Camp and storm the Warforge!"
+                        })
+                    } else if act_num == 4 && lower.contains("act4_town") {
+                        Some(if zh {
+                            "第四幕 · 发条核心：自矿井营地深入发条核心，终结冥王奥达克！"
+                        } else {
+                            "Act IV · Clockwork Core: Descend into the Core to face the Netherlord!"
+                        })
+                    } else {
+                        None
+                    };
                     toast = Some((
-                        if zh {
+                        if let Some(banner) = act_banner {
+                            banner.to_string()
+                        } else if zh {
                             format!("进入 {zname}")
                         } else {
                             format!("Entered {zname}")
                         },
-                        2.2,
+                        if act_banner.is_some() { 3.6 } else { 2.2 },
                     ));
                 }
                 if let (Some(ref mut rep), Some(p)) = (&mut replay, world.player()) {
@@ -4469,6 +5164,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             | AppScreen::Gamble { .. }
             | AppScreen::Transmute { .. }
             | AppScreen::Respec { .. }
+            | AppScreen::Mapworks { .. }
             | AppScreen::SharedStash { .. }
             | AppScreen::ZoneSelect { .. }
             | AppScreen::Death { .. } => Vec::new(),
@@ -4498,12 +5194,41 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         for ev in events {
             match ev {
                 SimEvent::AttackSwing { attacker } => {
-                    let wp = world
-                        .entities
-                        .iter()
-                        .find(|e| e.id == attacker)
-                        .map(|e| e.transform.position);
-                    play_bank_sfx(&mut audio, "SwordSwing", SFX_SWING, 0.90, wp);
+                    let wp = world.entities.iter().find(|e| e.id == attacker).map(|e| {
+                        (
+                            e.transform.position,
+                            e.facing_yaw,
+                            e.id == world.player_id.unwrap_or(u32::MAX),
+                        )
+                    });
+                    play_bank_sfx(&mut audio, "SwordSwing", SFX_SWING, 0.90, wp.map(|x| x.0));
+                    if let Some((ppos, yaw, true)) = wp {
+                        let hit_center = ppos + Vec3::new(yaw.sin() * 1.4, 0.0, yaw.cos() * 1.4);
+                        let broken = world.logic.hit_destructibles(hit_center, 1.8);
+                        for (bid, _lbl, bpos, btier) in broken {
+                            let g = 8 + (btier as u32) * 10 + world.profile.level * 3;
+                            world.profile.gold += g;
+                            world.particles.spawn_burst(
+                                bpos + Vec3::new(0.0, 0.7, 0.0),
+                                12,
+                                [0.85, 0.62, 0.30, 1.0],
+                                3.8,
+                            );
+                            world.push_floating_text(
+                                bpos + Vec3::new(0.0, 1.3, 0.0),
+                                if zh {
+                                    format!("+{g} 金币")
+                                } else {
+                                    format!("+{g} Gold")
+                                },
+                                [1.0, 0.88, 0.32, 1.0],
+                            );
+                            if (bid ^ world.profile.world_seed) % 4 == 0 {
+                                world.profile.potions_hp += 1;
+                            }
+                            play_bank_sfx(&mut audio, "WoodBreak", SFX_CHEST, 0.7, Some(bpos));
+                        }
+                    }
                 }
                 SimEvent::EntityHit { target, .. } => {
                     let wp = world
@@ -4522,11 +5247,29 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     let wp = info.map(|(p, _)| p);
                     let tier = info.map(|(_, t)| t).unwrap_or(MonsterTier::Normal);
                     play_bank_sfx(&mut audio, "GoblinDeath", SFX_DEATH, 1.0, wp);
-                    let xp_gain = match tier {
-                        MonsterTier::Normal => 35,
-                        MonsterTier::Champion => 90,
-                        MonsterTier::Boss => 240,
+                    let map_ref = world.active_map.clone();
+                    let zone_lvl = map_ref.as_ref().map(|m| m.level).unwrap_or_else(|| {
+                        loader::zone_recommended_level(
+                            &world.scene.source_path,
+                            world.profile.ng_plus,
+                        )
+                    });
+                    let xp_mult = map_ref.as_ref().map(|m| m.xp_mult).unwrap_or(1.0);
+                    let gold_mult = map_ref.as_ref().map(|m| m.gold_mult).unwrap_or(1.0);
+                    let mf_bonus = map_ref.as_ref().map(|m| m.mf_bonus).unwrap_or(0);
+                    let base_xp = match tier {
+                        MonsterTier::Normal => 32,
+                        MonsterTier::Champion => 88,
+                        MonsterTier::Boss => 260,
                     };
+                    let raw_xp = base_xp
+                        + zone_lvl
+                            * match tier {
+                                MonsterTier::Normal => 6,
+                                MonsterTier::Champion => 16,
+                                MonsterTier::Boss => 45,
+                            };
+                    let xp_gain = ((raw_xp as f32) * xp_mult).round().max(1.0) as u32;
                     apply_xp_and_level_up(&mut world, xp_gain, zh);
                     if let Some(pos) = wp {
                         let seed = world.profile.world_seed
@@ -4538,8 +5281,11 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             MonsterTier::Champion => 2.5,
                             MonsterTier::Boss => 6.0,
                         };
-                        let gold_amt = (10 + world.profile.level * 5 + (seed % 11) as u32) as f32
+                        let gold_amt = (10
+                            + zone_lvl.max(world.profile.level) * 5
+                            + (seed % 11) as u32) as f32
                             * tier_gold
+                            * gold_mult
                             * (1.0 + world.derived.gold_find * 0.01);
                         world.spawn_ground_loot(
                             pos + Vec3::new(-0.35, 0.0, 0.15),
@@ -4552,11 +5298,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             MonsterTier::Normal => usize::from((seed & 0xFF) < 150),
                         };
                         let boost = world.profile.difficulty as u32 * 18
+                            + mf_bonus
                             + match tier {
                                 MonsterTier::Normal => 0,
                                 MonsterTier::Champion => 50,
                                 MonsterTier::Boss => 180,
                             };
+                        let loot_lv = zone_lvl.max(world.profile.level)
+                            + u32::from(tier != MonsterTier::Normal);
                         for di in 0..drops {
                             let dseed = seed ^ (di as u64).wrapping_mul(0x2545_f491_4f6c_dd1d);
                             let tag = pick_loot_slot_tag(dseed ^ 0x55aa);
@@ -4564,13 +5313,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 (Some(db), Some(v)) => db.pick_slot(v, tag, dseed),
                                 _ => None,
                             };
-                            let mut item = roll_loot_item(
-                                world.profile.level + u32::from(tier != MonsterTier::Normal),
-                                dseed ^ 0xa5a5,
-                                boost,
-                                tag,
-                                tpl.as_ref(),
-                            );
+                            let mut item =
+                                roll_loot_item(loot_lv, dseed ^ 0xa5a5, boost, tag, tpl.as_ref());
                             // Guarantee dramatic Rare + Unique boss loot pillars!
                             if tier == MonsterTier::Boss {
                                 if di == 0
@@ -4602,14 +5346,36 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                     if tier == MonsterTier::Boss {
                         let zone_lc = world.scene.source_path.to_ascii_lowercase();
-                        let obj =
-                            if zone_lc.contains("esthshrine") || zone_lc.contains("wellspring") {
-                                "defeat_guardian"
-                            } else {
-                                "defeat_boss"
-                            };
+                        let obj = if zone_lc.contains("finalboss") {
+                            "defeat_netherlord"
+                        } else if zone_lc.contains("alchemist") {
+                            "defeat_alchemist"
+                        } else if zone_lc.contains("warforge") {
+                            "defeat_warforge"
+                        } else if zone_lc.contains("vaultofsouls") {
+                            "defeat_artificer"
+                        } else if zone_lc.contains("genie") {
+                            "defeat_djinni"
+                        } else if zone_lc.contains("manticore") {
+                            "defeat_manticore"
+                        } else if zone_lc.contains("esthshrine") || zone_lc.contains("wellspring") {
+                            "defeat_guardian"
+                        } else {
+                            "defeat_boss"
+                        };
                         if advance_quest(&mut world, obj, 1, zh, &mut toast) {
                             quest_autosave = true;
+                        }
+                        if obj == "defeat_netherlord" {
+                            toast = Some((
+                                if zh {
+                                    "恭喜通关主线！已解锁【地图工坊】与【二周目 NG+】！"
+                                } else {
+                                    "Campaign Complete! Mapworks & New Game+ unlocked!"
+                                }
+                                .to_string(),
+                                4.5,
+                            ));
                         }
                     }
                     if advance_quest(&mut world, "slay_foes", 1, zh, &mut toast) {
@@ -4657,16 +5423,57 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     }
                 }
                 SimEvent::SkillCast { skill_id, pos, .. } => {
-                    play_bank_sfx(&mut audio, "SwordSwing", SFX_SWING, 1.0, Some(pos));
+                    let sfx_name = match world.skills.get_def(&skill_id).map(|d| d.element) {
+                        Some(openrunic_world::Element::Fire) => "Fireball",
+                        Some(openrunic_world::Element::Ice) => "IceCast",
+                        Some(openrunic_world::Element::Electric) => "Lightning",
+                        Some(openrunic_world::Element::Poison) => "PoisonCast",
+                        _ => "SwordSwing",
+                    };
+                    play_bank_sfx(&mut audio, sfx_name, SFX_SWING, 1.0, Some(pos));
                     if let Some(ref v) = vfs {
                         loader::spawn_skill_vfx(v, &mut world, &skill_id, pos);
-                        if skill_id == "repairbot" {
-                            loader::spawn_healing_bot(v, pack.as_ref(), &mut world, pos);
+                        if matches!(
+                            skill_id.as_str(),
+                            "healbot"
+                                | "repairbot"
+                                | "spidermines"
+                                | "gunbot"
+                                | "sledgebot"
+                                | "wolfshade"
+                                | "astralally"
+                                | "shadowbrute"
+                                | "spell:skeleton"
+                                | "skeleton"
+                        ) {
+                            loader::spawn_player_summon(
+                                v,
+                                pack.as_ref(),
+                                &mut world,
+                                &skill_id,
+                                pos,
+                            );
                         }
                     }
                 }
                 SimEvent::PlayerDied => {
                     player_died_now = true;
+                }
+                SimEvent::PetTransformExpired { pet_id } => {
+                    if let (Some(r), Some(g)) = (renderer.as_mut(), gpu.as_mut()) {
+                        r.evict_entity(g, pet_id);
+                    }
+                    toast = Some((
+                        if zh {
+                            format!(
+                                "{} 的鱼获变形效果已结束，恢复原本形态",
+                                world.profile.pet_name
+                            )
+                        } else {
+                            format!("{} returned to its normal form", world.profile.pet_name)
+                        },
+                        2.4,
+                    ));
                 }
                 SimEvent::PetReturned => {
                     let gold = world.pet_sell_gold;
@@ -4731,7 +5538,10 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             if let Some(ppos) = world.player().map(|p| p.transform.position) {
                                 world.town_portal_return =
                                     Some((world.scene.source_path.clone(), ppos));
+                                world.town_portal_map = world.active_map.clone();
                             }
+                        } else if let Some(saved_map) = world.town_portal_map.take() {
+                            pending_map_modifier = Some(saved_map);
                         }
                         pending_portal_dest_pos = tp.dest_pos;
                         pending_warp = Some(tp.dest_layout);
@@ -4752,6 +5562,37 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 SimEvent::InteractNpc { name, .. } => {
                     play_click(&mut audio, vfs.as_ref());
                     let lower = name.to_ascii_lowercase();
+                    if lower.contains("bounty") || lower.contains("vale") {
+                        let act = loader::act_for_zone(&world.scene.source_path);
+                        let qid = match act {
+                            1 => {
+                                if !world
+                                    .quests
+                                    .completed
+                                    .iter()
+                                    .any(|c| c == "q_bounty_sturmbeorn")
+                                {
+                                    "q_bounty_sturmbeorn"
+                                } else {
+                                    "q_bounty_crypt"
+                                }
+                            }
+                            2 => "q_bounty_desert",
+                            _ => "q_bounty_bogs",
+                        };
+                        if world.quests.accept_sidequest(qid) {
+                            quest_autosave = true;
+                            toast = Some((
+                                if zh {
+                                    "已接取城镇悬赏支线任务！"
+                                } else {
+                                    "Accepted Town Bounty Sidequest!"
+                                }
+                                .to_string(),
+                                2.4,
+                            ));
+                        }
+                    }
                     if lower.contains("guard") || lower.contains("vanquisher") {
                         if advance_quest(&mut world, "talk_guard", 1, zh, &mut toast) {
                             quest_autosave = true;
@@ -4761,11 +5602,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     {
                         quest_autosave = true;
                     }
-                    let in_town = world
-                        .scene
-                        .source_path
-                        .to_ascii_lowercase()
-                        .contains("town");
+                    let in_town = loader::zone_is_town(&world.scene.source_path);
                     let body = if !zh && (lower.contains("regent") || lower.contains("eldrayn")) {
                         world
                             .quests
@@ -4790,8 +5627,47 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     id, action, target, ..
                 } => {
                     world.logic.emit_event(id, "Activated");
-                    if action.eq_ignore_ascii_case("LeaveArea") && !target.is_empty() {
+                    if (action.eq_ignore_ascii_case("LeaveArea")
+                        || action.eq_ignore_ascii_case("PhasePortal"))
+                        && !target.is_empty()
+                    {
                         pending_warp = Some(target);
+                    } else if action.eq_ignore_ascii_case("Fish") {
+                        let seed = world.profile.world_seed
+                            ^ loot_seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            ^ (world.time.to_bits() as u64);
+                        loot_seq = loot_seq.wrapping_add(1);
+                        let uid = world.inventory.alloc_uid();
+                        let caught = if seed.is_multiple_of(4) {
+                            openrunic_world::roll_spell_scroll(seed >> 3, uid)
+                        } else {
+                            openrunic_world::roll_caught_fish(seed, uid)
+                        };
+                        let cname = caught.display_name(zh);
+                        let added = world.inventory.add_to_bag(caught);
+                        if let Some(ppos) = world.player().map(|p| p.transform.position) {
+                            world.particles.spawn_burst(
+                                ppos + Vec3::new(0.0, 0.8, 0.0),
+                                16,
+                                [0.35, 0.78, 1.0, 0.95],
+                                3.4,
+                            );
+                        }
+                        toast = Some((
+                            if added {
+                                if zh {
+                                    format!("垂钓收获：【{cname}】！（在背包按 A 喂给宠物或学习）")
+                                } else {
+                                    format!("Caught {cname}! (Use in Bag to feed Pet or learn)")
+                                }
+                            } else if zh {
+                                "行囊已满，鱼获滑脱了！".into()
+                            } else {
+                                "Bag full — the catch slipped away!".into()
+                            },
+                            2.8,
+                        ));
+                        play_click(&mut audio, vfs.as_ref());
                     } else if let Some(it) =
                         world.scene.interactables.iter_mut().find(|x| x.id == id)
                     {
@@ -4848,6 +5724,42 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 SimEvent::WarpEntered { target_layout, .. } => {
                     if !target_layout.is_empty() {
                         pending_warp = Some(target_layout);
+                    }
+                }
+            }
+        }
+        // Step environmental dungeon traps during active play.
+        if matches!(screen, AppScreen::Playing) {
+            if let Some(ppos) = world.player().map(|p| p.transform.position) {
+                let trap_hits = world.logic.step_traps(dt, ppos);
+                for (tname, tpos, tdmg, telem) in trap_hits {
+                    let tcol = match telem {
+                        1 => [1.0, 0.45, 0.15, 1.0],
+                        4 => [0.35, 0.95, 0.35, 1.0],
+                        _ => [0.95, 0.35, 0.30, 1.0],
+                    };
+                    let mut died = false;
+                    let armor_red = world.derived.armor * 0.2;
+                    let mut hit_lbl: Option<String> = None;
+                    if let Some(p) = world.player_mut() {
+                        if p.is_alive() && !p.invulnerable {
+                            let actual = (tdmg - armor_red).max(2.0);
+                            p.hp = (p.hp - actual).max(0.0);
+                            if p.hp <= 0.0 {
+                                p.state = EntityState::Dead;
+                                died = true;
+                            }
+                            hit_lbl = Some(format!("-{} ({tname})", actual.round() as i32));
+                        }
+                    }
+                    if let Some(lbl) = hit_lbl {
+                        world.push_floating_text(ppos + Vec3::new(0.0, 2.0, 0.0), lbl, tcol);
+                    }
+                    world
+                        .particles
+                        .spawn_burst(tpos + Vec3::new(0.0, 0.6, 0.0), 10, tcol, 3.2);
+                    if died {
+                        player_died_now = true;
                     }
                 }
             }
@@ -4913,12 +5825,19 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         }
         if let Some(target) = pending_warp {
             if let Some(ref v) = vfs {
-                if let Some((lp, bgm)) = loader::resolve_dungeon_target(v, &target) {
+                let resolved = if (target.ends_with(".layout") || target.ends_with(".template"))
+                    && v.exists(&target)
+                {
+                    Some((target.clone(), None))
+                } else {
+                    loader::resolve_dungeon_target(v, &target)
+                };
+                if let Some((lp, bgm)) = resolved {
                     tip_counter += 1;
                     screen = AppScreen::Loading {
                         zone_title: loader::zone_display_name(&lp, zh),
                         art_idx: loading_art_for(&lp),
-                        bgm: bgm.or_else(|| Some(default_bgm_for_layout(&lp).into())),
+                        bgm: bgm.or_else(|| Some(default_bgm_for_layout(&lp))),
                         layout: lp,
                         preserve_player: true,
                         pending_profile: None,
@@ -4974,7 +5893,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 }
             } else if matches!(screen, AppScreen::SkillTree { .. }) {
                 if let (Some(ref v), Some(ref icat)) = (&vfs, &icon_catalog) {
-                    for def in &world.skills.defs {
+                    for def in world
+                        .skills
+                        .defs
+                        .iter()
+                        .chain(world.skills.spell_defs.iter())
+                    {
                         rend.ensure_ui_icon(dev, v, icat, &mut ui_art, &def.icon);
                     }
                 }
@@ -5253,11 +6177,53 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             gear_cnt >= 3,
                         )),
                     });
+                    let set_cnt = world
+                        .inventory
+                        .bag
+                        .iter()
+                        .filter(|it| it.set_id.is_some())
+                        .count();
                     service_entries.push(ServiceEntry {
                         name: if zh {
-                            "卷轴提炼（2生命+2法力药水 → 2回城+2鉴定）"
+                            "套装转换（2件套装 → 随机新套装）"
                         } else {
-                            "Distill Scrolls (2 HP + 2 MP Potions -> 2 TP + 2 ID)"
+                            "Set Transmute (2 Set Items -> Random Set Piece)"
+                        }
+                        .into(),
+                        sub: if zh {
+                            format!("背包套装：{set_cnt} / 2")
+                        } else {
+                            format!("Set pieces in bag: {set_cnt} / 2")
+                        },
+                        price_label: "80G".into(),
+                        color: if set_cnt >= 2 {
+                            [0.42, 1.0, 0.56, 1.0]
+                        } else {
+                            [0.64, 0.68, 0.74, 1.0]
+                        },
+                        icon: "set".into(),
+                        is_gem: false,
+                        delta: Some((
+                            if set_cnt >= 2 {
+                                if zh {
+                                    "可合成"
+                                } else {
+                                    "READY"
+                                }
+                            } else if zh {
+                                "缺套装"
+                            } else {
+                                "NEED 2"
+                            }
+                            .into(),
+                            set_cnt >= 2,
+                        )),
+                    });
+                    service_entries.push(ServiceEntry {
+                        name: if zh {
+                            "卷轴提炼（2红+2蓝 → 2回城+2鉴定+随机法术）"
+                        } else {
+                            "Distill Scrolls (2 HP + 2 MP -> 2 TP/ID + Spell Scroll)"
                         }
                         .into(),
                         sub: if zh {
@@ -5341,6 +6307,74 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         icon: "quest".into(),
                         is_gem: false,
                         delta: None,
+                    });
+                }
+                AppScreen::Mapworks { .. } => {
+                    for i in 0..loader::MAPWORKS_SCROLLS.len() {
+                        let m = loader::mapworks_modifier(i, world.profile.ng_plus);
+                        let cost = 150 + i as u32 * 50;
+                        service_entries.push(ServiceEntry {
+                            name: format!(
+                                "{} (Lv.{})",
+                                if zh { &m.title_zh } else { &m.title_en },
+                                m.level
+                            ),
+                            sub: if zh { m.summary_zh } else { m.summary_en },
+                            price_label: format!("{cost}G"),
+                            color: if i == 5 {
+                                [1.0, 0.56, 0.24, 1.0]
+                            } else {
+                                [0.46, 0.90, 1.0, 1.0]
+                            },
+                            icon: "map".into(),
+                            is_gem: false,
+                            delta: Some((
+                                if zh { "开启副本" } else { "OPEN" }.into(),
+                                world.profile.gold >= cost,
+                            )),
+                        });
+                    }
+                    let next_ng = (world.profile.ng_plus + 1).min(5);
+                    let ng_name = match next_ng {
+                        1 => "NG+",
+                        2 => "NG++",
+                        3 => "NG+++",
+                        4 => "NG++++",
+                        _ => "NG+++++",
+                    };
+                    service_entries.push(ServiceEntry {
+                        name: if zh {
+                            format!("开启下周目挑战（进入 {ng_name}）")
+                        } else {
+                            format!("Advance to New Game+ ({ng_name})")
+                        },
+                        sub: if zh {
+                            "保留等级/装备/技能/仓库，重置主线，全图怪物大幅强化".into()
+                        } else {
+                            "Keep level, gear, skills & stash; reset Acts 1-4 with stronger foes"
+                                .into()
+                        },
+                        price_label: if world.profile.ng_plus >= 5 {
+                            "MAX".into()
+                        } else {
+                            ng_name.into()
+                        },
+                        color: [1.0, 0.82, 0.26, 1.0],
+                        icon: "ngplus".into(),
+                        is_gem: false,
+                        delta: Some((
+                            if world.profile.ng_plus < 5 {
+                                if zh {
+                                    "可进阶"
+                                } else {
+                                    "READY"
+                                }
+                            } else {
+                                "MAX"
+                            }
+                            .into(),
+                            world.profile.ng_plus < 5,
+                        )),
                     });
                 }
                 AppScreen::SharedStash { tab, .. } => {
@@ -5628,6 +6662,25 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                         "[上下] 选择  [A] 确认重置  [B] 关闭"
                     } else {
                         "[Up/Dn] Choose  [A] Respec  [B] Close"
+                    },
+                },
+                AppScreen::Mapworks { cursor } => UiScreen::ServiceList {
+                    title: if zh {
+                        "地图工坊 · 终局刷图与多周目"
+                    } else {
+                        "THE MAPWORKS · ENDGAME & NG+"
+                    },
+                    tabs: &[],
+                    tab: 0,
+                    cursor: *cursor,
+                    gold: world.profile.gold,
+                    stash_gold: None,
+                    entries: &service_entries,
+                    empty_msg: "",
+                    hint: if zh {
+                        "[上下] 选择卷轴/周目  [A] 开启传送  [B] 关闭"
+                    } else {
+                        "[Up/Dn] Select Map/NG+  [A] Open Portal  [B] Close"
                     },
                 },
                 AppScreen::SharedStash { tab, cursor } => UiScreen::ServiceList {

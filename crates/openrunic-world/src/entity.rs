@@ -113,6 +113,76 @@ impl WeaponAnimStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PetStance {
+    #[default]
+    Aggressive,
+    Defensive,
+    Passive,
+}
+
+impl PetStance {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Aggressive => Self::Defensive,
+            Self::Defensive => Self::Passive,
+            Self::Passive => Self::Aggressive,
+        }
+    }
+
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::Aggressive, false) => "Aggressive",
+            (Self::Defensive, false) => "Defensive",
+            (Self::Passive, false) => "Passive",
+            (Self::Aggressive, true) => "主动攻击",
+            (Self::Defensive, true) => "防御护主",
+            (Self::Passive, true) => "被动跟随",
+        }
+    }
+}
+
+/// Active fish transformation on the player's pet companion (Torchlight II classic feature!).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PetTransform {
+    /// Fish catalog index (`0..=5`, matching [`crate::fish_form_info`]).
+    pub form_id: u8,
+    pub form_name_en: String,
+    pub form_name_zh: String,
+    pub mesh_key: String,
+    /// Original pet mesh/skeleton captured before the first fish transformation so timed transforms restore cleanly.
+    pub orig_mesh_key: String,
+    pub orig_skeleton_key: Option<String>,
+    pub dmg_mult: f32,
+    pub speed_mult: f32,
+    /// `None` = permanent transformation (Giant/Permanent fish), `Some(secs)` = timed.
+    pub remaining: Option<f32>,
+}
+
+impl PetTransform {
+    pub fn encode_compact(&self) -> String {
+        match self.remaining {
+            None => format!("{}:perm", self.form_id),
+            Some(rem) => format!("{}:{:.1}", self.form_id, rem.max(0.1)),
+        }
+    }
+
+    pub fn decode_compact(raw: &str) -> Option<(u8, Option<f32>)> {
+        let (fid_s, rem_s) = raw.trim().split_once(':')?;
+        let form_id = fid_s.parse::<u8>().ok()?;
+        let remaining = if rem_s == "perm" {
+            None
+        } else {
+            let secs = rem_s.parse::<f32>().ok()?;
+            if secs <= 0.0 {
+                return None;
+            }
+            Some(secs)
+        };
+        Some((form_id, remaining))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum PetState {
     #[default]
@@ -192,7 +262,9 @@ impl AnimController {
             .unwrap_or_else(|| skel.bind_pose());
         if let Some((ref pname, ptime, ploop)) = self.prev {
             if self.blend_duration > 1e-4 {
-                let alpha = (self.blend_elapsed / self.blend_duration).clamp(0.0, 1.0);
+                let raw = (self.blend_elapsed / self.blend_duration).clamp(0.0, 1.0);
+                // Cubic Hermite smoothstep for fluid easing between Idle/Run/Attack/Hit poses.
+                let alpha = raw * raw * (3.0 - 2.0 * raw);
                 if let Some(pi) = skel.find_animation(pname) {
                     let prev_pose = skel.sample_animation(pi, ptime, ploop);
                     return blend_poses(&prev_pose, &cur_pose, alpha);
@@ -329,10 +401,18 @@ pub struct Entity {
     /// Skinned overlay meshes (TL2 wardrobe heads & per-slot armor sets) sharing this entity's pose.
     pub modular_parts: Vec<ModularPart>,
     pub attachments: Vec<BoneAttachment>,
-    /// Remaining lifetime for temporary player summons (e.g. Engineer Healing Bot); `None` = permanent.
+    /// Remaining lifetime for temporary player summons (e.g. Healing Bot, Gun Bot, Wolf Shade); `None` = permanent.
     pub summon_ttl: Option<f32>,
-    /// Periodic pulse timer for support summons (e.g. Healing Bot aura).
+    /// True when this summon attacks hostile enemies (Gun Bot, Spider Mines, Sledgebot, Wolf Shade, Astral Ally, Shadowling).
+    pub summon_is_combat: bool,
+    /// True when this summon detonates on contact (Spider Mines).
+    pub summon_explodes: bool,
+    /// Periodic pulse timer for support summons (Healing Bot aura) or attack cooldown for combat summons.
     pub heal_pulse_timer: f32,
+    /// Pet combat stance (`Aggressive` / `Defensive` / `Passive`).
+    pub pet_stance: PetStance,
+    /// Active fish transformation on the player's pet (if fed a transformation fish).
+    pub pet_transform: Option<PetTransform>,
     /// Subtle RGB appearance tint (used for hero style/gear variants and elite/champion shading).
     pub tint: [f32; 3],
     pub template: Option<UnitTemplate>,
@@ -389,7 +469,11 @@ impl Entity {
             modular_parts: Vec::new(),
             attachments: Vec::new(),
             summon_ttl: None,
+            summon_is_combat: false,
+            summon_explodes: false,
             heal_pulse_timer: 0.0,
+            pet_stance: PetStance::Aggressive,
+            pet_transform: None,
             tint: [1.0; 3],
             template: None,
             anim: AnimController::default(),

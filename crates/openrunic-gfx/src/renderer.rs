@@ -2651,6 +2651,271 @@ impl Renderer {
                 [0.28, 0.80, 1.0, 0.85 * pulse],
             );
         }
+
+        // P5: Persistent Ground Hazards (Blazing Pillar, Thunder Locus, Firestorm, Permafrost, Pacts).
+        for hz in &world.hazards {
+            let gy = world
+                .collision
+                .sample_ground_y_near(hz.pos.x, hz.pos.z, hz.pos.y)
+                + 0.09;
+            let c_ground = Vec3::new(hz.pos.x, gy, hz.pos.z);
+            let pulse = 0.78 + 0.22 * (time * 9.0).sin().abs();
+            push_ground_ring(
+                &mut self.scratch_padd_v,
+                &mut self.scratch_padd_i,
+                c_ground,
+                (hz.radius - 0.22).max(0.2),
+                hz.radius,
+                22,
+                [hz.color[0], hz.color[1], hz.color[2], 0.85 * pulse],
+            );
+            push_ground_ring(
+                &mut self.scratch_pa_v,
+                &mut self.scratch_pa_i,
+                c_ground + Vec3::new(0.0, 0.02, 0.0),
+                0.05,
+                hz.radius * 0.92,
+                18,
+                [hz.color[0], hz.color[1], hz.color[2], 0.20 * pulse],
+            );
+            push_vertical_beam(
+                &mut self.scratch_padd_v,
+                &mut self.scratch_padd_i,
+                c_ground,
+                cam_r,
+                0.45,
+                2.8,
+                [hz.color[0], hz.color[1], hz.color[2], 0.75 * pulse],
+                [hz.color[0], hz.color[1], hz.color[2], 0.0],
+            );
+        }
+
+        // P5: Environmental Dungeon Traps (amber warning ring -> vivid firing danger burst).
+        for tr in &world.logic.traps {
+            if !tr.enabled || tr.pos.distance(cam_eye) > 32.0 {
+                continue;
+            }
+            let gy = world
+                .collision
+                .sample_ground_y_near(tr.pos.x, tr.pos.z, tr.pos.y)
+                + 0.08;
+            let base = Vec3::new(tr.pos.x, gy, tr.pos.z);
+            let firing = tr.is_firing();
+            let warning = tr.is_warning();
+            let col = match tr.element {
+                1 => [1.0, 0.42, 0.12, 1.0],
+                4 => [0.32, 0.94, 0.34, 1.0],
+                _ => [0.95, 0.26, 0.24, 1.0],
+            };
+            let alpha = if firing {
+                0.92
+            } else if warning {
+                0.55 + 0.30 * (time * 18.0).sin().abs()
+            } else {
+                0.22
+            };
+            push_ground_ring(
+                &mut self.scratch_padd_v,
+                &mut self.scratch_padd_i,
+                base,
+                (tr.radius - 0.18).max(0.2),
+                tr.radius,
+                18,
+                [col[0], col[1], col[2], alpha],
+            );
+            if firing {
+                push_vertical_beam(
+                    &mut self.scratch_padd_v,
+                    &mut self.scratch_padd_i,
+                    base,
+                    cam_r,
+                    tr.radius * 0.45,
+                    2.1,
+                    [col[0], col[1], col[2], 0.86],
+                    [col[0], col[1], col[2], 0.0],
+                );
+            }
+        }
+
+        // P5: Unbroken Destructible Crates/Barrels subtle glint markers.
+        for dp in &world.logic.destructibles {
+            if dp.broken || dp.pos.distance(cam_eye) > 28.0 {
+                continue;
+            }
+            let gy = world
+                .collision
+                .sample_ground_y_near(dp.pos.x, dp.pos.z, dp.pos.y)
+                + 0.07;
+            let base = Vec3::new(dp.pos.x, gy, dp.pos.z);
+            let glint = 0.65 + 0.35 * (time * 3.4 + dp.id as f32).sin();
+            push_ground_ring(
+                &mut self.scratch_padd_v,
+                &mut self.scratch_padd_i,
+                base,
+                0.42,
+                0.68,
+                12,
+                [0.92, 0.68, 0.28, 0.46 * glint],
+            );
+            push_vertical_beam(
+                &mut self.scratch_padd_v,
+                &mut self.scratch_padd_i,
+                base,
+                cam_r,
+                0.24,
+                0.95,
+                [0.95, 0.72, 0.32, 0.58 * glint],
+                [0.95, 0.72, 0.32, 0.0],
+            );
+        }
+
+        // P5: Phase Beast Portals (violet rift) & Fishing Holes (aqua ripple).
+        for it in &world.scene.interactables {
+            if it.used || it.position.distance(cam_eye) > 34.0 {
+                continue;
+            }
+            if it.action.eq_ignore_ascii_case("PhasePortal") {
+                let gy = world.collision.sample_ground_y_near(
+                    it.position.x,
+                    it.position.z,
+                    it.position.y,
+                ) + 0.08;
+                let base = Vec3::new(it.position.x, gy, it.position.z);
+                let pulse = 0.8 + 0.2 * (time * 6.0).sin();
+                push_vertical_beam(
+                    &mut self.scratch_padd_v,
+                    &mut self.scratch_padd_i,
+                    base,
+                    cam_r,
+                    0.75,
+                    3.6,
+                    [0.74, 0.28, 1.0, 0.92 * pulse],
+                    [0.42, 0.16, 0.95, 0.0],
+                );
+                push_ground_ring(
+                    &mut self.scratch_padd_v,
+                    &mut self.scratch_padd_i,
+                    base + Vec3::new(0.0, 0.02, 0.0),
+                    0.75,
+                    1.25,
+                    18,
+                    [0.82, 0.38, 1.0, 0.86 * pulse],
+                );
+            } else if it.action.eq_ignore_ascii_case("Fish") {
+                let gy = world.collision.sample_ground_y_near(
+                    it.position.x,
+                    it.position.z,
+                    it.position.y,
+                ) + 0.06;
+                let base = Vec3::new(it.position.x, gy, it.position.z);
+                let ripple = (time * 1.1).fract();
+                push_ground_ring(
+                    &mut self.scratch_padd_v,
+                    &mut self.scratch_padd_i,
+                    base,
+                    0.35 + ripple * 0.85,
+                    0.50 + ripple * 0.95,
+                    18,
+                    [0.32, 0.84, 1.0, (1.0 - ripple) * 0.85],
+                );
+                push_ground_ring(
+                    &mut self.scratch_padd_v,
+                    &mut self.scratch_padd_i,
+                    base + Vec3::new(0.0, 0.02, 0.0),
+                    0.22,
+                    0.45,
+                    14,
+                    [0.52, 0.92, 1.0, 0.62],
+                );
+            }
+        }
+
+        // P5: Projectile Luminous Trails + Smart Target Lock Ring & Melee Slash Arc!
+        for pr in &world.projectiles {
+            let speed = pr.vel.length();
+            if speed > 0.5 {
+                let tail = pr.pos - (pr.vel / speed) * 0.85;
+                push_vertical_beam(
+                    &mut self.scratch_padd_v,
+                    &mut self.scratch_padd_i,
+                    tail - Vec3::new(0.0, 0.18, 0.0),
+                    cam_r,
+                    pr.radius * 0.75,
+                    0.42,
+                    [pr.color[0], pr.color[1], pr.color[2], 0.65],
+                    [pr.color[0], pr.color[1], pr.color[2], 0.0],
+                );
+            }
+        }
+        if !world.showcase_mode {
+            if let Some(p) = world.player().filter(|p| p.is_alive()) {
+                let ppos = p.transform.position;
+                let pfwd = p.forward_xz();
+                // Melee attack slash arc flash when swinging.
+                if p.state == openrunic_world::EntityState::Attack && p.attack_timer < 0.28 {
+                    let slash_pos = ppos + pfwd * 1.35 + Vec3::new(0.0, 0.12, 0.0);
+                    let gy = world
+                        .collision
+                        .sample_ground_y_near(slash_pos.x, slash_pos.z, ppos.y)
+                        + 0.14;
+                    let fade = (1.0 - p.attack_timer / 0.28).clamp(0.0, 1.0);
+                    let col = if world.combo_step == 2 || world.skills.is_frenzied() {
+                        [1.0, 0.52, 0.18, 0.82 * fade]
+                    } else {
+                        [0.98, 0.88, 0.56, 0.68 * fade]
+                    };
+                    push_ground_ring(
+                        &mut self.scratch_padd_v,
+                        &mut self.scratch_padd_i,
+                        Vec3::new(slash_pos.x, gy, slash_pos.z),
+                        0.55,
+                        1.45,
+                        14,
+                        col,
+                    );
+                }
+                // Smart Target Lock Ring under nearest hostile monster within 9.5m.
+                let locked = world
+                    .entities
+                    .iter()
+                    .filter(|e| {
+                        e.kind == openrunic_world::EntityKind::Monster
+                            && e.faction == openrunic_world::Faction::Hostile
+                            && e.is_alive()
+                    })
+                    .filter_map(|e| {
+                        let d = e.transform.position.distance(ppos);
+                        if d <= 9.5 {
+                            let dir = (e.transform.position - ppos).normalize_or_zero();
+                            let align = (dir.x * pfwd.x + dir.z * pfwd.z).max(-0.2);
+                            let score = d - align * 2.4;
+                            Some((score, e.transform.position, e.radius, e.tier))
+                        } else {
+                            None
+                        }
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, tpos, trad, tier)) = locked {
+                    let gy = world.collision.sample_ground_y_near(tpos.x, tpos.z, tpos.y) + 0.08;
+                    let r_in = (trad + 0.18).max(0.55);
+                    let pulse = 0.78 + 0.22 * (time * 7.0).sin();
+                    let col = match tier {
+                        openrunic_world::MonsterTier::Boss => [1.0, 0.28, 0.20, 0.92 * pulse],
+                        openrunic_world::MonsterTier::Champion => [1.0, 0.72, 0.22, 0.88 * pulse],
+                        openrunic_world::MonsterTier::Normal => [0.98, 0.36, 0.28, 0.72 * pulse],
+                    };
+                    push_ground_ring(
+                        &mut self.scratch_padd_v,
+                        &mut self.scratch_padd_i,
+                        Vec3::new(tpos.x, gy, tpos.z),
+                        r_in,
+                        r_in + 0.16,
+                        18,
+                        col,
+                    );
+                }
+            }
+        }
         if !self.scratch_pa_v.is_empty() {
             Self::upload_stream(
                 gpu,

@@ -5,9 +5,9 @@ use std::f32::consts::PI;
 
 use openrunic_formats::math::Vec3;
 
-use crate::entity::{EntityKind, EntityState, Faction, PetState};
+use crate::entity::{EntityKind, EntityState, Faction, PetStance, PetState};
 use crate::skills::{BuffKind, MonsterTier, SkillKind};
-use crate::{AoETelegraph, GameWorld, Projectile};
+use crate::{AoETelegraph, GameWorld, GroundHazard, Projectile};
 
 #[derive(Clone, Debug, Default)]
 pub struct SimInput {
@@ -181,6 +181,10 @@ pub enum SimEvent {
     },
     PlayerDied,
     PetReturned,
+    /// Timed fish transformation expired and pet appearance reverted to its original mesh/skeleton.
+    PetTransformExpired {
+        pet_id: u32,
+    },
     UseTownPortal,
     BossEnraged {
         boss_id: u32,
@@ -295,6 +299,7 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
         let mp_regen = world.derived.mp_regen.max(4.0);
         let hp_regen = world.derived.hp_regen.max(0.0);
         let frenzied = world.skills.is_frenzied();
+        let out_spd = world.effective_charge_speed_bonus();
         let active_combo = world.combo_step;
 
         if let Some(p) = world.entities.iter_mut().find(|e| e.id == pid) {
@@ -346,13 +351,14 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                     world.combo_step = next_step;
                     world.combo_reset_timer = 1.35;
                     p.attack_timer = if next_step == 2 { 0.44 } else { 0.38 };
-                    p.attack_cooldown = if is_ranged {
+                    let base_cd = if is_ranged {
                         0.40
                     } else if next_step == 2 {
                         0.50
                     } else {
                         0.39
                     };
+                    p.attack_cooldown = base_cd / (1.0 + out_spd);
                     p.attack_hit_applied = false;
                     world.move_target = None;
                     world.move_path.clear();
@@ -434,6 +440,7 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                         if wish.length() > 0.08 {
                             let spd_mult = (1.0
                                 + p.buff_magnitude(BuffKind::Haste)
+                                + out_spd
                                 + if frenzied { 0.15 } else { 0.0 }
                                 - p.buff_magnitude(BuffKind::Freeze))
                             .clamp(0.45, 1.85);
@@ -533,25 +540,85 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
         // triggered via explicit `InteractProp` (`[A / F] Enter: ...`) rather than auto-warping.
     }
 
-    // Pet companion AI: stay near the player and engage nearby hostile monsters.
+    // Pet companion AI: honor PetStance (Aggressive/Defensive/Passive), fish transforms, and auto-cast pet spells.
     let pet_owner = world
         .player()
         .filter(|p| p.is_alive())
-        .map(|p| (p.id, p.transform.position));
+        .map(|p| (p.id, p.transform.position, p.hp / p.max_hp.max(1.0)));
     if let Some(pet_id) = world.pet_id {
-        if let Some((_, ppos)) = pet_owner {
-            let nearest_foe = world
+        if let Some((pid_owner, ppos, owner_hp_frac)) = pet_owner {
+            let pet_stance = world
                 .entities
                 .iter()
-                .filter(|e| e.kind == EntityKind::Monster && e.is_alive() && e.damage > 0.0)
-                .map(|e| (e.transform.position.distance(ppos), e.transform.position))
-                .filter(|(d, _)| *d < 6.8)
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, pos)| pos);
+                .find(|e| e.id == pet_id)
+                .map(|e| e.pet_stance)
+                .unwrap_or(PetStance::Aggressive);
+            let engage_radius = match pet_stance {
+                PetStance::Aggressive => 7.8,
+                PetStance::Defensive => 3.8,
+                PetStance::Passive => 0.0,
+            };
+            let nearest_foe = if engage_radius > 0.1 {
+                world
+                    .entities
+                    .iter()
+                    .filter(|e| e.kind == EntityKind::Monster && e.is_alive() && e.damage > 0.0)
+                    .map(|e| (e.transform.position.distance(ppos), e.transform.position))
+                    .filter(|(d, _)| *d < engage_radius)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, pos)| pos)
+            } else {
+                None
+            };
+            let pet_passive_dmg = 1.0 + world.skills.all_passive_bonuses().pet_dmg_pct;
+            let pet_spells = world.skills.pet_spells.clone();
+            let owner_has_haste = world
+                .player()
+                .is_some_and(|p| p.buffs.iter().any(|b| b.kind == BuffKind::Haste));
+            let owner_has_overload = world
+                .player()
+                .is_some_and(|p| p.buffs.iter().any(|b| b.kind == BuffKind::DamageUp));
+            let active_summons = world
+                .entities
+                .iter()
+                .filter(|e| e.summon_ttl.is_some() && e.is_alive())
+                .count();
             let mut pet_attack: Option<(u32, Vec3, Vec3, f32, f32)> = None;
+            let mut pet_spell_heal = false;
+            let mut pet_spell_haste = false;
+            let mut pet_spell_overload = false;
+            let mut pet_spell_skeleton: Option<Vec3> = None;
+            let mut pet_spell_proj: Option<Projectile> = None;
+            let mut pet_reverted_pos: Option<Vec3> = None;
             if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pet_id) {
                 pet.attack_cooldown = (pet.attack_cooldown - dt).max(0.0);
+                pet.heal_pulse_timer = (pet.heal_pulse_timer - dt).max(0.0);
                 pet.hp = (pet.hp + dt * 2.0).min(pet.max_hp);
+                let mut revert_to: Option<(String, Option<String>)> = None;
+                if let Some(ref mut tf) = pet.pet_transform {
+                    if let Some(ref mut rem) = tf.remaining {
+                        *rem -= dt;
+                        if *rem <= 0.0 {
+                            revert_to =
+                                Some((tf.orig_mesh_key.clone(), tf.orig_skeleton_key.clone()));
+                        }
+                    }
+                }
+                if let Some((orig_mesh, orig_skel)) = revert_to {
+                    if !orig_mesh.is_empty() {
+                        pet.mesh_key = orig_mesh;
+                    }
+                    pet.skeleton_key = orig_skel;
+                    pet.pet_transform = None;
+                    pet.anim.play("Idle", true, 0.0);
+                    pet_reverted_pos = Some(pet.transform.position);
+                    events.push(SimEvent::PetTransformExpired { pet_id });
+                }
+                let (tf_dmg, tf_spd) = pet
+                    .pet_transform
+                    .as_ref()
+                    .map(|t| (t.dmg_mult, t.speed_mult))
+                    .unwrap_or((1.0, 1.0));
                 if let PetState::ReturningToTown { ref mut remaining } = pet.pet_state {
                     pet.hidden = true;
                     *remaining -= dt;
@@ -567,9 +634,67 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                         events.push(SimEvent::PetReturned);
                     }
                 } else if pet.is_alive() {
+                    // Auto-cast all 6 learned Pet Spell Scrolls (Heal All, Haste, Elemental Overload, Summon Skeleton, Fireball, Frostball).
+                    if pet.heal_pulse_timer <= 0.0 && !pet_spells.is_empty() {
+                        if owner_hp_frac < 0.78 && pet_spells.iter().any(|s| s == "healall") {
+                            pet_spell_heal = true;
+                            pet.heal_pulse_timer = 7.5;
+                        } else if let Some(fpos) = nearest_foe {
+                            if !owner_has_haste && pet_spells.iter().any(|s| s == "haste") {
+                                pet_spell_haste = true;
+                                pet.apply_buff(BuffKind::Haste, 10.0, 0.25);
+                                pet.heal_pulse_timer = 11.0;
+                            } else if !owner_has_overload
+                                && pet_spells.iter().any(|s| s == "elementaloverload")
+                            {
+                                pet_spell_overload = true;
+                                pet.heal_pulse_timer = 12.0;
+                            } else if active_summons < 2
+                                && pet_spells.iter().any(|s| s == "skeleton")
+                            {
+                                pet_spell_skeleton = Some(pet.transform.position);
+                                pet.heal_pulse_timer = 11.0;
+                            } else if let Some(sp) = pet_spells
+                                .iter()
+                                .find(|s| s.as_str() == "fireball" || s.as_str() == "frostball")
+                            {
+                                let dir = Vec3::new(
+                                    fpos.x - pet.transform.position.x,
+                                    0.0,
+                                    fpos.z - pet.transform.position.z,
+                                )
+                                .normalize_or_zero();
+                                let is_ice = sp == "frostball";
+                                pet_spell_proj = Some(Projectile {
+                                    id: 0,
+                                    owner: pet.id,
+                                    faction: Faction::Player,
+                                    pos: pet.transform.position + Vec3::new(0.0, 0.9, 0.0),
+                                    vel: dir * 15.0,
+                                    radius: 0.4,
+                                    damage: pet.damage * 1.45 * tf_dmg * pet_passive_dmg,
+                                    knockback: 2.5,
+                                    lifetime: 0.9,
+                                    piercing: false,
+                                    aoe_radius: 1.6,
+                                    debuff: Some(if is_ice {
+                                        (BuffKind::Freeze, 2.5, 0.35)
+                                    } else {
+                                        (BuffKind::Burn, 3.0, 6.0)
+                                    }),
+                                    color: if is_ice {
+                                        [0.42, 0.86, 1.0, 1.0]
+                                    } else {
+                                        [1.0, 0.45, 0.14, 1.0]
+                                    },
+                                    hit_ids: Vec::new(),
+                                });
+                                pet.heal_pulse_timer = 4.5;
+                            }
+                        }
+                    }
                     let dist_owner = pet.transform.position.distance(ppos);
                     if dist_owner > 16.0 {
-                        // Catch up smoothly if the player warped or outran the pet.
                         let gy = world.collision.sample_ground_y_near(
                             ppos.x + 1.4,
                             ppos.z - 1.2,
@@ -578,18 +703,18 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                         pet.transform.position = Vec3::new(ppos.x + 1.4, gy, ppos.z - 1.2);
                     } else if let Some(fpos) = nearest_foe {
                         let df = pet.transform.position.distance(fpos);
-                        if df < 1.55 && pet.attack_cooldown <= 0.0 {
+                        if df < 1.65 && pet.attack_cooldown <= 0.0 {
                             let to = fpos - pet.transform.position;
                             pet.facing_yaw = to.x.atan2(to.z);
                             pet.sync_rotation_from_yaw();
-                            pet.attack_cooldown = 1.1;
+                            pet.attack_cooldown = (1.1 / tf_spd).clamp(0.55, 1.2);
                             pet.anim.play("Attack", false, 0.08);
                             pet_attack = Some((
                                 pet.id,
                                 pet.transform.position,
                                 pet.forward_xz(),
-                                1.8,
-                                pet.damage,
+                                1.9,
+                                pet.damage * tf_dmg * pet_passive_dmg,
                             ));
                         } else if df >= 1.3 {
                             let dir = Vec3::new(
@@ -598,9 +723,10 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                                 fpos.z - pet.transform.position.z,
                             )
                             .normalize_or_zero();
+                            let spd = pet.move_speed * tf_spd;
                             pet.transform.position = world.collision.move_and_slide(
                                 pet.transform.position,
-                                [dir.x * pet.move_speed * dt, dir.z * pet.move_speed * dt],
+                                [dir.x * spd * dt, dir.z * spd * dt],
                                 pet.radius,
                             );
                             pet.facing_yaw = lerp_angle(
@@ -620,9 +746,9 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                         )
                         .normalize_or_zero();
                         let spd = if dist_owner > 5.0 {
-                            pet.move_speed * 1.15
+                            pet.move_speed * 1.15 * tf_spd
                         } else {
-                            pet.move_speed * 0.85
+                            pet.move_speed * 0.85 * tf_spd
                         };
                         pet.transform.position = world.collision.move_and_slide(
                             pet.transform.position,
@@ -637,6 +763,77 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
                         pet.anim.play("Idle", true, 0.16);
                     }
                 }
+            }
+            if let Some(rp) = pet_reverted_pos {
+                world.particles.spawn_burst(
+                    rp + Vec3::new(0.0, 0.85, 0.0),
+                    16,
+                    [0.62, 0.88, 1.0, 1.0],
+                    3.8,
+                );
+            }
+            if pet_spell_heal {
+                if let Some(p) = world.entities.iter_mut().find(|e| e.id == pid_owner) {
+                    let heal = p.max_hp * 0.18;
+                    p.hp = (p.hp + heal).min(p.max_hp);
+                    world.particles.spawn_burst(
+                        ppos + Vec3::new(0.0, 1.0, 0.0),
+                        12,
+                        [0.36, 0.98, 0.56, 1.0],
+                        3.2,
+                    );
+                    world.push_floating_text(
+                        ppos + Vec3::new(0.0, 2.2, 0.0),
+                        format!("+{:.0} (Pet)", heal.round()),
+                        [0.36, 0.98, 0.56, 1.0],
+                    );
+                }
+            }
+            if let Some(pr) = pet_spell_proj {
+                world.spawn_projectile(pr);
+            }
+            if pet_spell_haste {
+                if let Some(p) = world.player_mut() {
+                    p.apply_buff(BuffKind::Haste, 10.0, 0.25);
+                }
+                world.particles.spawn_burst(
+                    ppos + Vec3::new(0.0, 1.0, 0.0),
+                    14,
+                    [0.46, 0.96, 0.84, 1.0],
+                    3.8,
+                );
+                world.push_floating_text(
+                    ppos + Vec3::new(0.0, 2.1, 0.0),
+                    "PET: HASTE",
+                    [0.46, 0.96, 0.84, 1.0],
+                );
+            }
+            if pet_spell_overload {
+                if let Some(p) = world.player_mut() {
+                    p.apply_buff(BuffKind::DamageUp, 10.0, 0.20);
+                }
+                world.particles.spawn_burst(
+                    ppos + Vec3::new(0.0, 1.0, 0.0),
+                    14,
+                    [1.0, 0.72, 0.24, 1.0],
+                    3.8,
+                );
+                world.push_floating_text(
+                    ppos + Vec3::new(0.0, 2.1, 0.0),
+                    "PET: OVERLOAD",
+                    [1.0, 0.72, 0.24, 1.0],
+                );
+            }
+            if let Some(spos) = pet_spell_skeleton {
+                let col = [0.44, 0.94, 0.44, 1.0];
+                world
+                    .particles
+                    .spawn_burst(spos + Vec3::new(0.0, 0.9, 0.0), 16, col, 4.0);
+                events.push(SimEvent::SkillCast {
+                    skill_id: "spell:skeleton".into(),
+                    pos: spos,
+                    color: col,
+                });
             }
             if let Some((aid, origin, fwd, range, dmg)) = pet_attack {
                 apply_melee_arc(
@@ -965,30 +1162,119 @@ pub fn step_gameplay(world: &mut GameWorld, raw_dt: f32, input: &SimInput) -> Ve
         world.spawn_telegraph(tg);
     }
 
-    step_summons(world, dt);
+    step_summons(world, dt, &mut events);
+    step_hazards(world, dt, &mut events);
     step_projectiles(world, dt, &mut events);
 
     events
 }
 
-/// Step temporary summoned companions (e.g. Engineer's Healing Bot): follow smoothly beside
-/// the hero, pulse emerald healing waves every 3s, and despawn cleanly when `summon_ttl` expires.
-fn step_summons(world: &mut GameWorld, dt: f32) {
+/// Step persistent ground elemental hazards / pact fields (`SkillKind::Hazard`).
+fn step_hazards(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
+    if world.hazards.is_empty() {
+        return;
+    }
+    let mut pulses: Vec<(u32, Vec3, f32, f32, crate::Element, [f32; 4])> = Vec::new();
+    for h in &mut world.hazards {
+        h.remaining -= dt;
+        h.tick_accum += dt;
+        if h.tick_accum >= 0.65 && h.remaining > 0.0 {
+            h.tick_accum -= 0.65;
+            pulses.push((h.owner, h.pos, h.radius, h.damage, h.element, h.color));
+        }
+    }
+    world.hazards.retain(|h| h.remaining > 0.0);
+    for (owner, pos, radius, dmg, elem, col) in pulses {
+        world
+            .particles
+            .spawn_burst(pos + Vec3::new(0.0, 0.5, 0.0), 10, col, 3.8);
+        if dmg > 0.5 {
+            apply_aoe_damage(world, owner, Faction::Player, pos, radius, dmg, 1.5, events);
+            if let Some(bk) = elem.debuff() {
+                for e in &mut world.entities {
+                    if e.is_alive()
+                        && e.faction == Faction::Hostile
+                        && e.transform.position.distance(pos) <= radius + e.radius
+                    {
+                        e.apply_buff(bk, 2.2, (dmg * 0.15).max(3.0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Step temporary summoned companions (Healing Bot, Gun Bot, Spider Mines, Sledgebot, Wolf Shade,
+/// Astral Ally, Shadowling Brute): support summons heal player/pet; combat summons hunt hostiles!
+fn step_summons(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) {
     let Some(ppos) = world.player().map(|p| p.transform.position) else {
         return;
     };
+    let hostiles: Vec<(u32, Vec3)> = world
+        .entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::Monster && e.faction == Faction::Hostile && e.is_alive())
+        .map(|e| (e.id, e.transform.position))
+        .collect();
     let mut heal_pulses: Vec<Vec3> = Vec::new();
+    let mut combat_strikes: Vec<(u32, u32, Vec3, f32, bool)> = Vec::new(); // (summon_id, target_id, pos, dmg, explode)
     let mut expired = false;
     for e in &mut world.entities {
-        let Some(ref mut ttl) = e.summon_ttl else {
+        let Some(ttl_val) = e.summon_ttl else {
             continue;
         };
-        *ttl -= dt;
-        if *ttl <= 0.0 {
+        let next_ttl = ttl_val - dt;
+        e.summon_ttl = Some(next_ttl);
+        if next_ttl <= 0.0 {
             expired = true;
             continue;
         }
-        // Orbit slightly behind/beside the player
+        e.heal_pulse_timer -= dt;
+        let foe = if e.summon_is_combat {
+            hostiles
+                .iter()
+                .map(|&(hid, hpos)| (e.transform.position.distance(hpos), hid, hpos))
+                .filter(|(d, _, _)| *d < 13.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+        } else {
+            None
+        };
+
+        if let Some((df, hid, hpos)) = foe {
+            let engage_r = if e.summon_explodes { 1.4 } else { 2.2 };
+            if df <= engage_r && e.heal_pulse_timer <= 0.0 {
+                let to = hpos - e.transform.position;
+                e.facing_yaw = to.x.atan2(to.z);
+                e.sync_rotation_from_yaw();
+                e.anim.play("Attack", false, 0.06);
+                e.heal_pulse_timer = 1.05;
+                combat_strikes.push((e.id, hid, hpos, e.damage.max(14.0), e.summon_explodes));
+                if e.summon_explodes {
+                    e.summon_ttl = Some(0.0);
+                    expired = true;
+                }
+            } else {
+                let dir = Vec3::new(
+                    hpos.x - e.transform.position.x,
+                    0.0,
+                    hpos.z - e.transform.position.z,
+                )
+                .normalize_or_zero();
+                let spd = e.move_speed.max(6.8);
+                e.transform.position = world.collision.move_and_slide(
+                    e.transform.position,
+                    [dir.x * spd * dt, dir.z * spd * dt],
+                    e.radius,
+                );
+                e.facing_yaw = lerp_angle(e.facing_yaw, dir.x.atan2(dir.z), (dt * 10.0).min(1.0));
+                e.sync_rotation_from_yaw();
+                e.state = EntityState::Move;
+                e.anim.play("Run", true, 0.12);
+            }
+            continue;
+        }
+
+        // Follow behind/beside the hero when idle or support summon.
         let target = ppos + Vec3::new(-1.35, 0.0, -1.15);
         let to = Vec3::new(
             target.x - e.transform.position.x,
@@ -1014,10 +1300,22 @@ fn step_summons(world: &mut GameWorld, dt: f32) {
             e.state = EntityState::Idle;
             e.anim.play("Idle", true, 0.15);
         }
-        e.heal_pulse_timer -= dt;
-        if e.heal_pulse_timer <= 0.0 {
+        if !e.summon_is_combat && e.heal_pulse_timer <= 0.0 {
             e.heal_pulse_timer = 3.0;
             heal_pulses.push(e.transform.position);
+        }
+    }
+    for (sid, hid, hpos, dmg, explode) in combat_strikes {
+        if explode {
+            world.particles.spawn_burst(
+                hpos + Vec3::new(0.0, 0.7, 0.0),
+                20,
+                [1.0, 0.45, 0.14, 1.0],
+                5.5,
+            );
+            apply_aoe_damage(world, sid, Faction::Player, hpos, 3.0, dmg, 4.5, events);
+        } else {
+            apply_direct_damage(world, sid, hid, dmg, Vec3::ZERO, false, events);
         }
     }
     for bpos in heal_pulses {
@@ -1077,7 +1375,7 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
         {
             world.particles.spawn_burst(pr.pos, 8, pr.color, 3.6);
             if pr.aoe_radius > 0.1 {
-                apply_aoe_damage(
+                apply_aoe_damage_filtered(
                     world,
                     pr.owner,
                     pr.faction,
@@ -1085,6 +1383,8 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
                     pr.aoe_radius,
                     pr.damage,
                     pr.knockback,
+                    pr.debuff,
+                    &mut pr.hit_ids,
                     events,
                 );
             }
@@ -1116,7 +1416,7 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
         }
         if hit_any {
             if pr.aoe_radius > 0.1 {
-                apply_aoe_damage(
+                apply_aoe_damage_filtered(
                     world,
                     pr.owner,
                     pr.faction,
@@ -1124,8 +1424,15 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
                     pr.aoe_radius,
                     pr.damage,
                     pr.knockback,
+                    pr.debuff,
+                    &mut pr.hit_ids,
                     events,
                 );
+                for tid in hit_targets {
+                    if !pr.hit_ids.contains(&tid) {
+                        pr.hit_ids.push(tid);
+                    }
+                }
                 world.particles.spawn_burst(pr.pos, 14, pr.color, 4.8);
                 if !pr.piercing {
                     continue;
@@ -1162,6 +1469,62 @@ fn step_projectiles(world: &mut GameWorld, dt: f32, events: &mut Vec<SimEvent>) 
         keep.push(pr);
     }
     world.projectiles = keep;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_aoe_damage_filtered(
+    world: &mut GameWorld,
+    attacker: u32,
+    attacker_faction: Faction,
+    center: Vec3,
+    radius: f32,
+    damage: f32,
+    knockback: f32,
+    debuff: Option<(BuffKind, f32, f32)>,
+    seen_ids: &mut Vec<u32>,
+    events: &mut Vec<SimEvent>,
+) {
+    let targets: Vec<(u32, Vec3)> = world
+        .entities
+        .iter()
+        .filter_map(|e| {
+            if e.id == attacker
+                || !e.is_alive()
+                || e.hidden
+                || e.invulnerable
+                || e.faction == attacker_faction
+                || e.faction == Faction::Neutral
+                || seen_ids.contains(&e.id)
+            {
+                return None;
+            }
+            let to = Vec3::new(
+                e.transform.position.x - center.x,
+                0.0,
+                e.transform.position.z - center.z,
+            );
+            let d = to.length();
+            if d <= radius + e.radius {
+                let dir = if d > 1e-4 { to / d } else { Vec3::Z };
+                Some((e.id, dir * knockback))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (tid, kb) in targets {
+        seen_ids.push(tid);
+        apply_direct_damage(world, attacker, tid, damage, kb, false, events);
+        if let Some((bk, dur, mag)) = debuff {
+            if let Some(te) = world
+                .entities
+                .iter_mut()
+                .find(|e| e.id == tid && e.is_alive())
+            {
+                te.apply_buff(bk, dur, mag);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1212,12 +1575,12 @@ pub fn apply_direct_damage(
     knockback_vel: Vec3,
     is_crit: bool,
     events: &mut Vec<SimEvent>,
-) {
+) -> bool {
     let Some(idx) = world.entities.iter().position(|e| e.id == target) else {
-        return;
+        return false;
     };
     if !world.entities[idx].is_alive() || world.entities[idx].invulnerable {
-        return;
+        return false;
     }
     let mut final_dmg = damage.max(1.0);
     // Shocked targets take +25% bonus damage from all sources.
@@ -1230,30 +1593,98 @@ pub fn apply_direct_damage(
         final_dmg *= 1.25;
     }
     let mut rolled_crit = is_crit;
+    let mut rolled_exec = false;
     let is_player_atk = world.player_id == Some(attacker);
+    let rng_bits = world.time.to_bits().wrapping_mul(0x9e37_79b9)
+        ^ target.wrapping_mul(2654435761)
+        ^ attacker.wrapping_mul(2246822519);
+
+    // Authentic Torchlight II Dodge & Shield Block when the hero is hit.
+    if world.entities[idx].kind == EntityKind::Player {
+        let dodge_roll = (rng_bits % 100) as f32;
+        if dodge_roll < world.effective_dodge_chance() {
+            let ppos = world.entities[idx].transform.position;
+            world.push_floating_text(
+                ppos + Vec3::new(0.0, 2.0, 0.0),
+                "DODGE!",
+                [0.45, 0.92, 1.0, 1.0],
+            );
+            return false;
+        }
+        if world.derived.has_shield && world.derived.block_chance > 0.0 {
+            let block_roll = ((rng_bits >> 8) % 100) as f32;
+            if block_roll < world.derived.block_chance {
+                final_dmg = (final_dmg * 0.30).max(1.0);
+                let ppos = world.entities[idx].transform.position;
+                world.push_floating_text(
+                    ppos + Vec3::new(0.0, 2.1, 0.0),
+                    "BLOCKED",
+                    [0.65, 0.85, 1.0, 1.0],
+                );
+            }
+        }
+    }
+
     if is_player_atk {
         let atk_buff = world
             .player()
             .map(|p| p.buff_magnitude(BuffKind::DamageUp))
             .unwrap_or(0.0);
-        let frenzy_dmg = if world.skills.is_frenzied() {
-            0.35
+        let charge_dmg = if world.skills.embermage_overcharged() {
+            0.25
+        } else if world.skills.berserker_frenzied() {
+            0.30
+        } else if world.skills.is_frenzied() {
+            0.18
         } else {
             0.0
         };
-        final_dmg *= 1.0 + atk_buff + frenzy_dmg;
+        final_dmg *= 1.0 + atk_buff + charge_dmg;
+        // Dual-wield Execute roll (simultaneous twin-weapon strike!).
+        if world.derived.dual_wielding && world.derived.execute_chance > 0.0 {
+            let exec_roll = ((rng_bits >> 16) % 100) as f32;
+            if exec_roll < world.derived.execute_chance {
+                rolled_exec = true;
+                final_dmg *= 1.65;
+            }
+        }
     }
-    let eff_crit = world.derived.crit_chance
-        + if is_player_atk && world.skills.is_frenzied() {
-            25.0
-        } else {
-            0.0
-        };
+    let eff_crit = if is_player_atk && world.skills.berserker_frenzied() {
+        100.0
+    } else {
+        world.effective_crit_chance()
+            + if is_player_atk && world.skills.is_frenzied() {
+                20.0
+            } else {
+                0.0
+            }
+    };
     if !is_crit && is_player_atk && eff_crit > 0.0 {
-        let roll = ((world.time.to_bits() ^ target.wrapping_mul(2654435761)) % 100) as f32;
+        let roll = (rng_bits % 100) as f32;
         if roll < eff_crit {
             rolled_crit = true;
             final_dmg *= world.derived.crit_mult.max(1.5);
+        } else {
+            // Glancing Fumble roll (mitigated by Dexterity).
+            let fumble_roll = ((rng_bits >> 12) % 100) as f32;
+            if fumble_roll < world.derived.fumble_chance {
+                final_dmg = (final_dmg * world.derived.fumble_penalty).max(1.0);
+            }
+        }
+    }
+    // Blood Hunger / Berserker Frenzy life-on-crit healing!
+    if is_player_atk && rolled_crit {
+        let leech = world.derived.life_steal
+            + if world.skills.berserker_frenzied() {
+                0.05
+            } else {
+                0.0
+            };
+        if leech > 0.001 {
+            if let Some(p) = world.player_mut() {
+                let gain = (p.max_hp * leech).max(2.0);
+                p.hp = (p.hp + gain).min(p.max_hp);
+            }
         }
     }
     if world.entities[idx].kind == EntityKind::Player {
@@ -1327,7 +1758,11 @@ pub fn apply_direct_damage(
     } else {
         [1.0, 0.92, 0.38, 1.0]
     };
-    let label = if rolled_crit {
+    let label = if rolled_exec && rolled_crit {
+        format!("-{:.0}!! EXEC", final_dmg.round())
+    } else if rolled_exec {
+        format!("-{:.0} EXEC", final_dmg.round())
+    } else if rolled_crit {
         format!("-{:.0}!", final_dmg.round())
     } else {
         format!("-{:.0}", final_dmg.round())
@@ -1357,6 +1792,32 @@ pub fn apply_direct_damage(
         if is_player {
             events.push(SimEvent::PlayerDied);
         } else {
+            // Outlander Poison Burst passive: slain foes explode in a toxic cloud!
+            if is_player_atk {
+                let pb = world.skills.all_passive_bonuses();
+                if pb.poison_burst_chance > 0.01 {
+                    let r = ((rng_bits >> 20) % 100) as f32 * 0.01;
+                    if r < pb.poison_burst_chance {
+                        world.particles.spawn_burst(
+                            pos + Vec3::new(0.0, 0.8, 0.0),
+                            18,
+                            [0.36, 0.94, 0.36, 1.0],
+                            4.8,
+                        );
+                        let burst_dmg =
+                            (world.player().map(|p| p.damage).unwrap_or(20.0) * 0.75).max(8.0);
+                        for m in &mut world.entities {
+                            if m.id != target
+                                && m.is_alive()
+                                && m.faction == Faction::Hostile
+                                && m.transform.position.distance(pos) <= 3.6 + m.radius
+                            {
+                                m.apply_buff(BuffKind::Poison, 3.0, burst_dmg * 0.35);
+                            }
+                        }
+                    }
+                }
+            }
             events.push(SimEvent::EntityDied {
                 entity: target,
                 name,
@@ -1373,6 +1834,7 @@ pub fn apply_direct_damage(
             }
         }
     }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1415,149 +1877,63 @@ fn apply_melee_arc_ex(
     is_finisher: bool,
     events: &mut Vec<SimEvent>,
 ) {
-    let mut hit_positions = Vec::new();
-    let mut floaters: Vec<(Vec3, String, [f32; 4])> = Vec::new();
     let is_player_atk = world.player_id == Some(attacker);
-    let atk_bonus = if is_player_atk {
-        1.0 + world
-            .player()
-            .map(|p| p.buff_magnitude(BuffKind::DamageUp))
-            .unwrap_or(0.0)
-            + if world.skills.is_frenzied() {
-                0.35
-            } else {
-                0.0
+    // Collect targets within the melee arc, then resolve EVERY hit through `apply_direct_damage`
+    // so Dodge, Shield Block, Execute, Fumble, Berserker Frenzy 100% crits, life-on-crit,
+    // Armor/ArmorUp, Poison Burst, and Charge generation are 100% unified across melee & ranged.
+    let targets: Vec<(u32, Vec3, Vec3)> = world
+        .entities
+        .iter()
+        .filter_map(|e| {
+            if e.id == attacker
+                || !e.is_alive()
+                || e.hidden
+                || e.invulnerable
+                || e.faction == attacker_faction
+                || e.faction == Faction::Neutral
+            {
+                return None;
             }
-    } else {
-        1.0
-    };
-    let eff_crit = world.derived.crit_chance
-        + if is_player_atk && world.skills.is_frenzied() {
-            25.0
-        } else {
-            0.0
-        };
-    let mut hits_landed = 0usize;
-    let mut any_crit = false;
-    let mut boss_killed = false;
-    for e in &mut world.entities {
-        if e.id == attacker
-            || !e.is_alive()
-            || e.hidden
-            || e.invulnerable
-            || e.faction == attacker_faction
-            || e.faction == Faction::Neutral
-        {
-            continue;
-        }
-        let to = Vec3::new(
-            e.transform.position.x - origin.x,
-            0.0,
-            e.transform.position.z - origin.z,
-        );
-        let dist = to.length();
-        if dist <= range + e.radius {
+            let to = Vec3::new(
+                e.transform.position.x - origin.x,
+                0.0,
+                e.transform.position.z - origin.z,
+            );
+            let dist = to.length();
+            if dist > range + e.radius {
+                return None;
+            }
             let dot = if dist > 1e-4 {
                 (to / dist).dot(fwd)
             } else {
                 1.0
             };
-            if dot >= min_dot {
-                let mut dmg_out = (damage * atk_bonus).max(1.0);
-                if e.buffs.iter().any(|b| b.kind == BuffKind::Shock) {
-                    dmg_out *= 1.25;
-                }
-                let mut crit = false;
-                if is_player_atk && eff_crit > 0.0 {
-                    let r = ((world.time.to_bits() ^ e.id.wrapping_mul(2654435761)) % 100) as f32;
-                    if r < eff_crit {
-                        crit = true;
-                        any_crit = true;
-                        dmg_out *= world.derived.crit_mult.max(1.5);
-                    }
-                }
-                if e.kind == EntityKind::Player {
-                    if world.derived.armor > 0.0 {
-                        let mit =
-                            (world.derived.armor / (world.derived.armor + 100.0)).clamp(0.0, 0.72);
-                        dmg_out = (dmg_out * (1.0 - mit)).max(1.0);
-                    }
-                    let arm_up = e.buff_magnitude(BuffKind::ArmorUp);
-                    if arm_up > 0.0 {
-                        dmg_out = (dmg_out * (1.0 - arm_up.clamp(0.0, 0.65))).max(1.0);
-                    }
-                }
-                hits_landed += 1;
-                e.hp = (e.hp - dmg_out).max(0.0);
-                e.hit_flash = 1.0;
-                if e.move_speed > 0.01 {
-                    let push_dir = if dist > 1e-4 { to / dist } else { fwd };
-                    e.knockback_vel = push_dir * knockback_strength;
-                }
-                hit_positions.push(e.transform.position + Vec3::new(0.0, 0.9, 0.0));
-                let col = if e.faction == Faction::Player {
-                    [1.0, 0.30, 0.28, 1.0]
-                } else if crit {
-                    [1.0, 0.62, 0.16, 1.0]
-                } else if is_finisher {
-                    [1.0, 0.84, 0.26, 1.0]
-                } else {
-                    [1.0, 0.92, 0.38, 1.0]
-                };
-                floaters.push((
-                    e.transform.position + Vec3::new(0.0, 1.85, 0.0),
-                    if crit {
-                        format!("-{:.0}!", dmg_out.round())
-                    } else {
-                        format!("-{:.0}", dmg_out.round())
-                    },
-                    col,
-                ));
-                events.push(SimEvent::EntityHit {
-                    attacker,
-                    target: e.id,
-                    damage: dmg_out,
-                });
-                if e.hp <= 0.0 {
-                    e.state = EntityState::Dead;
-                    e.anim.play("Die", false, 0.15);
-                    if e.kind == EntityKind::Player {
-                        events.push(SimEvent::PlayerDied);
-                    } else {
-                        if e.tier == MonsterTier::Boss {
-                            boss_killed = true;
-                        }
-                        events.push(SimEvent::EntityDied {
-                            entity: e.id,
-                            name: e.name.clone(),
-                        });
-                    }
-                } else if e.state != EntityState::Attack {
-                    e.state = EntityState::Hit;
-                    e.state_timer = if crit || is_finisher { 0.28 } else { 0.22 };
-                }
+            if dot < min_dot {
+                return None;
             }
+            let push_dir = if dist > 1e-4 { to / dist } else { fwd };
+            Some((
+                e.id,
+                push_dir * knockback_strength,
+                e.transform.position + Vec3::new(0.0, 0.9, 0.0),
+            ))
+        })
+        .collect();
+
+    let mut landed_positions = Vec::new();
+    for (tid, kb, hit_pos) in targets {
+        if apply_direct_damage(world, attacker, tid, damage, kb, false, events) {
+            landed_positions.push(hit_pos);
         }
     }
-    if is_player_atk && hits_landed > 0 {
-        if boss_killed {
-            world.camera.add_shake(0.62);
-            world.hitstop_timer = world.hitstop_timer.max(0.060);
-        } else if any_crit {
-            world.camera.add_shake(0.26);
-            world.hitstop_timer = world.hitstop_timer.max(0.040);
-        } else if is_finisher {
-            world.camera.add_shake(0.20);
-            world.hitstop_timer = world.hitstop_timer.max(0.028);
-        }
+    if is_player_atk && !landed_positions.is_empty() && is_finisher {
+        world.camera.add_shake(0.20);
+        world.hitstop_timer = world.hitstop_timer.max(0.028);
     }
-    for (fp, txt, col) in floaters {
-        world.push_floating_text(fp, txt, col);
-    }
-    for hp in hit_positions {
+    for hp in landed_positions {
         world.particles.spawn_burst(
             hp,
-            if is_finisher || any_crit { 20 } else { 14 },
+            if is_finisher { 20 } else { 14 },
             if is_finisher {
                 [1.0, 0.86, 0.30, 1.0]
             } else {
@@ -1565,21 +1941,6 @@ fn apply_melee_arc_ex(
             },
             if is_finisher { 5.4 } else { 4.2 },
         );
-    }
-    if is_player_atk && hits_landed > 0 && world.skills.add_charge(10.0 * hits_landed as f32) {
-        if let Some(pp) = world.player().map(|p| p.transform.position) {
-            world.push_floating_text(
-                pp + Vec3::new(0.0, 2.3, 0.0),
-                "FRENZY!",
-                [1.0, 0.34, 0.24, 1.0],
-            );
-            world.particles.spawn_burst(
-                pp + Vec3::new(0.0, 1.0, 0.0),
-                20,
-                [1.0, 0.42, 0.16, 1.0],
-                5.2,
-            );
-        }
     }
 }
 
@@ -1687,24 +2048,39 @@ fn try_cast_player_skill(
     if def.kind == SkillKind::Passive {
         return;
     }
-    let mana = def.scaled_mana(rank);
+    let mana = if world.skills.embermage_overcharged() {
+        0.0
+    } else {
+        def.scaled_mana(rank)
+    };
     let base_dmg = world.player().map(|p| p.damage).unwrap_or(25.0);
     let has_mp = world.player().is_some_and(|p| p.mp >= mana);
     if !has_mp {
         return;
     }
+    // Engineer Charge Orb empowerment (+45% damage/shield & extra blasts when spending 1 Charge orb).
+    let engineer_empowered = def.consumes_engineer_charge() && world.skills.consume_engineer_orb();
+    let charge_mult = if engineer_empowered { 1.45 } else { 1.0 };
+
     let mut heal_amt = 0.0f32;
     if let Some(p) = world.player_mut() {
         p.mp = (p.mp - mana).max(0.0);
         p.anim.play("Attack", false, 0.06);
         if def.heal_frac > 0.0 {
-            let heal = p.max_hp * def.heal_frac * (1.0 + (rank - 1) as f32 * 0.08);
+            let heal = p.max_hp * def.heal_frac * (1.0 + (rank - 1) as f32 * 0.08) * charge_mult;
             p.hp = (p.hp + heal).min(p.max_hp);
             heal_amt = heal;
         }
         if let Some((bk, dur, mag)) = def.buff {
-            p.apply_buff(bk, dur, mag);
+            p.apply_buff(bk, dur, mag * charge_mult);
         }
+    }
+    if engineer_empowered {
+        world.push_floating_text(
+            origin + Vec3::new(0.0, 2.3, 0.0),
+            "CHARGED!",
+            [1.0, 0.68, 0.18, 1.0],
+        );
     }
     if heal_amt > 0.5 {
         world.push_floating_text(
@@ -1713,13 +2089,17 @@ fn try_cast_player_skill(
             [0.42, 0.96, 0.48, 1.0],
         );
     }
-    world.skills.start_cooldown(&sid, def.cooldown);
+    world.skills.start_cooldown(&sid, def.scaled_cooldown(rank));
     let col = def.element.color();
-    // Mobility skills physically dash/leap through walkable terrain before triggering their impact.
-    let dash_dir_dist: Option<(Vec3, f32)> = match sid.as_str() {
-        "onslaught" | "shadowburst" | "shadowleap" | "wolfstrike" | "bladerush" => Some((fwd, 4.8)),
-        "dash" => Some((-fwd, 4.4)), // Outlander Rune Vault backflip
-        _ => None,
+    // Mobility / Blink skills physically dash/teleport through walkable terrain before triggering impact.
+    let dash_dir_dist: Option<(Vec3, f32)> = if def.kind == SkillKind::Blink {
+        if sid == "dash" {
+            Some((-fwd, def.range.clamp(3.6, 5.5))) // Outlander Rune Vault backflip
+        } else {
+            Some((fwd, def.range.clamp(4.2, 7.2)))
+        }
+    } else {
+        None
     };
     let mut cast_origin = origin;
     if let Some((ddir, total_dist)) = dash_dir_dist {
@@ -1746,7 +2126,8 @@ fn try_cast_player_skill(
     } else {
         1.0
     };
-    let dmg = base_dmg * def.scaled_mult(rank) * elem_bonus;
+    let dmg = base_dmg * def.scaled_mult(rank) * elem_bonus * charge_mult;
+    let eff_rad = def.scaled_radius(rank);
     let debuff = def.element.debuff().map(|bk| match bk {
         BuffKind::Freeze => (bk, 2.8, 0.38),
         _ => (bk, 3.0, (dmg * 0.18).max(4.0)),
@@ -1765,11 +2146,34 @@ fn try_cast_player_skill(
                 pid,
                 Faction::Player,
                 cast_origin + fwd * (def.range * 0.55),
-                def.radius.max(2.0),
+                eff_rad.max(2.0),
                 dmg,
                 5.5,
                 events,
             );
+            if engineer_empowered && sid == "flamehammer" {
+                // Empowered Flame Hammer spawns 3 extra flaming splinter projectiles!
+                for i in -1..=1 {
+                    let a = yaw + i as f32 * 0.28;
+                    let dir = Vec3::new(a.sin(), 0.0, a.cos());
+                    world.spawn_projectile(Projectile {
+                        id: 0,
+                        owner: pid,
+                        faction: Faction::Player,
+                        pos: cast_origin + Vec3::new(0.0, 0.9, 0.0) + dir * 0.8,
+                        vel: dir * 15.0,
+                        radius: 0.45,
+                        damage: dmg * 0.55,
+                        knockback: 2.5,
+                        lifetime: 0.65,
+                        piercing: true,
+                        aoe_radius: 1.2,
+                        debuff,
+                        color: col,
+                        hit_ids: Vec::new(),
+                    });
+                }
+            }
         }
         SkillKind::Projectile => {
             world.spawn_projectile(Projectile {
@@ -1782,16 +2186,16 @@ fn try_cast_player_skill(
                 damage: dmg,
                 knockback: 4.5,
                 lifetime: (def.range / 17.5).clamp(0.5, 1.6),
-                piercing: def.aoe_is_piercing(),
-                aoe_radius: def.radius,
+                piercing: def.aoe_is_piercing(rank),
+                aoe_radius: eff_rad,
                 debuff,
                 color: col,
                 hit_ids: Vec::new(),
             });
         }
         SkillKind::MultiShot => {
-            let n = def.count.max(3) as i32;
-            let spread = 0.20f32;
+            let n = def.scaled_count(rank).max(3) as i32;
+            let spread = (0.20f32 * 5.0 / (n as f32).max(3.0)).clamp(0.11, 0.24);
             for i in 0..n {
                 let a = yaw + (i - n / 2) as f32 * spread;
                 let dir = Vec3::new(a.sin(), 0.0, a.cos());
@@ -1805,16 +2209,17 @@ fn try_cast_player_skill(
                     damage: dmg,
                     knockback: 2.5,
                     lifetime: (def.range / 16.5).clamp(0.45, 1.4),
-                    piercing: def.radius <= 0.05 && def.element == crate::Element::Ice,
-                    aoe_radius: def.radius,
+                    piercing: def.aoe_is_piercing(rank)
+                        || (eff_rad <= 0.05 && def.element == crate::Element::Ice),
+                    aoe_radius: eff_rad,
                     debuff,
                     color: col,
                     hit_ids: Vec::new(),
                 });
             }
         }
-        SkillKind::AoE => {
-            let center = if dash_dir_dist.is_some() {
+        SkillKind::AoE | SkillKind::Blink => {
+            let center = if def.kind == SkillKind::Blink {
                 cast_origin
             } else {
                 cast_origin + fwd * (def.range * 0.6).min(6.5)
@@ -1827,7 +2232,7 @@ fn try_cast_player_skill(
                 pid,
                 Faction::Player,
                 center,
-                def.radius.max(2.6),
+                eff_rad.max(2.6),
                 dmg,
                 5.0,
                 events,
@@ -1836,7 +2241,7 @@ fn try_cast_player_skill(
                 for e in &mut world.entities {
                     if e.is_alive()
                         && e.faction == Faction::Hostile
-                        && e.transform.position.distance(center) <= def.radius.max(2.6) + e.radius
+                        && e.transform.position.distance(center) <= eff_rad.max(2.6) + e.radius
                     {
                         e.apply_buff(bk, dur, mag);
                     }
@@ -1844,7 +2249,7 @@ fn try_cast_player_skill(
             }
         }
         SkillKind::Nova => {
-            let rad = def.radius.max(3.8);
+            let rad = eff_rad.max(3.8);
             world
                 .particles
                 .spawn_burst(cast_origin + Vec3::new(0.0, 0.7, 0.0), 28, col, 6.8);
@@ -1869,10 +2274,53 @@ fn try_cast_player_skill(
                 }
             }
         }
-        SkillKind::Buff => {
+        SkillKind::Hazard => {
+            let center = if def.range > 0.5 {
+                cast_origin + fwd * (def.range * 0.55).min(6.0)
+            } else {
+                cast_origin
+            };
+            let rad = eff_rad.max(3.4);
+            world
+                .particles
+                .spawn_burst(center + Vec3::new(0.0, 0.7, 0.0), 22, col, 5.2);
+            if world.hazards.len() >= 6 {
+                world.hazards.remove(0);
+            }
+            world.hazards.push(GroundHazard {
+                owner: pid,
+                pos: center,
+                radius: rad,
+                remaining: 5.5 + crate::skills::SkillDef::tier_level(rank) as f32 * 1.2,
+                tick_accum: 0.65,
+                damage: dmg,
+                element: def.element,
+                color: col,
+            });
+        }
+        SkillKind::Buff | SkillKind::Summon => {
             world
                 .particles
                 .spawn_burst(cast_origin + Vec3::new(0.0, 1.0, 0.0), 16, col, 3.8);
+            if sid == "spell:healall" {
+                if let Some(pet_id) = world.pet_id {
+                    let mut pet_pos = None;
+                    if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pet_id) {
+                        if pet.is_alive() {
+                            pet.hp = (pet.hp + pet.max_hp * 0.35).min(pet.max_hp);
+                            pet_pos = Some(pet.transform.position);
+                        }
+                    }
+                    if let Some(pp) = pet_pos {
+                        world.particles.spawn_burst(
+                            pp + Vec3::new(0.0, 0.9, 0.0),
+                            14,
+                            [0.42, 0.96, 0.48, 1.0],
+                            3.6,
+                        );
+                    }
+                }
+            }
         }
         SkillKind::Passive => {}
     }
@@ -2232,6 +2680,360 @@ mod tests {
         assert!(
             dealt >= 24.5,
             "shocked target should take +25% bonus damage, got {dealt}"
+        );
+    }
+
+    #[test]
+    fn melee_arc_honors_shield_block_dodge_frenzy_and_life_on_crit() {
+        let mut world = GameWorld::new();
+        let mut hero = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        hero.hp = 200.0;
+        hero.max_hp = 200.0;
+        let pid = world.spawn_entity(hero);
+
+        let mut mob = Entity::new(
+            "Brute",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(0.0, 0.0, 1.2),
+        );
+        let mid = world.spawn_entity(mob.clone());
+        let mut evs = Vec::new();
+
+        // 100% block with shield reduces monster melee 100 dmg -> 30 dmg.
+        world.derived.has_shield = true;
+        world.derived.block_chance = 100.0;
+        world.derived.dodge_chance = 0.0;
+        world.derived.armor = 0.0;
+        apply_melee_arc_ex(
+            &mut world,
+            mid,
+            Faction::Hostile,
+            mob.transform.position,
+            Vec3::new(0.0, 0.0, -1.0),
+            2.5,
+            100.0,
+            0.0,
+            0.0,
+            false,
+            &mut evs,
+        );
+        let hp_after_block = world.player().unwrap().hp;
+        assert!(
+            (hp_after_block - 170.0).abs() < 1.0,
+            "shield should block monster melee to 30 dmg, hp={hp_after_block}"
+        );
+        assert!(world.floating_texts.iter().any(|f| f.text == "BLOCKED"));
+
+        // 100% dodge completely avoids monster melee arc.
+        world.derived.dodge_chance = 100.0;
+        apply_melee_arc_ex(
+            &mut world,
+            mid,
+            Faction::Hostile,
+            mob.transform.position,
+            Vec3::new(0.0, 0.0, -1.0),
+            2.5,
+            100.0,
+            0.0,
+            0.0,
+            false,
+            &mut evs,
+        );
+        assert_eq!(world.player().unwrap().hp, hp_after_block);
+
+        // Berserker Blood Frenzy melee arc guarantees 100% crit + heals via life-on-crit.
+        world.skills.ensure_class(3);
+        world.skills.add_charge(100.0);
+        assert!(world.skills.berserker_frenzied());
+        world.derived.crit_chance = 0.0;
+        world.derived.crit_mult = 2.0;
+        world.derived.fumble_chance = 0.0;
+        if let Some(p) = world.player_mut() {
+            p.hp = 100.0;
+            p.max_hp = 200.0;
+        }
+        mob.hp = 500.0;
+        mob.max_hp = 500.0;
+        let target_id = world.spawn_entity(mob);
+        apply_melee_arc_ex(
+            &mut world,
+            pid,
+            Faction::Player,
+            Vec3::ZERO,
+            Vec3::Z,
+            2.5,
+            50.0,
+            0.0,
+            0.0,
+            false,
+            &mut evs,
+        );
+        let rem_hp = world
+            .entities
+            .iter()
+            .find(|e| e.id == target_id)
+            .unwrap()
+            .hp;
+        assert!(
+            500.0 - rem_hp >= 125.0,
+            "Berserker Frenzy melee should guarantee crit +30% dmg, dealt {}",
+            500.0 - rem_hp
+        );
+        assert!(
+            world.player().unwrap().hp > 100.0,
+            "Berserker Frenzy melee crit should heal the hero"
+        );
+    }
+
+    #[test]
+    fn outlander_charge_bonuses_update_dynamically_and_drain() {
+        let mut world = GameWorld::new();
+        world.skills.ensure_class(1); // Outlander
+        world.recompute_player_stats(100.0, 50.0, 20.0, 6.0);
+        let base_crit = world.effective_crit_chance();
+        let base_dodge = world.effective_dodge_chance();
+        assert!(world.effective_charge_speed_bonus().abs() < 1e-4);
+
+        world.skills.add_charge(100.0);
+        assert!(world.effective_crit_chance() > base_crit + 9.0);
+        assert!(world.effective_dodge_chance() > base_dodge + 9.0);
+        assert!(world.effective_charge_speed_bonus() > 0.14);
+
+        for _ in 0..100 {
+            world.skills.tick(1.0);
+        }
+        assert!((world.effective_crit_chance() - base_crit).abs() < 1e-4);
+        assert!((world.effective_dodge_chance() - base_dodge).abs() < 1e-4);
+        assert!(world.effective_charge_speed_bonus().abs() < 1e-4);
+    }
+
+    #[test]
+    fn timed_pet_transform_restores_original_appearance_on_expiry() {
+        let mut world = GameWorld::new();
+        let hero = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        world.spawn_entity(hero);
+
+        let mut pet = Entity::new(
+            "Fang",
+            EntityKind::Pet,
+            Faction::Player,
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        pet.mesh_key = "media/models/monsters/spider/spider.mesh".into();
+        pet.skeleton_key = Some("spider_skel".into());
+        pet.pet_transform = Some(crate::PetTransform {
+            form_id: 2,
+            form_name_en: "Spider".into(),
+            form_name_zh: "蜘蛛".into(),
+            mesh_key: "media/models/monsters/spider/spider.mesh".into(),
+            orig_mesh_key: "media/models/pets/wolf/wolf.mesh".into(),
+            orig_skeleton_key: Some("wolf_skel".into()),
+            dmg_mult: 1.3,
+            speed_mult: 1.1,
+            remaining: Some(0.1),
+        });
+        assert_eq!(
+            crate::PetTransform::decode_compact(
+                &pet.pet_transform.as_ref().unwrap().encode_compact()
+            ),
+            Some((2, Some(0.1)))
+        );
+        let pet_id = world.spawn_entity(pet);
+
+        let evs = step_gameplay(&mut world, 0.2, &SimInput::default());
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, SimEvent::PetTransformExpired { pet_id: id } if *id == pet_id)));
+        let p = world.pet().unwrap();
+        assert!(p.pet_transform.is_none());
+        assert_eq!(p.mesh_key, "media/models/pets/wolf/wolf.mesh");
+        assert_eq!(p.skeleton_key.as_deref(), Some("wolf_skel"));
+    }
+
+    #[test]
+    fn hero_learned_spell_scrolls_cast_and_forcefield_charge_scales() {
+        let mut world = GameWorld::new();
+        let mut hero = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        hero.hp = 60.0;
+        hero.max_hp = 100.0;
+        hero.mp = 100.0;
+        hero.max_mp = 100.0;
+        hero.damage = 25.0;
+        world.spawn_entity(hero);
+
+        let mut pet = Entity::new(
+            "Wolf",
+            EntityKind::Pet,
+            Faction::Player,
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        pet.hp = 40.0;
+        pet.max_hp = 100.0;
+        world.spawn_entity(pet);
+
+        world.skills.ensure_class(0); // Engineer
+        assert!(world.skills.learn_spell_scroll("fireball", false));
+        assert!(world.skills.learn_spell_scroll("healall", false));
+        assert_eq!(world.skills.hotbar[1], "spell:fireball");
+        assert_eq!(world.skills.hotbar[2], "spell:healall");
+
+        let evs1 = step_gameplay(
+            &mut world,
+            0.016,
+            &SimInput {
+                cast_skill: Some(1),
+                ..Default::default()
+            },
+        );
+        assert!(evs1.iter().any(
+            |e| matches!(e, SimEvent::SkillCast { skill_id, .. } if skill_id == "spell:fireball")
+        ));
+        assert!(
+            !world.projectiles.is_empty(),
+            "Fireball scroll should spawn projectile"
+        );
+
+        let evs2 = step_gameplay(
+            &mut world,
+            0.016,
+            &SimInput {
+                cast_skill: Some(2),
+                ..Default::default()
+            },
+        );
+        assert!(evs2.iter().any(
+            |e| matches!(e, SimEvent::SkillCast { skill_id, .. } if skill_id == "spell:healall")
+        ));
+        assert!(world.player().unwrap().hp > 90.0);
+        assert!(world.pet().unwrap().hp > 70.0);
+
+        // Verify uncharged vs Charge-empowered Forcefield ArmorUp scaling stays distinct below 0.65 cap.
+        world.skills.skill_points = 1;
+        assert!(world.skills.learn("forcefield"));
+        assert!(world.skills.bind_hotbar(0, "forcefield"));
+        world.skills.charge = 0.0;
+        step_gameplay(
+            &mut world,
+            0.016,
+            &SimInput {
+                cast_skill: Some(0),
+                ..Default::default()
+            },
+        );
+        let uncharged_arm = world.player().unwrap().buff_magnitude(BuffKind::ArmorUp);
+        world.player_mut().unwrap().buffs.clear();
+        world.skills.cooldowns.clear();
+        world.skills.charge = 40.0; // 2 Engineer orbs
+        step_gameplay(
+            &mut world,
+            0.016,
+            &SimInput {
+                cast_skill: Some(0),
+                ..Default::default()
+            },
+        );
+        let charged_arm = world.player().unwrap().buff_magnitude(BuffKind::ArmorUp);
+        assert!(
+            charged_arm > uncharged_arm + 0.10 && charged_arm < 0.65,
+            "charged Forcefield ({charged_arm}) should exceed uncharged ({uncharged_arm}) below 0.65 cap"
+        );
+    }
+
+    #[test]
+    fn pet_auto_casts_haste_overload_and_skeleton_scrolls_in_combat() {
+        let mut world = GameWorld::new();
+        let hero = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        world.spawn_entity(hero);
+        let pet = Entity::new(
+            "Wolf",
+            EntityKind::Pet,
+            Faction::Player,
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        let pet_id = world.spawn_entity(pet);
+        let mut mob = Entity::new(
+            "Goblin",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(3.0, 0.0, 0.0),
+        );
+        mob.damage = 10.0;
+        world.spawn_entity(mob);
+
+        // 1. Haste
+        world.skills.pet_spells = vec!["haste".into()];
+        step_gameplay(&mut world, 0.05, &SimInput::default());
+        assert!(world.player().unwrap().buff_magnitude(BuffKind::Haste) > 0.2);
+
+        // 2. Elemental Overload
+        world.skills.pet_spells = vec!["elementaloverload".into()];
+        world
+            .entities
+            .iter_mut()
+            .find(|e| e.id == pet_id)
+            .unwrap()
+            .heal_pulse_timer = 0.0;
+        step_gameplay(&mut world, 0.05, &SimInput::default());
+        assert!(world.player().unwrap().buff_magnitude(BuffKind::DamageUp) > 0.15);
+
+        // 3. Summon Skeleton
+        world.skills.pet_spells = vec!["skeleton".into()];
+        world
+            .entities
+            .iter_mut()
+            .find(|e| e.id == pet_id)
+            .unwrap()
+            .heal_pulse_timer = 0.0;
+        let evs = step_gameplay(&mut world, 0.05, &SimInput::default());
+        assert!(evs.iter().any(
+            |e| matches!(e, SimEvent::SkillCast { skill_id, .. } if skill_id == "spell:skeleton")
+        ));
+    }
+
+    #[test]
+    fn piercing_explosive_projectile_hits_same_target_only_once() {
+        let mut world = GameWorld::new();
+        let hero = Entity::new("Hero", EntityKind::Player, Faction::Player, Vec3::ZERO);
+        let pid = world.spawn_entity(hero);
+        let mut mob = Entity::new(
+            "Target",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        mob.hp = 500.0;
+        mob.max_hp = 500.0;
+        let mid = world.spawn_entity(mob);
+
+        world.spawn_projectile(Projectile {
+            id: 0,
+            owner: pid,
+            faction: Faction::Player,
+            pos: Vec3::new(0.0, 0.9, 0.7),
+            vel: Vec3::new(0.0, 0.0, 2.0),
+            radius: 0.45,
+            damage: 25.0,
+            knockback: 0.0,
+            lifetime: 1.5,
+            piercing: true,
+            aoe_radius: 1.5,
+            debuff: None,
+            color: [1.0, 0.5, 0.1, 1.0],
+            hit_ids: Vec::new(),
+        });
+
+        let mut hit_count = 0usize;
+        for _ in 0..20 {
+            let evs = step_gameplay(&mut world, 0.03, &SimInput::default());
+            hit_count += evs
+                .iter()
+                .filter(|e| matches!(e, SimEvent::EntityHit { target, .. } if *target == mid))
+                .count();
+        }
+        assert_eq!(
+            hit_count, 1,
+            "piercing explosive projectile must only hit a target once across overlapping frames"
         );
     }
 }

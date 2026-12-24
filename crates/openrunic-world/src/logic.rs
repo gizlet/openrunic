@@ -14,11 +14,72 @@ pub struct TriggerBox {
     pub target_logic_id: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LogicOp {
     Relay,
     Once,
-    Counter { target: u32, current: u32 },
+    Counter {
+        target: u32,
+        current: u32,
+    },
+    Delay {
+        seconds: f32,
+        remaining: f32,
+        armed: bool,
+    },
+    Random {
+        chance: f32,
+        seed: u64,
+    },
+    Gate {
+        open: bool,
+    },
+}
+
+/// Periodic environmental dungeon hazard (floor spikes, poison vent, flame jet).
+#[derive(Clone, Debug)]
+pub struct WorldTrap {
+    pub id: u64,
+    pub name: String,
+    pub pos: Vec3,
+    pub radius: f32,
+    pub period_secs: f32,
+    pub active_secs: f32,
+    pub timer: f32,
+    pub damage: f32,
+    pub element: u8, // 0=Physical, 1=Fire, 2=Ice, 3=Electric, 4=Poison
+    pub enabled: bool,
+    pub hit_cooldown: f32,
+}
+
+impl WorldTrap {
+    pub fn is_firing(&self) -> bool {
+        if !self.enabled || self.period_secs <= 0.05 {
+            return false;
+        }
+        let phase = self.timer.rem_euclid(self.period_secs);
+        phase >= (self.period_secs - self.active_secs).max(0.0)
+    }
+
+    pub fn is_warning(&self) -> bool {
+        if !self.enabled || self.period_secs <= 0.05 {
+            return false;
+        }
+        let phase = self.timer.rem_euclid(self.period_secs);
+        let warn_start = (self.period_secs - self.active_secs - 0.75).max(0.0);
+        phase >= warn_start && !self.is_firing()
+    }
+}
+
+/// Smashable dungeon barrel, crate, urn, or ember crystal that bursts for loot/gold.
+#[derive(Clone, Debug)]
+pub struct DestructibleProp {
+    pub id: u64,
+    pub label: String,
+    pub pos: Vec3,
+    pub radius: f32,
+    pub broken: bool,
+    pub loot_tier: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +168,8 @@ pub struct LogicRuntime {
     pub groups: Vec<LogicGroup>,
     pub timelines: Vec<Timeline>,
     pub wires: Vec<LogicWire>,
+    pub traps: Vec<WorldTrap>,
+    pub destructibles: Vec<DestructibleProp>,
     /// Queued `(target_guid, input_event)` commands dispatched by fired wires for the host loop.
     pub pending_actions: Vec<(u64, String)>,
     pub fired_events: Vec<String>,
@@ -154,6 +217,32 @@ impl LogicRuntime {
                 if now_fired && !prev_fired {
                     self.emit_event_depth(target_id, "Activated", depth + 1);
                 }
+            } else if is_group && input_event.eq_ignore_ascii_case("Reset") {
+                if let Some(g) = self.groups.iter_mut().find(|g| g.id == target_id) {
+                    g.fired = false;
+                    match &mut g.op {
+                        LogicOp::Counter { current, .. } => *current = 0,
+                        LogicOp::Delay {
+                            seconds,
+                            remaining,
+                            armed,
+                        } => {
+                            *remaining = *seconds;
+                            *armed = false;
+                        }
+                        _ => {}
+                    }
+                }
+            } else if is_group
+                && (input_event.eq_ignore_ascii_case("Open")
+                    || input_event.eq_ignore_ascii_case("Close"))
+            {
+                let open = input_event.eq_ignore_ascii_case("Open");
+                if let Some(g) = self.groups.iter_mut().find(|g| g.id == target_id) {
+                    if let LogicOp::Gate { open: ref mut flag } = g.op {
+                        *flag = open;
+                    }
+                }
             } else if is_tl && input_event.eq_ignore_ascii_case("Play") {
                 if let Some(tl) = self.timelines.iter_mut().find(|t| t.id == target_id) {
                     tl.playing = true;
@@ -164,6 +253,7 @@ impl LogicRuntime {
             }
         }
     }
+
     pub fn trigger_logic(&mut self, logic_id: u64) {
         let mut start_timelines = Vec::new();
         for g in &mut self.groups {
@@ -177,6 +267,25 @@ impl LogicRuntime {
                     *current += 1;
                     *current >= *target && !g.fired
                 }
+                LogicOp::Delay {
+                    seconds,
+                    remaining,
+                    armed,
+                } => {
+                    if !*armed {
+                        *remaining = (*seconds).max(0.0);
+                        *armed = true;
+                    }
+                    *remaining <= 0.0
+                }
+                LogicOp::Random { chance, seed } => {
+                    *seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let roll = ((*seed >> 33) as f32) / (u32::MAX as f32 * 0.5);
+                    roll <= chance.clamp(0.0, 1.0)
+                }
+                LogicOp::Gate { open } => *open,
             };
             if fire {
                 g.fired = true;
@@ -192,6 +301,42 @@ impl LogicRuntime {
                 tl.elapsed = 0.0;
             }
         }
+    }
+
+    /// Smash any unbroken destructible props within `radius` of `origin` and return them.
+    pub fn hit_destructibles(&mut self, origin: Vec3, radius: f32) -> Vec<(u64, String, Vec3, u8)> {
+        let mut broken = Vec::new();
+        for d in &mut self.destructibles {
+            if d.broken {
+                continue;
+            }
+            if origin.distance(d.pos) <= radius + d.radius {
+                d.broken = true;
+                broken.push((d.id, d.label.clone(), d.pos, d.loot_tier));
+            }
+        }
+        broken
+    }
+
+    /// Advance all active world traps and return `(trap_name, pos, damage, element)` hits on `actor_pos`.
+    pub fn step_traps(&mut self, dt: f32, actor_pos: Vec3) -> Vec<(String, Vec3, f32, u8)> {
+        let mut hits = Vec::new();
+        for t in &mut self.traps {
+            if !t.enabled {
+                continue;
+            }
+            t.timer += dt;
+            t.hit_cooldown = (t.hit_cooldown - dt).max(0.0);
+            if t.is_firing() && t.hit_cooldown <= 0.0 {
+                let dx = actor_pos.x - t.pos.x;
+                let dz = actor_pos.z - t.pos.z;
+                if dx * dx + dz * dz <= t.radius * t.radius && (actor_pos.y - t.pos.y).abs() < 2.2 {
+                    t.hit_cooldown = 0.75;
+                    hits.push((t.name.clone(), t.pos, t.damage, t.element));
+                }
+            }
+        }
+        hits
     }
 
     pub fn step(&mut self, dt: f32, actor_pos: Vec3) {
@@ -220,6 +365,40 @@ impl LogicRuntime {
                 self.emit_event(bid, "Triggered First Time");
             }
             self.emit_event(bid, "Triggered");
+        }
+
+        // Advance Delay logic groups and emit "Activated" once their countdown elapses.
+        let mut delayed_done = Vec::new();
+        let mut delayed_timelines = Vec::new();
+        for g in &mut self.groups {
+            if let LogicOp::Delay {
+                ref mut remaining,
+                ref mut armed,
+                ..
+            } = g.op
+            {
+                if *armed {
+                    *remaining -= dt;
+                    if *remaining <= 0.0 {
+                        *armed = false;
+                        g.fired = true;
+                        delayed_done.push(g.id);
+                        delayed_timelines.extend_from_slice(&g.output_timelines);
+                        if !g.output_event.is_empty() {
+                            self.fired_events.push(g.output_event.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for tid in delayed_timelines {
+            if let Some(tl) = self.timelines.iter_mut().find(|t| t.id == tid) {
+                tl.playing = true;
+                tl.elapsed = 0.0;
+            }
+        }
+        for gid in delayed_done {
+            self.emit_event(gid, "Activated");
         }
 
         for tl in &mut self.timelines {
@@ -306,5 +485,51 @@ mod tests {
         });
         rt.emit_event(100, "Triggered First Time");
         assert_eq!(rt.pending_actions, vec![(200, "Open".into())]);
+
+        // Delay group, world trap, and destructible prop verification.
+        rt.groups.push(LogicGroup {
+            id: 50,
+            name: "DelayDoor".into(),
+            op: LogicOp::Delay {
+                seconds: 0.5,
+                remaining: 0.5,
+                armed: false,
+            },
+            fired: false,
+            output_timelines: Vec::new(),
+            output_event: "delay_done".into(),
+        });
+        rt.trigger_logic(50);
+        rt.step(0.25, Vec3::ZERO);
+        assert!(!rt.fired_events.contains(&"delay_done".to_string()));
+        rt.step(0.30, Vec3::ZERO);
+        assert!(rt.fired_events.contains(&"delay_done".to_string()));
+
+        rt.destructibles.push(DestructibleProp {
+            id: 77,
+            label: "Barrel".into(),
+            pos: Vec3::new(1.0, 0.0, 0.0),
+            radius: 0.8,
+            broken: false,
+            loot_tier: 1,
+        });
+        assert_eq!(rt.hit_destructibles(Vec3::ZERO, 1.2).len(), 1);
+        assert!(rt.hit_destructibles(Vec3::ZERO, 1.2).is_empty());
+
+        rt.traps.push(WorldTrap {
+            id: 88,
+            name: "Flame Jet".into(),
+            pos: Vec3::ZERO,
+            radius: 2.0,
+            period_secs: 4.0,
+            active_secs: 1.0,
+            timer: 3.1,
+            damage: 15.0,
+            element: 1,
+            enabled: true,
+            hit_cooldown: 0.0,
+        });
+        assert_eq!(rt.step_traps(0.1, Vec3::ZERO).len(), 1);
+        assert!(rt.step_traps(0.1, Vec3::ZERO).is_empty());
     }
 }

@@ -37,6 +37,191 @@ pub const MAINMENU_LAYOUT: &str =
     "media/layouts/mainmenus/1x1single_room_town/mainmenu_town.layout";
 pub const OPENING_LAYOUT: &str = "media/layouts/act1_pass1/1x1single_room_a/pass1_lm_a.layout";
 pub const TOWN_ACT1_LAYOUT: &str = "media/layouts/act1_town/1x1single_room_a/act1_town.layout";
+pub const TOWN_ACT2_LAYOUT: &str = "media/layouts/act2_town/1x1single_room_a/act2_town_pb_a.layout";
+pub const TOWN_ACT3_LAYOUT: &str = "media/layouts/act3_town/1x1single_room/act3_town_bb_a.layout";
+pub const TOWN_ACT4_LAYOUT: &str = "media/layouts/act4_town/1x1single_room_a/act4_town_lm_a.layout";
+pub const MAPWORKS_LAYOUT: &str = "media/layouts/clockwork/1x1single_room_boss/maproom.layout";
+
+/// Phase Beast challenge rooms across Acts 1–3.
+pub const PHASE_BEAST_LAYOUTS: &[&str] = &[
+    "media/layouts/phase_beast_rooms/act1z1/phasebeast_a1z1_lm_a.layout",
+    "media/layouts/phase_beast_rooms/a1z1_all_rules.template",
+    "media/layouts/phase_beast_rooms/a2z1_all_rules.template",
+    "media/layouts/phase_beast_rooms/a3z1_all_rules.template",
+];
+
+/// Mapworks endgame dungeon scroll templates `(en, zh, template, base_level)`.
+pub const MAPWORKS_SCROLLS: &[(&str, &str, &str, u32)] = &[
+    (
+        "Map: Catacombs of Valor",
+        "地图卷轴：英灵墓穴",
+        "media/layouts/catacomb/maproom_catacombs_1_rules.template",
+        52,
+    ),
+    (
+        "Map: Desert Caves of Fate",
+        "地图卷轴：命运沙漠洞窟",
+        "media/layouts/act2_caves/desert_caves_rules.template",
+        56,
+    ),
+    (
+        "Map: Estherian Sanctum",
+        "地图卷轴：埃斯特里亚圣殿",
+        "media/layouts/esthshrine/rules.template",
+        60,
+    ),
+    (
+        "Map: Rotting Crypts",
+        "地图卷轴：腐朽地穴",
+        "media/layouts/catacomb/a3z2_rottingcrypt_rules.template",
+        65,
+    ),
+    (
+        "Map: Clockwork Abyss",
+        "地图卷轴：发条深渊",
+        "media/layouts/clockwork/clockwork_rules.template",
+        72,
+    ),
+    (
+        "Map: Tarroch's Tomb",
+        "地图卷轴：塔罗克之墓",
+        "media/layouts/act2_caves/1x1single_room_boss/tarrochs_tomb_jt.layout",
+        80,
+    ),
+];
+
+/// Build the authentic level & combat/reward modifiers for a purchased Mapworks scroll.
+pub fn mapworks_modifier(scroll_idx: usize, ng_plus: u8) -> openrunic_world::ActiveMapModifier {
+    let idx = scroll_idx.min(MAPWORKS_SCROLLS.len().saturating_sub(1));
+    let (en, cn, _, base_lv) = MAPWORKS_SCROLLS[idx];
+    let level = (base_lv + ng_plus as u32 * 25).min(150);
+    let (hp, dmg, spd, xp, gold, mf, champs, sum_en, sum_zh) = match idx {
+        0 => (
+            1.0,
+            1.25,
+            1.0,
+            1.0,
+            1.0,
+            40,
+            false,
+            "+40% Magic Find, +25% Monster DMG",
+            "+40% 寻宝率，怪物伤害 +25%",
+        ),
+        1 => (
+            1.30,
+            1.0,
+            1.0,
+            1.0,
+            1.50,
+            0,
+            false,
+            "+50% Gold Find, +30% Monster HP",
+            "+50% 掉金率，怪物生命 +30%",
+        ),
+        2 => (
+            1.15,
+            1.20,
+            1.0,
+            1.35,
+            1.0,
+            20,
+            false,
+            "+35% XP Gain, Elemental Fury (+20% DMG)",
+            "+35% 经验值，元素狂暴（伤害 +20%）",
+        ),
+        3 => (
+            1.25,
+            1.15,
+            1.0,
+            1.15,
+            1.0,
+            60,
+            true,
+            "+60% Magic Find, Champion Packs",
+            "+60% 寻宝率，精英怪群强化",
+        ),
+        4 => (
+            1.20,
+            1.15,
+            1.25,
+            1.45,
+            1.45,
+            30,
+            false,
+            "+45% XP & Gold, Faster Foes (+25% SPD)",
+            "+45% 经验与金币，敌人移速 +25%",
+        ),
+        _ => (
+            1.40,
+            1.30,
+            1.10,
+            1.50,
+            1.50,
+            100,
+            true,
+            "Boss Gauntlet · +100% Unique Odds",
+            "终极 Boss 试炼 · 暗金爆率翻倍",
+        ),
+    };
+    openrunic_world::ActiveMapModifier {
+        scroll_idx: idx as u8,
+        ng_plus,
+        title_en: en.into(),
+        title_zh: cn.into(),
+        level,
+        enemy_hp_mult: hp,
+        enemy_dmg_mult: dmg,
+        enemy_spd_mult: spd,
+        xp_mult: xp,
+        gold_mult: gold,
+        mf_bonus: mf,
+        extra_champions: champs,
+        summary_en: sum_en.into(),
+        summary_zh: sum_zh.into(),
+    }
+}
+
+/// Apply a purchased Mapworks scroll's level, combat modifiers & extra champions to a loaded world.
+pub fn apply_mapworks_modifier(
+    world: &mut GameWorld,
+    profile: &PlayerProfile,
+    map: openrunic_world::ActiveMapModifier,
+) {
+    let base_lv = zone_recommended_level(&world.scene.source_path, profile.ng_plus)
+        .max(profile.level)
+        .max(1);
+    let base_hp_scale = 1.0 + (base_lv.saturating_sub(1) as f32) * 0.14;
+    let base_dmg_scale = 1.0 + (base_lv.saturating_sub(1) as f32) * 0.10;
+    let map_hp_scale = 1.0 + (map.level.saturating_sub(1) as f32) * 0.14;
+    let map_dmg_scale = 1.0 + (map.level.saturating_sub(1) as f32) * 0.10;
+    let lv_hp_ratio = (map_hp_scale / base_hp_scale).max(1.0);
+    let lv_dmg_ratio = (map_dmg_scale / base_dmg_scale).max(1.0);
+
+    let mut promoted = 0usize;
+    for e in &mut world.entities {
+        if e.kind != EntityKind::Monster || e.faction != Faction::Hostile {
+            continue;
+        }
+        let mut hp_f = lv_hp_ratio * map.enemy_hp_mult;
+        let mut dmg_f = lv_dmg_ratio * map.enemy_dmg_mult;
+        if map.extra_champions && e.tier == MonsterTier::Normal && promoted < 2 {
+            e.tier = MonsterTier::Champion;
+            if !e.name.starts_with("Champion ") {
+                e.name = format!("Champion {}", e.name);
+            }
+            e.transform.scale *= 1.15;
+            hp_f *= 1.55;
+            dmg_f *= 1.25;
+            promoted += 1;
+        }
+        e.max_hp = (e.max_hp * hp_f).max(10.0);
+        e.hp = e.max_hp;
+        e.damage = (e.damage * dmg_f).max(2.0);
+        e.move_speed *= map.enemy_spd_mult;
+    }
+    world.scene.name = format!("{} (Lv.{})", map.title_en, map.level);
+    world.active_map = Some(map);
+}
 
 pub fn mainmenu_layout_for_zone(zone: &str) -> &'static str {
     let lower = zone.to_ascii_lowercase();
@@ -462,110 +647,356 @@ pub const LOADING_TIPS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Curated quick-jump destinations for waypoint travel.
+/// Complete Act 1–4 + Endgame waypoint destinations for fast travel.
 pub const QUICK_ZONES: &[(&str, &str, &str)] = &[
+    // ── Act 1: Vilderan ────────────────────────────────────────────────────
     (
-        "Echo Pass (Act 1 Opening)",
-        "回声隘口（第一章开场）",
+        "Act 1 · Echo Pass",
+        "第一章 · 回声隘口（开场）",
         OPENING_LAYOUT,
     ),
     (
-        "Estherian Enclave (Act 1 Town)",
-        "埃斯特里亚飞地（第一章城镇）",
+        "Act 1 · Estherian Enclave (Town)",
+        "第一章 · 埃斯特里亚飞地（主城）",
         TOWN_ACT1_LAYOUT,
     ),
     (
-        "Temple Steppes (Act 1 Pass)",
-        "神殿阶地（第一章野外）",
+        "Act 1 · Temple Steppes",
+        "第一章 · 神殿阶地（野外）",
         "media/layouts/act1_pass2/1x1single_room_b/pass2_lm_a.layout",
     ),
     (
-        "Defiled Crypt (Act 1 Dungeon)",
-        "亵渎墓穴（第一章随机地牢）",
+        "Act 1 · Defiled Crypt (Dungeon)",
+        "第一章 · 亵渎墓穴（随机地牢）",
         "media/layouts/catacomb/defiledcrypt_small_rules.template",
     ),
     (
-        "Crows' Pass (General Grell)",
-        "乌鸦隘口（格雷尔将军）",
+        "Act 1 · Crows' Pass (General Grell)",
+        "第一章 · 乌鸦隘口（格雷尔将军）",
         "media/layouts/act1_pass3/1x1single_room_b/pass3_lm_a.layout",
     ),
     (
-        "Wellspring Temple (Act 1 Finale)",
-        "涌泉神殿（第一章终局 Boss）",
-        "media/layouts/esthshrine/rules.template",
+        "Act 1 · Frosted Hills",
+        "第一章 · 霜冻山丘（雪原）",
+        "media/layouts/act1/frostedhills_rules.template",
     ),
     (
-        "Zeryphesh (Act 2 Town)",
-        "泽拉菲什（第二章城镇）",
-        "media/layouts/act2_town/1x1single_room_a/act2_town_pb_a.layout",
+        "Act 1 · Wellspring Temple (Boss)",
+        "第一章 · 涌泉神殿（终局 Boss）",
+        "media/layouts/esthshrine/rules.template",
+    ),
+    // ── Act 2: Mana Wastes ─────────────────────────────────────────────────
+    (
+        "Act 2 · Zeryphesh (Town)",
+        "第二章 · 泽拉菲什（主城）",
+        TOWN_ACT2_LAYOUT,
+    ),
+    (
+        "Act 2 · Ossean Wastes",
+        "第二章 · 奥赛安荒原（沙漠）",
+        "media/layouts/act2_z1/ossean_wastes_rules.template",
+    ),
+    (
+        "Act 2 · Manticore's Lair (Boss)",
+        "第二章 · 曼提柯尔巢穴（Boss）",
+        "media/layouts/act2_caves/1x1single_room_boss/manticorelair_pb_a.layout",
+    ),
+    (
+        "Act 2 · Salt Barrens",
+        "第二章 · 盐碱荒地（野外）",
+        "media/layouts/act2_z2/salt_barrens_rules.template",
+    ),
+    (
+        "Act 2 · Luminous Arena (Djinni)",
+        "第二章 · 光明竞技场（灯神试炼）",
+        "media/layouts/vault/1x1single_room_boss/genie_arena_new_jt.layout",
+    ),
+    (
+        "Act 2 · Vault of Souls (Artificer)",
+        "第二章 · 灵魂密室（工匠 Boss）",
+        "media/layouts/act2_caves/1x1single_room_boss/vaultofsouls_pb_a.layout",
+    ),
+    // ── Act 3: Grunnheim ───────────────────────────────────────────────────
+    (
+        "Act 3 · Imperial Camp (Town)",
+        "第三章 · 帝国营地（主城）",
+        TOWN_ACT3_LAYOUT,
+    ),
+    (
+        "Act 3 · Blightbogs",
+        "第三章 · 疫病沼泽（野外）",
+        "media/layouts/act3_z1/blightbogs_rules.template",
+    ),
+    (
+        "Act 3 · Scrapworks (Dungeon)",
+        "第三章 · 废料工坊（地牢）",
+        "media/layouts/act3_z1/1x1single_room/scrapworks_pb_a.layout",
+    ),
+    (
+        "Act 3 · Sundered Battlefield",
+        "第三章 · 破碎战场（野外）",
+        "media/layouts/act3_z2/sunderedthrones_rules.template",
+    ),
+    (
+        "Act 3 · Warforge (Colossus Boss)",
+        "第三章 · 战争熔炉（巨像 Boss）",
+        "media/layouts/act3_z2/1x1single_room/warforge_jt.layout",
+    ),
+    (
+        "Act 3 · Alchemist's Sanctum (Boss)",
+        "第三章 · 炼金术士密室（Boss）",
+        "media/layouts/dwarvenlab/1x1single_room_boss/alchemistbossroom_pb_a.layout",
+    ),
+    // ── Act 4: The Clockwork Core ──────────────────────────────────────────
+    (
+        "Act 4 · Minehead (Town)",
+        "第四章 · 矿井营地（主城）",
+        TOWN_ACT4_LAYOUT,
+    ),
+    (
+        "Act 4 · Clockwork Core",
+        "第四章 · 发条核心（地牢）",
+        "media/layouts/clockwork/clockwork_rules.template",
+    ),
+    (
+        "Act 4 · Heart of the Core (Netherlord)",
+        "第四章 · 核心之心（冥王终战）",
+        "media/layouts/clockwork/1x1single_room_boss/finalbossroom.layout",
+    ),
+    // ── Endgame ────────────────────────────────────────────────────────────
+    (
+        "Endgame · The Mapworks",
+        "终局 · 地图工坊（刷图大厅）",
+        MAPWORKS_LAYOUT,
+    ),
+    (
+        "Endgame · Tarroch's Tomb",
+        "终局 · 塔罗克之墓（试炼）",
+        "media/layouts/act2_caves/1x1single_room_boss/tarrochs_tomb_jt.layout",
     ),
 ];
 
+pub fn act_for_zone(path_or_name: &str) -> u8 {
+    let l = path_or_name.to_ascii_lowercase();
+    if l.contains("act4")
+        || l.contains("clockwork")
+        || l.contains("finalboss")
+        || l.contains("maproom")
+    {
+        4
+    } else if l.contains("act3")
+        || l.contains("blightbog")
+        || l.contains("scrapworks")
+        || l.contains("sundered")
+        || l.contains("warforge")
+        || l.contains("dwarvenlab")
+        || l.contains("alchemist")
+        || l.contains("rottingcrypt")
+    {
+        3
+    } else if l.contains("act2")
+        || l.contains("zeryphesh")
+        || l.contains("ossean")
+        || l.contains("manticore")
+        || l.contains("salt_barren")
+        || l.contains("genie")
+        || l.contains("vaultofsouls")
+        || l.contains("tarroch")
+        || l.contains("desert")
+    {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn town_for_act(act: u8) -> &'static str {
+    match act {
+        2 => TOWN_ACT2_LAYOUT,
+        3 => TOWN_ACT3_LAYOUT,
+        4 => TOWN_ACT4_LAYOUT,
+        _ => TOWN_ACT1_LAYOUT,
+    }
+}
+
+pub fn zone_is_town(path_or_name: &str) -> bool {
+    let l = path_or_name.to_ascii_lowercase();
+    l.contains("act1_town")
+        || l.contains("act2_town")
+        || l.contains("act3_town")
+        || l.contains("act4_town")
+        || l.contains("maproom.layout")
+        || l.contains("maproom_rules")
+}
+
+pub fn zone_recommended_level(path_or_name: &str, ng_plus: u8) -> u32 {
+    let l = path_or_name.to_ascii_lowercase();
+    let base = if l.contains("tarroch") {
+        65
+    } else if l.contains("maproom_catacomb") || l.contains("maproom") {
+        52
+    } else if l.contains("finalboss") {
+        48
+    } else if l.contains("clockwork") {
+        44
+    } else if l.contains("alchemist") {
+        40
+    } else if l.contains("warforge") || l.contains("sundered") {
+        36
+    } else if l.contains("blightbog") || l.contains("scrapworks") || l.contains("act3") {
+        30
+    } else if l.contains("vaultofsouls") {
+        26
+    } else if l.contains("genie") || l.contains("salt_barren") {
+        22
+    } else if l.contains("manticore") {
+        18
+    } else if l.contains("ossean") || l.contains("act2") {
+        15
+    } else if l.contains("esthshrine") || l.contains("wellspring") {
+        12
+    } else if l.contains("frosted") {
+        9
+    } else if l.contains("pass3") || l.contains("crow") {
+        7
+    } else if l.contains("defiledcrypt") || l.contains("catacomb") {
+        5
+    } else if l.contains("pass2") || l.contains("steppe") {
+        4
+    } else {
+        1
+    };
+    let ng_bonus = match ng_plus {
+        0 => 0,
+        1 => 45,
+        2 => 75,
+        3 => 95,
+        4 => 110,
+        _ => 120,
+    };
+    (base + ng_bonus).min(150)
+}
+
+/// Pick an authentic Torchlight II BGM filename under `music/` for any Act 1–4 / Endgame zone.
+pub fn bgm_for_zone(path_or_name: &str) -> &'static str {
+    let l = path_or_name.to_ascii_lowercase();
+    if l.contains("maproom") {
+        "5maproom.ogg"
+    } else if l.contains("finalboss") {
+        "4boss.ogg"
+    } else if l.contains("act4_town") {
+        "4town.ogg"
+    } else if l.contains("clockwork") {
+        "4dungeon.ogg"
+    } else if l.contains("alchemist") || l.contains("warforge") {
+        "3boss.ogg"
+    } else if l.contains("act3_town") {
+        "3day.ogg"
+    } else if l.contains("blightbog") {
+        "3bog.ogg"
+    } else if l.contains("sundered") {
+        "3battle.ogg"
+    } else if l.contains("scrapworks") || l.contains("dwarven") {
+        "4dwarf.ogg"
+    } else if l.contains("manticore") || l.contains("vaultofsouls") || l.contains("tarroch") {
+        "2boss.ogg"
+    } else if l.contains("genie") || l.contains("vault") {
+        "2vault.ogg"
+    } else if l.contains("act2_town") || l.contains("zeryphesh") {
+        "2day.ogg"
+    } else if l.contains("salt_barren") {
+        "2saltA.ogg"
+    } else if l.contains("ossean") || l.contains("desert") {
+        "2desertA.ogg"
+    } else if l.contains("esthshrine") || l.contains("pass3") {
+        "1boss.ogg"
+    } else if l.contains("frosted") {
+        "1snow.ogg"
+    } else if l.contains("defiledcrypt") || l.contains("catacomb") {
+        "1defiled.ogg"
+    } else if l.contains("pass2") {
+        "1steppes.ogg"
+    } else if l.contains("phasebeast") || l.contains("phase_beast") {
+        "6Nethland.ogg"
+    } else {
+        "1day.ogg"
+    }
+}
+
 pub fn zone_display_name(path_or_name: &str, zh: bool) -> String {
     let lower = path_or_name.to_ascii_lowercase();
-    if lower.contains("pass1") || lower.contains("echopass") || lower.contains("echo pass") {
-        if zh {
-            "回声隘口".into()
+    let pair =
+        if lower.contains("pass1") || lower.contains("echopass") || lower.contains("echo pass") {
+            ("Echo Pass", "回声隘口")
+        } else if lower.contains("act1_town")
+            || (lower.contains("estherian") && !lower.contains("shrine"))
+        {
+            ("Estherian Enclave", "埃斯特里亚飞地")
+        } else if lower.contains("maproom_catacomb") {
+            ("Mapworks Catacombs", "地图工坊·英灵墓穴")
+        } else if lower.contains("maproom") || lower.contains("mapworks") {
+            ("The Mapworks", "地图工坊")
+        } else if lower.contains("tarroch") {
+            ("Tarroch's Tomb", "塔罗克之墓")
+        } else if lower.contains("phasebeast") || lower.contains("phase_beast") {
+            ("Phase Beast Realm", "相位兽秘境")
+        } else if lower.contains("defiledcrypt") || lower.contains("catacomb") {
+            ("Defiled Crypt", "亵渎墓穴")
+        } else if lower.contains("frosted") {
+            ("Frosted Hills", "霜冻山丘")
+        } else if lower.contains("esthshrine") || lower.contains("wellspring") {
+            ("Wellspring Temple", "涌泉神殿")
+        } else if lower.contains("pass2") || lower.contains("steppe") {
+            ("Temple Steppes", "神殿阶地")
+        } else if lower.contains("pass3") || lower.contains("crow") {
+            ("Crows' Pass", "乌鸦隘口")
+        } else if lower.contains("act2_town") || lower.contains("zeryphesh") {
+            ("Zeryphesh", "泽拉菲什")
+        } else if lower.contains("ossean") {
+            ("Ossean Wastes", "奥赛安荒原")
+        } else if lower.contains("manticore") {
+            ("Manticore's Lair", "曼提柯尔巢穴")
+        } else if lower.contains("salt_barren") {
+            ("Salt Barrens", "盐碱荒地")
+        } else if lower.contains("genie") || lower.contains("luminous") {
+            ("Luminous Arena", "光明竞技场")
+        } else if lower.contains("vaultofsouls") {
+            ("Vault of Souls", "灵魂密室")
+        } else if lower.contains("desert_caves") {
+            ("Desert Caves", "沙漠洞窟")
+        } else if lower.contains("act3_town") {
+            ("Imperial Camp", "帝国营地")
+        } else if lower.contains("blightbog") {
+            ("Blightbogs", "疫病沼泽")
+        } else if lower.contains("scrapworks") {
+            ("Scrapworks", "废料工坊")
+        } else if lower.contains("sundered") {
+            ("Sundered Battlefield", "破碎战场")
+        } else if lower.contains("warforge") {
+            ("Warforge", "战争熔炉")
+        } else if lower.contains("rottingcrypt") {
+            ("Rotting Crypt", "腐朽地穴")
+        } else if lower.contains("alchemist") || lower.contains("dwarvenlab") {
+            ("Alchemist's Sanctum", "炼金术士密室")
+        } else if lower.contains("act4_town") {
+            ("Minehead", "矿井营地")
+        } else if lower.contains("finalboss") {
+            ("Heart of the Core", "核心之心")
+        } else if lower.contains("clockwork") {
+            ("The Clockwork Core", "发条核心")
         } else {
-            "Echo Pass".into()
-        }
-    } else if lower.contains("act1_town")
-        || lower.contains("estherian") && !lower.contains("shrine")
-    {
-        if zh {
-            "埃斯特里亚飞地".into()
-        } else {
-            "Estherian Enclave".into()
-        }
-    } else if lower.contains("defiledcrypt") || lower.contains("catacomb") {
-        if zh {
-            "亵渎墓穴".into()
-        } else {
-            "Defiled Crypt".into()
-        }
-    } else if lower.contains("esthshrine") || lower.contains("wellspring") {
-        if zh {
-            "涌泉神殿".into()
-        } else {
-            "Wellspring Temple".into()
-        }
-    } else if lower.contains("pass2") || lower.contains("steppe") {
-        if zh {
-            "神殿阶地".into()
-        } else {
-            "Temple Steppes".into()
-        }
-    } else if lower.contains("pass3") || lower.contains("crow") {
-        if zh {
-            "乌鸦隘口".into()
-        } else {
-            "Crows' Pass".into()
-        }
-    } else if lower.contains("act2_town") || lower.contains("zeryphesh") {
-        if zh {
-            "泽拉菲什".into()
-        } else {
-            "Zeryphesh".into()
-        }
-    } else if lower.contains("act3_town") {
-        if zh {
-            "帝国营地".into()
-        } else {
-            "Imperial Camp".into()
-        }
-    } else if lower.contains("act4_town") {
-        if zh {
-            "雷霆矿井".into()
-        } else {
-            "Minehead".into()
-        }
+            return path_or_name
+                .rsplit('/')
+                .next()
+                .unwrap_or(path_or_name)
+                .trim_end_matches(".layout")
+                .trim_end_matches(".template")
+                .to_string();
+        };
+    if zh {
+        pair.1.into()
     } else {
-        path_or_name
-            .rsplit('/')
-            .next()
-            .unwrap_or(path_or_name)
-            .trim_end_matches(".layout")
-            .to_string()
+        pair.0.into()
     }
 }
 
@@ -2211,9 +2642,14 @@ fn finalize_world_spawn(
                 }
             }
         }
-        // Ensure Act 1 town has reachable service NPCs near spawn (Shop/Stash, Enchanter,
-        // Gambler, Transmuter, and Skill Respec Mystic).
-        if lp.contains("act1_town") {
+        // Ensure every Act town (Act 1–4) and the Mapworks hub have reachable service NPCs
+        // (Shop/Stash, Enchanter, Gambler, Transmuter, Skill Respec Mystic, Bounty Board,
+        // and Fishing Hole) near spawn.
+        if zone_is_town(&lp) {
+            // Keep all town hubs (Acts 1-4 & Mapworks) strictly peaceful safe zones.
+            world
+                .entities
+                .retain(|e| !(e.kind == EntityKind::Monster && e.faction == Faction::Hostile));
             spawn_town_service_npc_if_missing(
                 vfs,
                 pack,
@@ -2269,74 +2705,197 @@ fn finalize_world_spawn(
                 "media/models/npcs/est_f/npc_esf_town_02.mesh",
                 Vec3::new(0.4, 0.0, 4.6),
             );
-        }
-        // Populate procedural Act 1 dungeons (Defiled Crypt & Wellspring Temple) with monster
-        // packs, treasure chest, dungeon boss, and return portal back to Estherian Enclave.
-        let is_crypt = lp.contains("defiledcrypt") || lp.contains("catacomb");
-        let is_wellspring = lp.contains("esthshrine") || lp.contains("wellspring");
-        if is_crypt || is_wellspring {
-            populate_procedural_dungeon(vfs, pack, st, world, grounded, profile, is_wellspring);
-        }
-        // Ensure Act 1 Boss (General Grell) spawns in Crows' Pass (`act1_pass3`).
-        if (lp.contains("pass3") || lp.contains("crow"))
-            && !world.entities.iter().any(|e| e.tier == MonsterTier::Boss)
-        {
-            spawn_act1_boss(
+            spawn_town_service_npc_if_missing(
                 vfs,
                 pack,
                 st,
                 world,
                 grounded,
-                profile,
-                "General Grell",
-                &[
-                    "media/models/bosses/boss_sturm/boss_sturm.mesh",
-                    "media/models/bosses/troll_king/troll_king.mesh",
-                    "media/models/bosses/bloatfang/bloatfang.mesh",
-                ],
-                78.0,
-                11.0,
+                &["bounty", "commander", "vale"],
+                "Commander Vale (Bounty Board)",
+                "media/models/npcs/vanquishers/hum_vanquisher_01.mesh",
+                Vec3::new(4.2, 0.0, 2.0),
             );
+            if lp.contains("maproom") {
+                spawn_town_service_npc_if_missing(
+                    vfs,
+                    pack,
+                    st,
+                    world,
+                    grounded,
+                    &["mapworks", "cartographer"],
+                    "Mapworks Cartographer",
+                    "media/models/npcs/est_m/grand_regent/grand_regent.mesh",
+                    Vec3::new(0.0, 0.0, -3.5),
+                );
+            }
+            // Guarantee a town Fishing Hole interactable nearby.
+            if !world
+                .scene
+                .interactables
+                .iter()
+                .any(|it| it.action.eq_ignore_ascii_case("Fish"))
+            {
+                let fp = grounded + Vec3::new(4.8, 0.0, -2.6);
+                let gy = world.collision.sample_ground_y_near(fp.x, fp.z, grounded.y);
+                world
+                    .scene
+                    .interactables
+                    .push(openrunic_world::scene::Interactable {
+                        id: 0xF154_0001,
+                        position: Vec3::new(fp.x, gy, fp.z),
+                        radius: 2.8,
+                        label: "Fishing Hole".into(),
+                        action: "Fish".into(),
+                        target: String::new(),
+                        used: false,
+                    });
+            }
+        } else {
+            // Populate Act 1–4 overworlds, dungeons, boss rooms, Phase Beast rooms & Mapworks maps.
+            populate_zone_encounters(vfs, pack, st, world, grounded, profile, &lp);
         }
         hydrate_world_quests(vfs, world);
     }
 }
 
-fn populate_procedural_dungeon(
+/// Apply zone-level HP and damage scaling uniformly to layout-spawned hostile monsters.
+fn scale_existing_zone_monsters(world: &mut GameWorld, hp_scale: f32, dmg_scale: f32) {
+    if (hp_scale - 1.0).abs() <= 1e-3 && (dmg_scale - 1.0).abs() <= 1e-3 {
+        return;
+    }
+    for e in &mut world.entities {
+        if e.kind == EntityKind::Monster && e.faction == Faction::Hostile {
+            e.max_hp = (e.max_hp * hp_scale).max(10.0);
+            e.hp = e.max_hp;
+            e.damage = (e.damage * dmg_scale).max(2.0);
+        }
+    }
+}
+
+/// Populate Act 1–4 dungeons, overworlds, boss arenas, Phase Beast rooms, and Mapworks maps
+/// with authentic Act monsters, Champions, Bosses, traps, destructibles, chests, and portals.
+fn populate_zone_encounters(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
     st: &mut LoaderState,
     world: &mut GameWorld,
     origin: Vec3,
     profile: &PlayerProfile,
-    is_wellspring: bool,
+    lp: &str,
 ) {
-    let monster_meshes: &[&str] = if is_wellspring {
-        &[
-            "media/models/monsters/corrupted_sturmbeorn/c_sturm_melee/sturm_melee.mesh",
-            "media/models/monsters/corrupted_sturmbeorn/c_sturm_caster/sturm_caster.mesh",
-        ]
-    } else {
-        &[
-            "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_melee.mesh",
-            "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_armored.mesh",
-        ]
-    };
+    let act = act_for_zone(lp);
+    let is_boss_room = lp.contains("pass3")
+        || lp.contains("crow")
+        || lp.contains("esthshrine")
+        || lp.contains("wellspring")
+        || lp.contains("manticore")
+        || lp.contains("genie")
+        || lp.contains("vaultofsouls")
+        || lp.contains("warforge")
+        || lp.contains("alchemist")
+        || lp.contains("finalboss")
+        || lp.contains("tarroch");
+    let is_dungeon = lp.contains("defiledcrypt")
+        || lp.contains("catacomb")
+        || lp.contains("esthshrine")
+        || lp.contains("scrapworks")
+        || lp.contains("clockwork")
+        || lp.contains("dwarvenlab")
+        || lp.contains("rottingcrypt")
+        || lp.contains("desert_caves")
+        || lp.contains("phasebeast")
+        || lp.contains("phase_beast")
+        || lp.contains("maproom_catacomb");
+    let is_overworld_extra = lp.contains("frosted")
+        || lp.contains("ossean")
+        || lp.contains("salt_barren")
+        || lp.contains("blightbog")
+        || lp.contains("sundered");
+
+    // Act-specific authentic monster rosters from DATA.PAK.
+    let (monster_meshes, monster_label): (&[&str], &str) =
+        if lp.contains("phasebeast") || lp.contains("phase_beast") {
+            (
+                &[
+                    "media/models/monsters/bat/bat_spectral.mesh",
+                    "media/models/monsters/cultists/caster/cultist_caster.mesh",
+                    "media/models/monsters/bone_golem/bone_golem_glow.mesh",
+                ],
+                "Phase Fiend",
+            )
+        } else if act == 4 {
+            (
+                &[
+                    "media/models/monsters/automatons/gen2/automaton_gen2_rusted.mesh",
+                    "media/models/monsters/cultists/assassin/assassin.mesh",
+                    "media/models/monsters/bone_golem/bone_golem_glow.mesh",
+                    "media/models/monsters/bat/bat_fire.mesh",
+                ],
+                "Clockwork Sentinel",
+            )
+        } else if act == 3 {
+            (
+                &[
+                    "media/models/monsters/automatons/gen1/automaton_gen1.mesh",
+                    "media/models/monsters/blightslug/blightslug.mesh",
+                    "media/models/monsters/cultists/brute/cultist_brute.mesh",
+                    "media/models/monsters/cultists/caster/cultist_caster.mesh",
+                ],
+                "Grunnheim Ravager",
+            )
+        } else if act == 2 {
+            (
+                &[
+                    "media/models/monsters/basilisk/basilisk.mesh",
+                    "media/models/monsters/chakawary/chakawary.mesh",
+                    "media/models/monsters/bone_golem/bone_golem.mesh",
+                    "media/models/monsters/crab/crab01.mesh",
+                ],
+                "Desert Marauder",
+            )
+        } else if lp.contains("defiledcrypt") || lp.contains("catacomb") {
+            (
+            &[
+                "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_melee.mesh",
+                "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_armored.mesh",
+            ],
+            "Crypt Undead",
+        )
+        } else {
+            (
+                &[
+                    "media/models/monsters/corrupted_sturmbeorn/c_sturm_melee/sturm_melee.mesh",
+                    "media/models/monsters/corrupted_sturmbeorn/c_sturm_caster/sturm_caster.mesh",
+                ],
+                "Corrupted Sturmbeorn",
+            )
+        };
+
+    // Scale monster level & stats by zone recommendation + difficulty + NG+ cycle.
+    let zone_lvl = zone_recommended_level(lp, profile.ng_plus).max(profile.level);
+    let act_hp_scale = 1.0 + (zone_lvl.saturating_sub(1) as f32) * 0.14;
+    let act_dmg_scale = 1.0 + (zone_lvl.saturating_sub(1) as f32) * 0.10;
+    let (hp_mult, dmg_mult) = profile.difficulty_multipliers();
+
+    // Scale monsters already spawned from `.layout` spawners consistently with zone level & NG+
+    // so later Acts, NG+, and Mapworks modifier ratios apply uniformly across all encounters.
+    scale_existing_zone_monsters(world, act_hp_scale, act_dmg_scale);
+
     let existing_hostiles = world
         .entities
         .iter()
         .filter(|e| e.kind == EntityKind::Monster && e.faction == Faction::Hostile)
         .count();
-    if existing_hostiles < 5 {
-        let (hp_mult, dmg_mult) = profile.difficulty_multipliers();
+    if (is_dungeon || is_overworld_extra || is_boss_room) && existing_hostiles < 5 {
         let mut spawned = 0usize;
         for (idx, &(r, deg)) in [
             (7.5f32, 20.0f32),
-            (9.0, 80.0),
-            (10.5, 145.0),
-            (12.0, 215.0),
-            (13.5, 290.0),
-            (15.0, 340.0),
+            (9.2, 82.0),
+            (10.8, 148.0),
+            (12.2, 215.0),
+            (13.6, 288.0),
+            (15.0, 342.0),
         ]
         .iter()
         .enumerate()
@@ -2360,16 +2919,11 @@ fn populate_procedural_dungeon(
                 continue;
             };
             let pos = Vec3::new(cx, gy, cz);
-            let mname = if is_wellspring {
-                "Corrupted Sturmbeorn"
-            } else {
-                "Crypt Undead"
-            };
             let is_champ = spawned == 2;
             let display_name = if is_champ {
-                format!("Champion {mname}")
+                format!("Champion {monster_label}")
             } else {
-                mname.to_string()
+                monster_label.to_string()
             };
             if spawn_named_monster(
                 vfs,
@@ -2380,8 +2934,8 @@ fn populate_procedural_dungeon(
                 &display_name,
                 pos,
                 origin,
-                (38.0 + profile.level as f32 * 6.0) * hp_mult,
-                (7.5 + profile.level as f32 * 1.2) * dmg_mult,
+                38.0 * act_hp_scale * hp_mult,
+                7.2 * act_dmg_scale * dmg_mult,
                 if is_champ {
                     MonsterTier::Champion
                 } else {
@@ -2392,85 +2946,273 @@ fn populate_procedural_dungeon(
             }
         }
     }
+
+    // Spawn the Act/Zone Boss if this zone owns a signature boss encounter.
     if !world.entities.iter().any(|e| e.tier == MonsterTier::Boss) {
-        if is_wellspring {
-            spawn_act1_boss(
-                vfs,
-                pack,
-                st,
-                world,
-                origin,
-                profile,
-                "Corrupted Regent",
+        let boss_spec: Option<(&str, &[&str], f32, f32)> = if lp.contains("finalboss") {
+            Some((
+                "The Netherlord",
                 &[
+                    "media/models/bosses/boss_netherim/boss_netherim.mesh",
+                    "media/models/bosses/ordraake/ordraake.mesh",
+                    "media/models/bosses/alric/alric.mesh",
+                ],
+                165.0 * act_hp_scale,
+                16.0 * act_dmg_scale,
+            ))
+        } else if lp.contains("alchemist") {
+            Some((
+                "Dark Alchemist",
+                &[
+                    "media/models/bosses/dark_alch/dark_alch.mesh",
                     "media/models/bosses/alric/alric.mesh",
                     "media/models/bosses/boss_netherim/boss_netherim.mesh",
+                ],
+                145.0 * act_hp_scale,
+                15.0 * act_dmg_scale,
+            ))
+        } else if lp.contains("warforge") {
+            Some((
+                "Ember Colossus",
+                &[
+                    "media/models/bosses/ember_colossus/ember_colossus.mesh",
+                    "media/models/bosses/boss_robot/boss_robot.mesh",
                     "media/models/bosses/boss_sturm/boss_sturm.mesh",
+                ],
+                135.0 * act_hp_scale,
+                14.5 * act_dmg_scale,
+            ))
+        } else if lp.contains("vaultofsouls") {
+            Some((
+                "Siege Artificer",
+                &[
+                    "media/models/bosses/guardian_siege/guardian_siege.mesh",
+                    "media/models/bosses/boss_robot/boss_robot.mesh",
+                    "media/models/bosses/boss_ezrohir/boss_ezrohir.mesh",
+                ],
+                130.0 * act_hp_scale,
+                14.0 * act_dmg_scale,
+            ))
+        } else if lp.contains("genie") {
+            Some((
+                "Mana Guardian",
+                &[
+                    "media/models/bosses/guardian_mana/guardian_mana.mesh",
+                    "media/models/bosses/guardian_air/guardian_air.mesh",
+                    "media/models/bosses/boss_wraith/boss_wraith.mesh",
+                ],
+                120.0 * act_hp_scale,
+                13.5 * act_dmg_scale,
+            ))
+        } else if lp.contains("manticore") {
+            Some((
+                "Manticore",
+                &[
+                    "media/models/bosses/boss_ezrohir/boss_ezrohir.mesh",
+                    "media/models/bosses/boss_dragon/boss_dragon.mesh",
+                    "media/models/bosses/troll_king/troll_king.mesh",
+                ],
+                115.0 * act_hp_scale,
+                13.0 * act_dmg_scale,
+            ))
+        } else if lp.contains("tarroch") {
+            Some((
+                "Tarroch the Undying",
+                &[
+                    "media/models/bosses/boss_dragon/boss_dragon.mesh",
+                    "media/models/bosses/boss_netherim/boss_netherim.mesh",
+                ],
+                185.0 * act_hp_scale,
+                17.0 * act_dmg_scale,
+            ))
+        } else if lp.contains("esthshrine") || lp.contains("wellspring") {
+            Some((
+                "Corrupted Regent",
+                &[
+                    "media/models/bosses/grand_regent/grand_regent.mesh",
+                    "media/models/bosses/alric/alric.mesh",
+                    "media/models/bosses/boss_netherim/boss_netherim.mesh",
                 ],
                 120.0,
                 14.0,
-            );
-        } else {
-            spawn_act1_boss(
-                vfs,
-                pack,
-                st,
-                world,
-                origin,
-                profile,
-                "Crypt Warden",
+            ))
+        } else if lp.contains("pass3") || lp.contains("crow") {
+            Some((
+                "General Grell",
+                &[
+                    "media/models/bosses/boss_sturm/boss_sturm.mesh",
+                    "media/models/bosses/troll_king/troll_king.mesh",
+                    "media/models/bosses/bloatfang/bloatfang.mesh",
+                ],
+                78.0,
+                11.0,
+            ))
+        } else if is_dungeon {
+            Some((
+                "Dungeon Warden",
                 &[
                     "media/models/bosses/bloatfang/bloatfang.mesh",
+                    "media/models/bosses/boss_wraith/boss_wraith.mesh",
                     "media/models/bosses/boss_sturm/boss_sturm.mesh",
                 ],
-                92.0,
-                12.0,
+                96.0 * act_hp_scale,
+                12.0 * act_dmg_scale,
+            ))
+        } else {
+            None
+        };
+        if let Some((bname, meshes, bhp, bdmg)) = boss_spec {
+            spawn_act1_boss(
+                vfs, pack, st, world, origin, profile, bname, meshes, bhp, bdmg,
             );
         }
     }
-    // Guarantee a dungeon exit portal back to Estherian Enclave near entrance.
-    let has_exit = world
-        .scene
-        .interactables
+
+    // Add smashable barrels/urns in every combat zone so melee/skills burst crates for gold & loot.
+    if world.logic.destructibles.is_empty() {
+        for (i, &(ox, oz)) in [
+            (3.4f32, -3.2f32),
+            (-4.0, -2.5),
+            (5.5, 2.2),
+            (-5.2, 4.4),
+            (2.2, 6.2),
+        ]
         .iter()
-        .any(|it| it.action.eq_ignore_ascii_case("LeaveArea"));
-    if !has_exit {
-        let ep = origin + Vec3::new(-2.8, 0.0, -2.4);
-        let gy = world.collision.sample_ground_y_near(ep.x, ep.z, origin.y);
+        .enumerate()
+        {
+            let cx = origin.x + ox;
+            let cz = origin.z + oz;
+            let gy = world.collision.sample_ground_y_near(cx, cz, origin.y);
+            world
+                .logic
+                .destructibles
+                .push(openrunic_world::DestructibleProp {
+                    id: 0xB477_0000 + i as u64,
+                    label: if act >= 3 {
+                        "Ember Crate".into()
+                    } else {
+                        "Wooden Barrel".into()
+                    },
+                    pos: Vec3::new(cx, gy, cz),
+                    radius: 1.05,
+                    broken: false,
+                    loot_tier: act,
+                });
+        }
+    }
+
+    // Add environmental traps inside dungeons & Clockwork Core (floor spikes / flame jets / poison vents).
+    if (is_dungeon || lp.contains("clockwork")) && world.logic.traps.is_empty() {
+        let (tname, elem) = if act == 4 || lp.contains("warforge") {
+            ("Flame Jet", 1u8)
+        } else if act == 3 {
+            ("Blight Vent", 4u8)
+        } else {
+            ("Floor Spikes", 0u8)
+        };
+        for (i, &(ox, oz, phase)) in [(4.2f32, 4.5f32, 0.0f32), (-4.5, -5.0, 1.8)]
+            .iter()
+            .enumerate()
+        {
+            let cx = origin.x + ox;
+            let cz = origin.z + oz;
+            if let Some(gy) = world
+                .collision
+                .try_sample_walkable(cx, cz, origin.y, 1.8, 1.8)
+            {
+                world.logic.traps.push(openrunic_world::WorldTrap {
+                    id: 0x77A9_0000 + i as u64,
+                    name: tname.into(),
+                    pos: Vec3::new(cx, gy, cz),
+                    radius: 1.8,
+                    period_secs: 4.5,
+                    active_secs: 1.1,
+                    timer: phase,
+                    damage: (9.0 * act_dmg_scale * dmg_mult).round(),
+                    element: elem,
+                    enabled: true,
+                    hit_cooldown: 0.0,
+                });
+            }
+        }
+    }
+
+    // In overworld areas, spawn a shimmering Phase Beast Rift interactable to enter Phase Beast challenge rooms!
+    if is_overworld_extra
+        && !world
+            .scene
+            .interactables
+            .iter()
+            .any(|it| it.action.eq_ignore_ascii_case("PhasePortal"))
+    {
+        let pp = origin + Vec3::new(-6.2, 0.0, 5.2);
+        let gy = world.collision.sample_ground_y_near(pp.x, pp.z, origin.y);
+        let target = PHASE_BEAST_LAYOUTS
+            .get(
+                (act as usize)
+                    .saturating_sub(1)
+                    .min(PHASE_BEAST_LAYOUTS.len() - 1),
+            )
+            .copied()
+            .unwrap_or(PHASE_BEAST_LAYOUTS[0]);
         world
             .scene
             .interactables
             .push(openrunic_world::scene::Interactable {
-                id: 0xD00D_0001,
-                position: Vec3::new(ep.x, gy, ep.z),
-                radius: 2.8,
-                label: "Estherian Enclave".into(),
-                action: "LeaveArea".into(),
-                target: "EstherianCity".into(),
+                id: 0x9A5E_0001,
+                position: Vec3::new(pp.x, gy, pp.z),
+                radius: 2.7,
+                label: "Phase Beast Portal".into(),
+                action: "PhasePortal".into(),
+                target: target.into(),
                 used: false,
             });
     }
-    // Guarantee an interactive dungeon treasure chest.
-    let has_chest = world
-        .scene
-        .interactables
-        .iter()
-        .any(|it| !it.action.eq_ignore_ascii_case("LeaveArea"));
-    if !has_chest {
-        let cp = origin + Vec3::new(3.2, 0.0, 2.0);
-        let gy = world.collision.sample_ground_y_near(cp.x, cp.z, origin.y);
-        world
+
+    // Guarantee a dungeon exit portal back to the current Act's town and an interactive treasure chest.
+    if is_dungeon || is_boss_room {
+        let has_exit = world
             .scene
             .interactables
-            .push(openrunic_world::scene::Interactable {
-                id: 0xD00D_0002,
-                position: Vec3::new(cp.x, gy, cp.z),
-                radius: 2.6,
-                label: "Ancient Chest".into(),
-                action: "OpenChest".into(),
-                target: String::new(),
-                used: false,
-            });
+            .iter()
+            .any(|it| it.action.eq_ignore_ascii_case("LeaveArea"));
+        if !has_exit {
+            let town_target = town_for_act(act);
+            let ep = origin + Vec3::new(-2.8, 0.0, -2.4);
+            let gy = world.collision.sample_ground_y_near(ep.x, ep.z, origin.y);
+            world
+                .scene
+                .interactables
+                .push(openrunic_world::scene::Interactable {
+                    id: 0xD00D_0001,
+                    position: Vec3::new(ep.x, gy, ep.z),
+                    radius: 2.8,
+                    label: zone_display_name(town_target, false),
+                    action: "LeaveArea".into(),
+                    target: town_target.into(),
+                    used: false,
+                });
+        }
+        let has_chest = world.scene.interactables.iter().any(|it| {
+            !it.action.eq_ignore_ascii_case("LeaveArea")
+                && !it.action.eq_ignore_ascii_case("PhasePortal")
+        });
+        if !has_chest {
+            let cp = origin + Vec3::new(3.2, 0.0, 2.0);
+            let gy = world.collision.sample_ground_y_near(cp.x, cp.z, origin.y);
+            world
+                .scene
+                .interactables
+                .push(openrunic_world::scene::Interactable {
+                    id: 0xD00D_0002,
+                    position: Vec3::new(cp.x, gy, cp.z),
+                    radius: 2.6,
+                    label: "Ancient Chest".into(),
+                    action: "OpenChest".into(),
+                    target: String::new(),
+                    used: false,
+                });
+        }
     }
 }
 
@@ -2701,6 +3443,7 @@ fn spawn_act1_boss(
 
 pub fn hydrate_world_quests(vfs: &Vfs, world: &mut GameWorld) {
     const MAP: &[(&str, &str)] = &[
+        // Act 1
         (
             "q_echo_pass",
             "media/quests/tl2mainquest/act1/a1-startofgame.dat",
@@ -2716,6 +3459,63 @@ pub fn hydrate_world_quests(vfs: &Vfs, world: &mut GameWorld) {
         (
             "q_defeat_boss",
             "media/quests/tl2mainquest/act1/a1-defeatgrell.dat",
+        ),
+        (
+            "q_wellspring_temple",
+            "media/quests/tl2mainquest/act1/a1-defeat_regent.dat",
+        ),
+        // Act 2
+        (
+            "q_act2_arrival",
+            "media/quests/tl2mainquest/act2/a2-vanquisher_send_to_act2.dat",
+        ),
+        (
+            "q_act2_manticore",
+            "media/quests/tl2mainquest/act2/a2-kill_manticore.dat",
+        ),
+        (
+            "q_act2_djinni",
+            "media/quests/tl2mainquest/act2/a2-find_djinni.dat",
+        ),
+        (
+            "q_act2_artificer",
+            "media/quests/tl2mainquest/act2/a2-fight_artificer.dat",
+        ),
+        // Act 3
+        (
+            "q_act3_arrival",
+            "media/quests/tl2mainquest/act3/a3-townarrival.dat",
+        ),
+        (
+            "q_act3_blightbogs",
+            "media/quests/tl2mainquest/act3/a3-rechargepowersource.dat",
+        ),
+        (
+            "q_act3_warforge",
+            "media/quests/tl2mainquest/act3/a3-opendoor.dat",
+        ),
+        (
+            "q_act3_alchemist",
+            "media/quests/tl2mainquest/act4/a4-defeat_alchemist.dat",
+        ),
+        // Act 4
+        (
+            "q_act4_arrival",
+            "media/quests/tl2mainquest/act4/a4-intro_to_act4.dat",
+        ),
+        (
+            "q_act4_core",
+            "media/quests/tl2mainquest/act4/a4-defeat_nether-regent.dat",
+        ),
+        (
+            "q_act4_netherlord",
+            "media/quests/tl2mainquest/act4/a4-defeat_nether-regent.dat",
+        ),
+        // Bounties & Sidequests
+        ("q_bounty_sturmbeorn", "media/quests/a1z1-bountyboard2.dat"),
+        (
+            "q_bounty_crypt",
+            "media/quests/bountyboard/bountyboard-kill-defiledcrypt.dat",
         ),
     ];
     for &(qid, path) in MAP {
@@ -3543,62 +4343,267 @@ pub fn spawn_skill_vfx(vfs: &Vfs, world: &mut GameWorld, skill_id: &str, pos: Ve
 
 /// Summon an animated Engineer Healing Bot (`media/models/pets/healbot/healbot.mesh`) beside the
 /// player for 22 seconds; replaces any older bot summon cleanly.
-pub fn spawn_healing_bot(
+/// Spawn any class summon (`healbot`, `spidermines`, `gunbot`, `sledgebot`, `wolfshade`,
+/// `astralally`, `shadowbrute`) beside `near_pos` using authentic `DATA.PAK` meshes.
+pub fn spawn_player_summon(
     vfs: &Vfs,
     pack: Option<&PackedDataset>,
     world: &mut GameWorld,
+    skill_id: &str,
     near_pos: Vec3,
 ) {
-    world.entities.retain(|e| e.summon_ttl.is_none());
-    let mesh_path = "media/models/pets/healbot/healbot.mesh";
-    if !vfs.exists(mesh_path) {
+    let (name, candidates, ttl, is_combat, explodes, dmg_mult, count): (
+        &str,
+        &[&str],
+        f32,
+        bool,
+        bool,
+        f32,
+        usize,
+    ) = match skill_id {
+        "healbot" | "repairbot" => (
+            "Healing Bot",
+            &["media/models/pets/healbot/healbot.mesh"],
+            24.0,
+            false,
+            false,
+            0.0,
+            1,
+        ),
+        "spidermines" => (
+            "Spider Mine",
+            &[
+                "media/models/monsters/crab/crab01.mesh",
+                "media/models/pets/healbot/healbot.mesh",
+            ],
+            14.0,
+            true,
+            true,
+            1.45,
+            2,
+        ),
+        "gunbot" => (
+            "Gun Bot",
+            &[
+                "media/models/monsters/automatons/gen1/automaton_gen1.mesh",
+                "media/models/pets/healbot/healbot.mesh",
+            ],
+            22.0,
+            true,
+            false,
+            0.95,
+            1,
+        ),
+        "sledgebot" => (
+            "Sledgebot",
+            &[
+                "media/models/monsters/automatons/gen2/automaton_gen2.mesh",
+                "media/models/bosses/boss_robot/boss_robot.mesh",
+            ],
+            26.0,
+            true,
+            false,
+            1.55,
+            1,
+        ),
+        "wolfshade" => (
+            "Wolf Shade",
+            &[
+                "media/models/pets/wolf/wolf.mesh",
+                "media/models/pets/dog/dog.mesh",
+            ],
+            22.0,
+            true,
+            false,
+            1.30,
+            1,
+        ),
+        "astralally" => (
+            "Astral Ally",
+            &[
+                "media/models/monsters/bone_golem/bone_golem_glow.mesh",
+                "media/models/monsters/cultists/caster/cultist_caster.mesh",
+            ],
+            22.0,
+            true,
+            false,
+            1.40,
+            1,
+        ),
+        "shadowbrute" => (
+            "Shadowling Brute",
+            &[
+                "media/models/monsters/bone_golem/bone_golem.mesh",
+                "media/models/monsters/cultists/brute/cultist_brute.mesh",
+            ],
+            24.0,
+            true,
+            false,
+            1.45,
+            1,
+        ),
+        "spell:skeleton" | "skeleton" => (
+            "Skeleton Warrior",
+            &[
+                "media/models/monsters/corrupted_sturmbeorn/sturm_undead/sturm_undead_melee.mesh",
+                "media/models/monsters/bone_golem/bone_golem.mesh",
+            ],
+            26.0,
+            true,
+            false,
+            1.30,
+            1,
+        ),
+        _ => return,
+    };
+
+    let Some(mesh_path) = candidates.iter().copied().find(|p| vfs.exists(p)) else {
         return;
+    };
+    let mut existing_summons: Vec<u32> = world
+        .entities
+        .iter()
+        .filter(|e| e.summon_ttl.is_some())
+        .map(|e| e.id)
+        .collect();
+    while existing_summons.len() + count > 3 {
+        if let Some(old_id) = existing_summons.first().copied() {
+            world.entities.retain(|e| e.id != old_id);
+            existing_summons.remove(0);
+        } else {
+            break;
+        }
     }
+
+    let dir = mesh_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let mut st = LoaderState::new(vfs);
     if !world.meshes.contains_key(mesh_path) {
         let Ok(mesh) = load_mesh(vfs, pack, mesh_path) else {
             return;
         };
-        st.register_mesh_materials(vfs, world, "media/models/pets/healbot", &mesh);
+        st.register_mesh_materials(vfs, world, dir, &mesh);
         world.meshes.insert(mesh_path.to_string(), mesh);
     }
     let skel_ref = world
         .meshes
         .get(mesh_path)
         .and_then(|m| m.skeleton_name.clone());
-    let skel_key = attach_entity_skeleton(
-        vfs,
-        world,
-        "media/models/pets/healbot",
-        skel_ref.as_deref(),
-        None,
-        false,
-    );
-    let raw = near_pos + Vec3::new(-1.1, 0.0, -0.9);
-    let pos = world.collision.move_and_slide(raw, [0.0, 0.0], 0.35);
-    let mut bot = Entity::new("Healing Bot", EntityKind::Pet, Faction::Player, pos);
-    bot.mesh_key = mesh_path.to_string();
-    bot.skeleton_key = skel_key.clone();
-    bot.invulnerable = true;
-    bot.radius = 0.35;
-    bot.shadow_radius = 0.55;
-    bot.move_speed = 7.4;
-    bot.summon_ttl = Some(22.0);
-    bot.heal_pulse_timer = 1.2;
-    if let Some(ref sk) = skel_key {
-        if let Some(skel) = world.skeletons.get(sk) {
-            if let Some(idx) = skel.find_animation("Idle") {
-                bot.anim.play(&skel.animations[idx].name, true, 0.0);
+    let skel_key = attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None, false);
+    let base_dmg = world.player().map(|p| p.damage).unwrap_or(24.0);
+    let pet_bonus = 1.0 + world.skills.all_passive_bonuses().pet_dmg_pct;
+
+    for i in 0..count {
+        let ang = (i as f32) * 1.4 - 0.7;
+        let raw = near_pos + Vec3::new(ang.cos() * 1.3, 0.0, ang.sin() * 1.3);
+        let pos = world.collision.move_and_slide(raw, [0.0, 0.0], 0.38);
+        let mut bot = Entity::new(name, EntityKind::Pet, Faction::Player, pos);
+        bot.mesh_key = mesh_path.to_string();
+        bot.skeleton_key = skel_key.clone();
+        bot.invulnerable = true;
+        bot.radius = 0.38;
+        bot.shadow_radius = 0.58;
+        bot.move_speed = if explodes { 8.4 } else { 7.4 };
+        bot.damage = (base_dmg * dmg_mult * pet_bonus).max(10.0);
+        bot.summon_ttl = Some(ttl);
+        bot.summon_is_combat = is_combat;
+        bot.summon_explodes = explodes;
+        bot.heal_pulse_timer = if is_combat { 0.3 } else { 1.2 };
+        if skill_id == "wolfshade" || skill_id == "astralally" {
+            bot.tint = [0.55, 0.85, 1.0];
+        }
+        if let Some(ref sk) = skel_key {
+            if let Some(skel) = world.skeletons.get(sk) {
+                if let Some(idx) = skel.find_animation("Idle") {
+                    bot.anim.play(&skel.animations[idx].name, true, 0.0);
+                }
             }
         }
+        world.particles.spawn_burst(
+            pos + Vec3::new(0.0, 0.85, 0.0),
+            18,
+            [0.32, 0.98, 0.58, 1.0],
+            4.2,
+        );
+        world.spawn_entity(bot);
     }
-    world.particles.spawn_burst(
-        pos + Vec3::new(0.0, 0.85, 0.0),
-        18,
-        [0.32, 0.98, 0.58, 1.0],
-        4.2,
-    );
-    world.spawn_entity(bot);
+}
+
+#[allow(dead_code)]
+pub fn spawn_healing_bot(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    world: &mut GameWorld,
+    near_pos: Vec3,
+) {
+    spawn_player_summon(vfs, pack, world, "healbot", near_pos);
+}
+
+/// Transform the hero's pet companion into a monster form from a caught fish (`ItemKind::Fish`).
+pub fn apply_pet_fish_transform(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    world: &mut GameWorld,
+    form_id: u8,
+    permanent: bool,
+) -> Option<(&'static str, &'static str)> {
+    let pid = world.pet_id?;
+    let (en, cn, mesh_path, dmg_mult, speed_mult) = openrunic_world::fish_form_info(form_id);
+    if vfs.exists(mesh_path) && !world.meshes.contains_key(mesh_path) {
+        if let Ok(mesh) = load_mesh(vfs, pack, mesh_path) {
+            let dir = mesh_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let mut st = LoaderState::new(vfs);
+            st.register_mesh_materials(vfs, world, dir, &mesh);
+            world.meshes.insert(mesh_path.to_string(), mesh);
+        }
+    }
+    let skel_key = if vfs.exists(mesh_path) {
+        let dir = mesh_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let skel_ref = world
+            .meshes
+            .get(mesh_path)
+            .and_then(|m| m.skeleton_name.clone());
+        attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None, false)
+    } else {
+        None
+    };
+    let mut burst_pos = None;
+    if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pid) {
+        let (orig_mesh_key, orig_skeleton_key) = if let Some(ref existing) = pet.pet_transform {
+            (
+                existing.orig_mesh_key.clone(),
+                existing.orig_skeleton_key.clone(),
+            )
+        } else {
+            (pet.mesh_key.clone(), pet.skeleton_key.clone())
+        };
+        if world.meshes.contains_key(mesh_path) {
+            pet.mesh_key = mesh_path.to_string();
+            if let Some(sk) = skel_key {
+                pet.skeleton_key = Some(sk);
+            }
+        }
+        pet.pet_transform = Some(openrunic_world::PetTransform {
+            form_id,
+            form_name_en: en.into(),
+            form_name_zh: cn.into(),
+            mesh_key: mesh_path.into(),
+            orig_mesh_key,
+            orig_skeleton_key,
+            dmg_mult,
+            speed_mult,
+            remaining: if permanent { None } else { Some(120.0) },
+        });
+        burst_pos = Some(pet.transform.position);
+    }
+    if let Some(bp) = burst_pos {
+        world.particles.spawn_burst(
+            bp + Vec3::new(0.0, 0.9, 0.0),
+            24,
+            [0.36, 0.88, 1.0, 1.0],
+            4.8,
+        );
+    }
+    Some((en, cn))
 }
 
 fn probe_anim_hit_time(vfs: &Vfs, mesh_dir: &str, clip: &str) -> Option<f32> {
@@ -3729,5 +4734,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mapworks_modifier_scales_encounter_level_stats_and_champions() {
+        let mut world = GameWorld::new();
+        world.scene.source_path = "media/layouts/esthshrine/rules.template".into();
+        let prof = PlayerProfile {
+            level: 10,
+            ng_plus: 0,
+            ..Default::default()
+        };
+
+        let mut m1 = Entity::new("Mob1", EntityKind::Monster, Faction::Hostile, Vec3::ZERO);
+        m1.hp = 100.0;
+        m1.max_hp = 100.0;
+        m1.damage = 10.0;
+        m1.move_speed = 4.0;
+        let id1 = world.spawn_entity(m1);
+
+        let map = mapworks_modifier(3, 0); // Rotting Crypts Lv.65, +60% MF, Champion Packs
+        assert_eq!(map.level, 65);
+        assert_eq!(map.mf_bonus, 60);
+        assert!(map.extra_champions);
+        apply_mapworks_modifier(&mut world, &prof, map);
+
+        let scaled = world.entities.iter().find(|e| e.id == id1).unwrap();
+        assert_eq!(scaled.tier, MonsterTier::Champion);
+        assert!(
+            scaled.max_hp > 400.0,
+            "Lv.65 map + champion scaling should raise HP dramatically, got {}",
+            scaled.max_hp
+        );
+        assert!(scaled.damage > 25.0);
+        assert_eq!(world.active_map.as_ref().unwrap().level, 65);
+
+        // Layout-spawned monsters receive baseline zone-level scaling uniformly.
+        let mut world2 = GameWorld::new();
+        let mut lm = Entity::new(
+            "LayoutMob",
+            EntityKind::Monster,
+            Faction::Hostile,
+            Vec3::ZERO,
+        );
+        lm.hp = 60.0;
+        lm.max_hp = 60.0;
+        lm.damage = 12.0;
+        let lmid = world2.spawn_entity(lm);
+        let lv = zone_recommended_level("media/layouts/act3_bogs/blightbogs.layout", 1); // Act 3 NG+
+        let hp_s = 1.0 + (lv.saturating_sub(1) as f32) * 0.14;
+        let dmg_s = 1.0 + (lv.saturating_sub(1) as f32) * 0.10;
+        scale_existing_zone_monsters(&mut world2, hp_s, dmg_s);
+        let lm_after = world2.entities.iter().find(|e| e.id == lmid).unwrap();
+        assert!(lm_after.max_hp > 300.0 && lm_after.damage > 45.0);
     }
 }

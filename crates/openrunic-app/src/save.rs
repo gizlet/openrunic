@@ -27,6 +27,7 @@ pub struct SaveData {
     pub pet_id: u8,
     pub pet_name: String,
     pub difficulty: u8,
+    pub ng_plus: u8,
     pub hardcore: bool,
     pub dead: bool,
     pub layout: String,
@@ -54,12 +55,20 @@ pub struct SaveData {
     pub completed_quests: Vec<String>,
     pub seen_tutorials: Vec<String>,
     pub equipped_items: Vec<String>,
+    pub weapon_set_b: Vec<String>,
+    pub using_weapon_set_b: bool,
     pub bag_items: Vec<String>,
     pub id_scrolls: u32,
     pub tp_scrolls: u32,
     pub skill_points: u32,
     pub learned_skills: Vec<String>,
     pub hotbar: Vec<String>,
+    pub hero_spells: Vec<String>,
+    pub pet_spells: Vec<String>,
+    /// Active fish transform on the pet (`"{form_id}:perm"` or `"{form_id}:{rem_secs}"`).
+    pub pet_transform: String,
+    /// Active Mapworks scroll descriptor (`"{scroll_idx}:{ng_plus}"`).
+    pub active_map: String,
     pub saved_epoch_secs: u64,
 }
 
@@ -217,6 +226,7 @@ impl SaveData {
         field("pet_id", self.pet_id.to_string(), true);
         field("pet_name", json_str(&self.pet_name), true);
         field("difficulty", self.difficulty.to_string(), true);
+        field("ng_plus", self.ng_plus.to_string(), true);
         field("hardcore", self.hardcore.to_string(), true);
         field("dead", self.dead.to_string(), true);
         field("layout", json_str(&self.layout), true);
@@ -251,12 +261,22 @@ impl SaveData {
         field("completed_quests", str_arr(&self.completed_quests), true);
         field("seen_tutorials", str_arr(&self.seen_tutorials), true);
         field("equipped_items", str_arr(&self.equipped_items), true);
+        field("weapon_set_b", str_arr(&self.weapon_set_b), true);
+        field(
+            "using_weapon_set_b",
+            self.using_weapon_set_b.to_string(),
+            true,
+        );
         field("bag_items", str_arr(&self.bag_items), true);
         field("id_scrolls", self.id_scrolls.to_string(), true);
         field("tp_scrolls", self.tp_scrolls.to_string(), true);
         field("skill_points", self.skill_points.to_string(), true);
         field("learned_skills", str_arr(&self.learned_skills), true);
         field("hotbar", str_arr(&self.hotbar), true);
+        field("hero_spells", str_arr(&self.hero_spells), true);
+        field("pet_spells", str_arr(&self.pet_spells), true);
+        field("pet_transform", json_str(&self.pet_transform), true);
+        field("active_map", json_str(&self.active_map), true);
         field("saved_epoch_secs", self.saved_epoch_secs.to_string(), false);
         s.push_str("}\n");
         s
@@ -293,6 +313,7 @@ impl SaveData {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Fang".into()),
             difficulty: get("difficulty").and_then(|v| v.parse().ok()).unwrap_or(1),
+            ng_plus: get("ng_plus").and_then(|v| v.parse().ok()).unwrap_or(0),
             hardcore: get("hardcore").is_some_and(|v| v == "true"),
             dead: get("dead").is_some_and(|v| v == "true"),
             layout: map.get("layout").cloned().unwrap_or_default(),
@@ -334,6 +355,8 @@ impl SaveData {
             equipped_items: get("equipped_items")
                 .map(parse_str_array)
                 .unwrap_or_default(),
+            weapon_set_b: get("weapon_set_b").map(parse_str_array).unwrap_or_default(),
+            using_weapon_set_b: get("using_weapon_set_b").is_some_and(|v| v == "true"),
             bag_items: get("bag_items").map(parse_str_array).unwrap_or_default(),
             id_scrolls: get("id_scrolls").and_then(|v| v.parse().ok()).unwrap_or(3),
             tp_scrolls: get("tp_scrolls").and_then(|v| v.parse().ok()).unwrap_or(3),
@@ -344,6 +367,10 @@ impl SaveData {
                 .map(parse_str_array)
                 .unwrap_or_default(),
             hotbar: get("hotbar").map(parse_str_array).unwrap_or_default(),
+            hero_spells: get("hero_spells").map(parse_str_array).unwrap_or_default(),
+            pet_spells: get("pet_spells").map(parse_str_array).unwrap_or_default(),
+            pet_transform: map.get("pet_transform").cloned().unwrap_or_default(),
+            active_map: map.get("active_map").cloned().unwrap_or_default(),
             saved_epoch_secs: get("saved_epoch_secs")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
@@ -661,12 +688,17 @@ mod tests {
         s2.active_quests = vec!["q_echo_pass:slay_foes=2".into()];
         s2.seen_tutorials = vec!["tut_move".into()];
         s2.equipped_items = vec!["v1|axe|Iron Axe|E0|0|1||||10.0|15.0|0.0|1|1|0|25|;".into()];
+        s2.weapon_set_b =
+            vec!["v1|hammer|Upgraded Hammer|E0|2|5||||22.0|30.0|0.0|1|1|2|90|;".into()];
+        s2.using_weapon_set_b = true;
         s2.bag_items = vec!["v1|gem|Void Ember|G6:40|1|1||||0.0|0.0|0.0|0|1|0|30|;".into()];
         s2.id_scrolls = 4;
         s2.tp_scrolls = 2;
         s2.skill_points = 3;
         s2.learned_skills = vec!["eviscerate:2".into()];
         s2.hotbar = vec!["eviscerate".into(), "".into(), "".into()];
+        s2.pet_transform = "5:perm".into();
+        s2.active_map = "2:1".into();
         s2.saved_epoch_secs = 200;
         s2.save_slot(&dir, 1).unwrap();
         let loaded = SaveData::load_slot(&dir, 1).unwrap();
@@ -676,6 +708,8 @@ mod tests {
         assert!(loaded.hardcore);
         assert_eq!(loaded.active_quests, vec!["q_echo_pass:slay_foes=2"]);
         assert_eq!(loaded.equipped_items.len(), 1);
+        assert_eq!(loaded.weapon_set_b.len(), 1);
+        assert!(loaded.using_weapon_set_b);
         assert_eq!(loaded.bag_items.len(), 1);
         assert_eq!(
             (loaded.id_scrolls, loaded.tp_scrolls, loaded.skill_points),
@@ -683,6 +717,8 @@ mod tests {
         );
         assert_eq!(loaded.learned_skills, vec!["eviscerate:2"]);
         assert_eq!(loaded.hotbar[0], "eviscerate");
+        assert_eq!(loaded.pet_transform, "5:perm");
+        assert_eq!(loaded.active_map, "2:1");
         let all = SaveData::list_slots(&dir);
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].slot, 1);

@@ -217,7 +217,124 @@ pub struct RolledAffix {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemKind {
     Equipment(EquipSlot),
-    Gem { stat: StatKind, value_x10: i32 },
+    Gem {
+        stat: StatKind,
+        value_x10: i32,
+    },
+    /// Caught fish: feed to pet for timed or permanent monster transformation (`form_id`: 0..=5).
+    Fish {
+        form_id: u8,
+        permanent: bool,
+    },
+    /// Universal Spell Scroll: learn on Hero or Pet (`spell_id`: 0..=5).
+    SpellScroll {
+        spell_id: u8,
+    },
+}
+
+/// Metadata for the 6 authentic Torchlight II transformation fish types.
+pub fn fish_form_info(form_id: u8) -> (&'static str, &'static str, &'static str, f32, f32) {
+    // (en, zh, mesh_path, dmg_mult, speed_mult)
+    match form_id % 6 {
+        0 => (
+            "Warsnout (Sturmbeorn)",
+            "战鼻鱼（风暴熊人形态）",
+            "media/models/monsters/corrupted_sturmbeorn/c_sturm_melee/sturm_melee.mesh",
+            1.45,
+            1.10,
+        ),
+        1 => (
+            "Tunnel Shark (Basilisk)",
+            "钻地鲨（巨蜥形态）",
+            "media/models/monsters/basilisk/basilisk.mesh",
+            1.38,
+            1.20,
+        ),
+        2 => (
+            "Crabfish (Armored Crab)",
+            "巨蟹鱼（铁甲蟹形态）",
+            "media/models/monsters/crab/crab01.mesh",
+            1.30,
+            1.05,
+        ),
+        3 => (
+            "Emberfish (Fire Bat)",
+            "灰烬鱼（烈焰蝠形态）",
+            "media/models/monsters/bat/bat_fire.mesh",
+            1.50,
+            1.25,
+        ),
+        4 => (
+            "Vampiric Spider (Bone Golem)",
+            "骨魔鱼（骸骨巨像形态）",
+            "media/models/monsters/bone_golem/bone_golem.mesh",
+            1.60,
+            1.00,
+        ),
+        _ => (
+            "Jackalbass (Automaton)",
+            "胡狼鲈（发条傀儡形态）",
+            "media/models/monsters/automatons/gen1/automaton_gen1.mesh",
+            1.55,
+            1.12,
+        ),
+    }
+}
+
+/// Metadata for the 6 universal Torchlight II Spell Scrolls (`media/skills/shared/`).
+pub fn spell_scroll_info(spell_id: u8) -> (&'static str, &'static str, &'static str) {
+    // (key, en, zh)
+    match spell_id % 6 {
+        0 => ("fireball", "Spell: Fireball", "卷轴：火球术"),
+        1 => ("frostball", "Spell: Frost", "卷轴：寒冰箭"),
+        2 => ("healall", "Spell: Heal All", "卷轴：群体治疗"),
+        3 => ("haste", "Spell: Haste", "卷轴：迅捷加速"),
+        4 => ("skeleton", "Spell: Summon Skeleton", "卷轴：召唤骷髅"),
+        _ => (
+            "elementaloverload",
+            "Spell: Elemental Overload",
+            "卷轴：元素过载",
+        ),
+    }
+}
+
+/// Named item set catalog (hydrated against `MEDIA/SETS/*.DAT` bonus tiers).
+pub fn set_display_and_bonuses(
+    set_id: &str,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    // (en_name, zh_name, 2pc_bonus, 3pc_bonus)
+    match set_id {
+        "estherian_valor" => (
+            "Estherian Valor",
+            "埃斯特里亚英勇套",
+            "+25 Armor, +8% Block",
+            "+18% DMG, +6% Crit",
+        ),
+        "desert_nomad" => (
+            "Sands of Zeryphesh",
+            "泽拉菲什流沙套",
+            "+12% Dodge, +15% Elem",
+            "+10% Crit, +15% Speed",
+        ),
+        "grunnheim_forge" => (
+            "Grunnheim Warforge",
+            "格伦海姆战熔套",
+            "+40 Armor, +120 HP",
+            "+22% DMG, +25% CritDMG",
+        ),
+        "clockwork_sovereign" => (
+            "Clockwork Sovereign",
+            "发条君王套",
+            "+20% Elem, +12% Execute",
+            "+28% DMG, +12% Crit",
+        ),
+        _ => (
+            "Regent's Legacy",
+            "摄政官遗泽套",
+            "+20 Armor, +10% Crit",
+            "+20% DMG, +80 HP",
+        ),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -240,6 +357,8 @@ pub struct ItemInstance {
     pub enchants: u8,
     pub identified: bool,
     pub value: u32,
+    /// Optional set identifier (`estherian_valor`, `desert_nomad`, `grunnheim_forge`, `clockwork_sovereign`).
+    pub set_id: Option<String>,
 }
 
 impl ItemInstance {
@@ -362,6 +481,28 @@ impl ItemInstance {
         Some((parts.join(" "), score >= 0.0))
     }
 
+    pub fn is_two_handed(&self) -> bool {
+        let m = self.mesh.to_ascii_lowercase();
+        let n = self.name.to_ascii_lowercase();
+        const TWO_HANDED_HINTS: &[&str] = &[
+            "greathammer",
+            "greatsword",
+            "greataxe",
+            "staff",
+            "staves",
+            "cannon",
+            "bow",
+            "crossbow",
+            "shotgonne",
+            "polearm",
+            "poleaxe",
+            "2h",
+        ];
+        TWO_HANDED_HINTS
+            .iter()
+            .any(|h| m.contains(h) || n.contains(h))
+    }
+
     pub fn display_name(&self, zh: bool) -> String {
         if self.identified || self.rarity == Rarity::Normal {
             self.name.clone()
@@ -376,6 +517,8 @@ impl ItemInstance {
         match self.kind {
             ItemKind::Equipment(s) => s.short_tag(),
             ItemKind::Gem { .. } => "GM",
+            ItemKind::Fish { .. } => "FH",
+            ItemKind::SpellScroll { .. } => "SP",
         }
     }
 
@@ -392,13 +535,47 @@ impl ItemInstance {
             ItemKind::Equipment(EquipSlot::MainHand) => {
                 parts.push(format!("{:.0}-{:.0} DMG", self.min_dmg, self.max_dmg));
             }
+            ItemKind::Equipment(EquipSlot::OffHand) if self.max_dmg > 0.5 => {
+                parts.push(format!("{:.0}-{:.0} OH", self.min_dmg, self.max_dmg));
+            }
             ItemKind::Equipment(_) if self.armor > 0.1 => {
                 parts.push(format!("{:.0} ARM", self.armor));
             }
             ItemKind::Gem { stat, value_x10 } => {
                 parts.push(stat.format_bonus(value_x10 as f32 / 10.0, zh));
             }
+            ItemKind::Fish { form_id, permanent } => {
+                let (en, cn, _, dmg_m, _) = fish_form_info(form_id);
+                let dur = if permanent {
+                    if zh {
+                        "永久"
+                    } else {
+                        "Perm"
+                    }
+                } else if zh {
+                    "120秒"
+                } else {
+                    "120s"
+                };
+                parts.push(format!(
+                    "{} ({dur}, +{:.0}% Pet DMG)",
+                    if zh { cn } else { en },
+                    (dmg_m - 1.0) * 100.0
+                ));
+            }
+            ItemKind::SpellScroll { spell_id } => {
+                let (_, en, cn) = spell_scroll_info(spell_id);
+                parts.push(if zh {
+                    format!("{cn} [A学习]")
+                } else {
+                    format!("{en} [A learn]")
+                });
+            }
             _ => {}
+        }
+        if let Some(ref sid) = self.set_id {
+            let (sen, szh, _, _) = set_display_and_bonuses(sid);
+            parts.push(format!("[SET: {}]", if zh { szh } else { sen }));
         }
         for a in &self.affixes {
             parts.push(a.stat.format_bonus(a.value, zh));
@@ -427,6 +604,10 @@ impl ItemInstance {
         let kind_s = match self.kind {
             ItemKind::Equipment(s) => format!("E{}", s as u8),
             ItemKind::Gem { stat, value_x10 } => format!("G{}:{}", stat as u8, value_x10),
+            ItemKind::Fish { form_id, permanent } => {
+                format!("F{}:{}", form_id, u8::from(permanent))
+            }
+            ItemKind::SpellScroll { spell_id } => format!("S{spell_id}"),
         };
         let aff: Vec<String> = self
             .affixes
@@ -439,8 +620,9 @@ impl ItemInstance {
             .map(|(st, v)| format!("{}:{:.1}", *st as u8, v))
             .collect();
         let extras = format!("{};{}", aff.join(","), gems.join(","));
+        let set_s = self.set_id.as_deref().unwrap_or("");
         format!(
-            "v1|{}|{}|{}|{}|{}|{}|{}|{}|{:.1}|{:.1}|{:.1}|{}|{}|{}|{}|{}",
+            "v1|{}|{}|{}|{}|{}|{}|{}|{}|{:.1}|{:.1}|{:.1}|{}|{}|{}|{}|{}|{}",
             esc(&self.template_id),
             esc(&self.name),
             kind_s,
@@ -456,7 +638,8 @@ impl ItemInstance {
             u8::from(self.identified),
             self.enchants,
             self.value,
-            extras
+            extras,
+            esc(set_s)
         )
     }
 
@@ -467,6 +650,16 @@ impl ItemInstance {
         }
         let kind = if let Some(rest) = p[3].strip_prefix('E') {
             ItemKind::Equipment(EquipSlot::from_u8(rest.parse().ok()?)?)
+        } else if let Some(rest) = p[3].strip_prefix('F') {
+            let (fid, perm) = rest.split_once(':')?;
+            ItemKind::Fish {
+                form_id: fid.parse().ok()?,
+                permanent: perm != "0",
+            }
+        } else if let Some(rest) = p[3].strip_prefix('S') {
+            ItemKind::SpellScroll {
+                spell_id: rest.parse().ok()?,
+            }
         } else {
             let rest = p[3].strip_prefix('G')?;
             let (sk, vx) = rest.split_once(':')?;
@@ -495,6 +688,11 @@ impl ItemInstance {
                 }
             }
         }
+        let set_id = p
+            .get(17)
+            .copied()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
         Some(Self {
             uid,
             template_id: p[1].to_string(),
@@ -514,6 +712,7 @@ impl ItemInstance {
             value: p[15].parse().unwrap_or(10),
             affixes,
             socketed_gems,
+            set_id,
         })
     }
 }
@@ -537,11 +736,26 @@ pub struct DerivedStats {
     pub hp_regen: f32,
     pub mp_regen: f32,
     pub gold_find: f32,
+    // Authentic Torchlight II combat statistics
+    pub dodge_chance: f32,
+    pub block_chance: f32,
+    pub execute_chance: f32,
+    pub fumble_chance: f32,
+    pub fumble_penalty: f32,
+    pub life_steal: f32,
+    pub magic_find: f32,
+    pub dual_wielding: bool,
+    pub has_shield: bool,
+    /// Active equipped item sets `(set_id, piece_count)`.
+    pub active_sets: Vec<(String, u8)>,
 }
 
 #[derive(Clone, Debug)]
 pub struct PlayerInventory {
     pub equipped: [Option<ItemInstance>; 11],
+    /// Secondary weapon loadout swapped with `[W]` / gamepad weapon swap (`[MainHand, OffHand]`).
+    pub weapon_set_b: [Option<ItemInstance>; 2],
+    pub using_weapon_set_b: bool,
     pub bag: Vec<ItemInstance>,
     pub id_scrolls: u32,
     pub tp_scrolls: u32,
@@ -552,6 +766,8 @@ impl Default for PlayerInventory {
     fn default() -> Self {
         Self {
             equipped: std::array::from_fn(|_| None),
+            weapon_set_b: [None, None],
+            using_weapon_set_b: false,
             bag: Vec::new(),
             id_scrolls: 3,
             tp_scrolls: 3,
@@ -587,9 +803,6 @@ impl PlayerInventory {
     }
 
     pub fn ensure_starter_gear(&mut self, class_id: u8) {
-        if self.equipped[EquipSlot::MainHand as usize].is_some() {
-            return;
-        }
         let (name, mesh, icon, min_d, max_d) = match class_id {
             0 => (
                 "Iron Greathammer",
@@ -620,28 +833,79 @@ impl PlayerInventory {
                 23.0,
             ),
         };
-        let uid = self.alloc_uid();
-        self.equipped[EquipSlot::MainHand as usize] = Some(ItemInstance {
-            uid,
-            template_id: format!("starter_class_{class_id}"),
-            name: name.into(),
-            kind: ItemKind::Equipment(EquipSlot::MainHand),
-            rarity: Rarity::Normal,
-            level: 1,
-            icon: icon.into(),
-            mesh: mesh.into(),
-            wardrobe_mesh: String::new(),
-            min_dmg: min_d,
-            max_dmg: max_d,
-            armor: 0.0,
-            sockets: 1,
-            socketed_gems: Vec::new(),
-            affixes: Vec::new(),
-            enchants: 0,
-            identified: true,
-            value: 25,
-        });
-        if self.bag.is_empty() {
+        let created_primary = self.equipped[EquipSlot::MainHand as usize].is_none();
+        if created_primary {
+            let uid = self.alloc_uid();
+            self.equipped[EquipSlot::MainHand as usize] = Some(ItemInstance {
+                uid,
+                template_id: format!("starter_class_{class_id}"),
+                name: name.into(),
+                kind: ItemKind::Equipment(EquipSlot::MainHand),
+                rarity: Rarity::Normal,
+                level: 1,
+                icon: icon.into(),
+                mesh: mesh.into(),
+                wardrobe_mesh: String::new(),
+                min_dmg: min_d,
+                max_dmg: max_d,
+                armor: 0.0,
+                sockets: 1,
+                socketed_gems: Vec::new(),
+                affixes: Vec::new(),
+                enchants: 0,
+                identified: true,
+                value: 25,
+                set_id: None,
+            });
+        }
+        // Starter secondary weapon set B so weapon swap works immediately for both new & legacy saves.
+        if self.weapon_set_b[0].is_none() && self.weapon_set_b[1].is_none() {
+            let uid_b = self.alloc_uid();
+            let (n2, m2, ic2) = match class_id {
+                0 => (
+                    "Iron Shield & Wrench",
+                    "media/models/weapons/_maces/mace01.mesh",
+                    "icon_weapon_mace01",
+                ),
+                1 => (
+                    "Hunting Bow",
+                    "media/models/weapons/_bows/bow01.mesh",
+                    "icon_weapon_bow01",
+                ),
+                2 => (
+                    "Ember Wand",
+                    "media/models/weapons/_wands/wand01.mesh",
+                    "icon_weapon_wand01",
+                ),
+                _ => (
+                    "Twin Iron Claws",
+                    "media/models/weapons/_fists/fist01.mesh",
+                    "icon_weapon_claw01",
+                ),
+            };
+            self.weapon_set_b[0] = Some(ItemInstance {
+                uid: uid_b,
+                template_id: format!("starter_alt_{class_id}"),
+                name: n2.into(),
+                kind: ItemKind::Equipment(EquipSlot::MainHand),
+                rarity: Rarity::Normal,
+                level: 1,
+                icon: ic2.into(),
+                mesh: m2.into(),
+                wardrobe_mesh: String::new(),
+                min_dmg: (min_d * 0.92).max(5.0),
+                max_dmg: (max_d * 0.95).max(9.0),
+                armor: 0.0,
+                sockets: 1,
+                socketed_gems: Vec::new(),
+                affixes: Vec::new(),
+                enchants: 0,
+                identified: true,
+                value: 22,
+                set_id: None,
+            });
+        }
+        if created_primary && self.bag.is_empty() {
             let gid = self.alloc_uid();
             self.bag.push(ItemInstance {
                 uid: gid,
@@ -665,6 +929,7 @@ impl PlayerInventory {
                 enchants: 0,
                 identified: true,
                 value: 30,
+                set_id: None,
             });
         }
     }
@@ -692,7 +957,9 @@ impl PlayerInventory {
         }
         let mut slot = match item.kind {
             ItemKind::Equipment(s) => s,
-            ItemKind::Gem { .. } => return None,
+            ItemKind::Gem { .. } | ItemKind::Fish { .. } | ItemKind::SpellScroll { .. } => {
+                return None
+            }
         };
         if slot == EquipSlot::Ring1
             && self.equipped[EquipSlot::Ring1 as usize].is_some()
@@ -700,11 +967,56 @@ impl PlayerInventory {
         {
             slot = EquipSlot::Ring2;
         }
+        // Only dual-wield a 1H MainHand weapon into OffHand when BOTH the equipped MainHand
+        // AND the incoming weapon are one-handed and OffHand is empty.
+        if slot == EquipSlot::MainHand
+            && self.equipped[EquipSlot::OffHand as usize].is_none()
+            && self.equipped[EquipSlot::MainHand as usize]
+                .as_ref()
+                .is_some_and(|mh| !mh.is_two_handed())
+            && !item.is_two_handed()
+        {
+            slot = EquipSlot::OffHand;
+        }
+        let incoming_two_handed = slot == EquipSlot::MainHand && item.is_two_handed();
+        // If equipping a 2H weapon while both MainHand and OffHand are occupied and bag is full,
+        // refuse rather than losing the OffHand item.
+        if incoming_two_handed
+            && self.equipped[EquipSlot::MainHand as usize].is_some()
+            && self.equipped[EquipSlot::OffHand as usize].is_some()
+            && self.bag.len() >= MAX_BAG_SLOTS
+        {
+            return None;
+        }
+        // Keep the item's intrinsic `kind` intact (never rewrite a 1H MainHand weapon to OffHand)
+        // so displacing it back to the bag with a shield preserves its MainHand eligibility!
         let new_item = self.bag.remove(idx);
         if let Some(old) = self.equipped[slot as usize].replace(new_item) {
             self.bag.insert(idx.min(self.bag.len()), old);
         }
+        if incoming_two_handed {
+            if let Some(old_off) = self.equipped[EquipSlot::OffHand as usize].take() {
+                self.bag.push(old_off);
+            }
+        }
         Some(slot)
+    }
+
+    /// Swap primary `(MainHand, OffHand)` loadout with secondary `weapon_set_b` (`W` key / gamepad).
+    pub fn swap_weapon_set(&mut self) -> bool {
+        if self.weapon_set_b[0].is_none() && self.weapon_set_b[1].is_none() {
+            return false;
+        }
+        std::mem::swap(
+            &mut self.equipped[EquipSlot::MainHand as usize],
+            &mut self.weapon_set_b[0],
+        );
+        std::mem::swap(
+            &mut self.equipped[EquipSlot::OffHand as usize],
+            &mut self.weapon_set_b[1],
+        );
+        self.using_weapon_set_b = !self.using_weapon_set_b;
+        true
     }
 
     pub fn unequip_to_bag(&mut self, slot: EquipSlot) -> bool {
@@ -767,13 +1079,28 @@ impl PlayerInventory {
             hp_regen: 0.8,
             mp_regen: 4.0,
             gold_find: 0.0,
+            dodge_chance: 4.0,
+            block_chance: 0.0,
+            execute_chance: 0.0,
+            fumble_chance: 21.0,
+            fumble_penalty: 0.75,
+            life_steal: 0.0,
+            magic_find: 0.0,
+            dual_wielding: false,
+            has_shield: false,
+            active_sets: Vec::new(),
         };
         let mut spd_pct = 0.0f32;
         let mut flat_dmg = 0.0f32;
+        let mut set_counts: std::collections::HashMap<String, u8> =
+            std::collections::HashMap::new();
         for it in self.equipped.iter().flatten() {
             s.min_dmg += it.min_dmg;
             s.max_dmg += it.max_dmg;
             s.armor += it.armor;
+            if let Some(ref sid) = it.set_id {
+                *set_counts.entry(sid.clone()).or_insert(0) += 1;
+            }
             for a in &it.affixes {
                 apply_stat_mod(&mut s, &mut spd_pct, &mut flat_dmg, a.stat, a.value);
             }
@@ -781,30 +1108,129 @@ impl PlayerInventory {
                 apply_stat_mod(&mut s, &mut spd_pct, &mut flat_dmg, st, v);
             }
         }
-        // TL2 primary attribute scaling.
-        let str_mult = 1.0 + s.strength as f32 * 0.005;
+        // Detect dual-wielding vs shield equipped.
+        let mh_two_handed = self.equipped[EquipSlot::MainHand as usize]
+            .as_ref()
+            .is_some_and(ItemInstance::is_two_handed);
+        if let Some(oh) = self.equipped[EquipSlot::OffHand as usize].as_ref() {
+            if !mh_two_handed && oh.max_dmg > 0.5 && oh.armor < 1.0 {
+                s.dual_wielding = true;
+            } else if oh.armor >= 1.0 {
+                s.has_shield = true;
+            }
+        }
+        // Apply active Set Bonuses (2-piece and 3-piece tiers).
+        let mut set_dmg_mult = 1.0f32;
+        for (sid, cnt) in set_counts {
+            if cnt >= 2 {
+                s.active_sets.push((sid.clone(), cnt));
+                match sid.as_str() {
+                    "estherian_valor" => {
+                        s.armor += 25.0;
+                        s.block_chance += 8.0;
+                        if cnt >= 3 {
+                            set_dmg_mult += 0.18;
+                            s.crit_chance += 6.0;
+                        }
+                    }
+                    "desert_nomad" => {
+                        s.dodge_chance += 12.0;
+                        s.elem_bonus += 15.0;
+                        if cnt >= 3 {
+                            s.crit_chance += 10.0;
+                            spd_pct += 15.0;
+                        }
+                    }
+                    "grunnheim_forge" => {
+                        s.armor += 40.0;
+                        s.max_hp += 120.0;
+                        if cnt >= 3 {
+                            set_dmg_mult += 0.22;
+                            s.crit_mult += 0.25;
+                        }
+                    }
+                    "clockwork_sovereign" => {
+                        s.elem_bonus += 20.0;
+                        s.execute_chance += 12.0;
+                        if cnt >= 3 {
+                            set_dmg_mult += 0.28;
+                            s.crit_chance += 12.0;
+                        }
+                    }
+                    _ => {
+                        s.armor += 20.0;
+                        s.crit_chance += 10.0;
+                        if cnt >= 3 {
+                            set_dmg_mult += 0.20;
+                            s.max_hp += 80.0;
+                        }
+                    }
+                }
+            }
+        }
+        s.active_sets.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Authentic Torchlight II primary attribute scaling curves.
+        let str_mult = (1.0 + s.strength as f32 * 0.005) * set_dmg_mult;
         s.min_dmg = (s.min_dmg + flat_dmg) * str_mult;
         s.max_dmg = (s.max_dmg + flat_dmg) * str_mult;
-        s.crit_chance = (s.crit_chance + s.dexterity as f32 * 0.25).clamp(5.0, 60.0);
-        s.crit_mult = (s.crit_mult + s.strength as f32 * 0.004).clamp(1.5, 3.0);
-        s.elem_bonus += s.focus as f32 * 0.5;
-        s.max_mp += s.focus as f32 * 1.2;
-        s.max_hp += s.vitality as f32 * 3.6;
-        s.armor *= 1.0 + s.vitality as f32 * 0.003;
-        s.move_speed *= 1.0 + (spd_pct * 0.01).clamp(-0.3, 0.55);
+        let dex_f = s.dexterity as f32;
+        let foc_f = s.focus as f32;
+        let vit_f = s.vitality as f32;
+        s.crit_chance = (s.crit_chance + (dex_f * 0.20).min(50.0)).clamp(5.0, 75.0);
+        s.crit_mult = (s.crit_mult + s.strength as f32 * 0.004).clamp(1.5, 4.0);
+        s.dodge_chance = (s.dodge_chance + (dex_f * 0.20).min(48.0)).clamp(0.0, 75.0);
+        s.fumble_chance = (21.0 - dex_f * 0.12).clamp(2.0, 21.0);
+        s.fumble_penalty = (0.75 + dex_f * 0.003).clamp(0.75, 0.98);
+        s.elem_bonus += foc_f * 0.5;
+        s.max_mp += foc_f * 1.2;
+        s.execute_chance = if s.dual_wielding {
+            (s.execute_chance + 10.0 + (foc_f * 0.22).min(55.0)).clamp(10.0, 85.0)
+        } else {
+            0.0
+        };
+        s.max_hp += vit_f * 3.6;
+        s.armor *= 1.0 + vit_f * 0.003;
+        s.block_chance = if s.has_shield {
+            (s.block_chance + 12.0 + (vit_f * 0.18).min(45.0)).clamp(10.0, 75.0)
+        } else {
+            0.0
+        };
+        s.magic_find = (s.gold_find * 0.5).clamp(0.0, 120.0);
+        s.move_speed *= 1.0 + (spd_pct * 0.01).clamp(-0.3, 0.60);
         s
     }
 
     pub fn encode_equipped(&self) -> Vec<String> {
         self.equipped
             .iter()
-            .flatten()
-            .map(ItemInstance::encode_compact)
+            .enumerate()
+            .filter_map(|(idx, opt)| {
+                let it = opt.as_ref()?;
+                let raw = it.encode_compact();
+                let intrinsic_slot = match it.kind {
+                    ItemKind::Equipment(s) => Some(s as usize),
+                    _ => None,
+                };
+                if intrinsic_slot != Some(idx) {
+                    Some(format!("S{idx}|{raw}"))
+                } else {
+                    Some(raw)
+                }
+            })
             .collect()
     }
 
     pub fn encode_bag(&self) -> Vec<String> {
         self.bag.iter().map(ItemInstance::encode_compact).collect()
+    }
+
+    pub fn encode_weapon_set_b(&self) -> Vec<String> {
+        self.weapon_set_b
+            .iter()
+            .flatten()
+            .map(ItemInstance::encode_compact)
+            .collect()
     }
 
     pub fn restore(
@@ -815,17 +1241,36 @@ impl PlayerInventory {
         tp_scrolls: u32,
     ) {
         self.equipped = std::array::from_fn(|_| None);
+        self.weapon_set_b = [None, None];
+        self.using_weapon_set_b = false;
         self.bag.clear();
         self.id_scrolls = id_scrolls;
         self.tp_scrolls = tp_scrolls;
         for raw in equipped {
+            let (explicit_slot, compact) = raw
+                .strip_prefix('S')
+                .and_then(|rest| rest.split_once('|'))
+                .and_then(|(n, c)| {
+                    n.parse::<usize>()
+                        .ok()
+                        .filter(|&i| i < 11)
+                        .map(|i| (Some(i), c))
+                })
+                .unwrap_or((None, raw.as_str()));
             let uid = self.alloc_uid();
-            if let Some(it) = ItemInstance::decode_compact(raw, uid) {
-                if let ItemKind::Equipment(slot) = it.kind {
+            if let Some(it) = ItemInstance::decode_compact(compact, uid) {
+                if let Some(slot_idx) = explicit_slot {
+                    self.equipped[slot_idx] = Some(it);
+                } else if let ItemKind::Equipment(slot) = it.kind {
                     if slot == EquipSlot::Ring1
                         && self.equipped[EquipSlot::Ring1 as usize].is_some()
                     {
                         self.equipped[EquipSlot::Ring2 as usize] = Some(it);
+                    } else if slot == EquipSlot::MainHand
+                        && self.equipped[EquipSlot::MainHand as usize].is_some()
+                        && self.equipped[EquipSlot::OffHand as usize].is_none()
+                    {
+                        self.equipped[EquipSlot::OffHand as usize] = Some(it);
                     } else {
                         self.equipped[slot as usize] = Some(it);
                     }
@@ -837,6 +1282,30 @@ impl PlayerInventory {
             if let Some(it) = ItemInstance::decode_compact(raw, uid) {
                 if self.bag.len() < MAX_BAG_SLOTS {
                     self.bag.push(it);
+                }
+            }
+        }
+    }
+
+    /// Restore the inactive secondary weapon loadout (`weapon_set_b`) and active-set flag from save data.
+    pub fn restore_weapon_set_b(&mut self, weapon_set_b: &[String], using_weapon_set_b: bool) {
+        self.weapon_set_b = [None, None];
+        self.using_weapon_set_b = using_weapon_set_b;
+        for raw in weapon_set_b {
+            let uid = self.alloc_uid();
+            if let Some(it) = ItemInstance::decode_compact(raw, uid) {
+                match it.kind {
+                    ItemKind::Equipment(EquipSlot::OffHand) => {
+                        self.weapon_set_b[1] = Some(it);
+                    }
+                    ItemKind::Equipment(EquipSlot::MainHand) => {
+                        if self.weapon_set_b[0].is_none() {
+                            self.weapon_set_b[0] = Some(it);
+                        } else if self.weapon_set_b[1].is_none() {
+                            self.weapon_set_b[1] = Some(it);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -990,6 +1459,7 @@ pub fn roll_loot_item(
             enchants: 0,
             identified: true,
             value: 30 + lv * 16,
+            set_id: None,
         };
     }
 
@@ -1138,6 +1608,19 @@ pub fn roll_loot_item(
     let value = ((22 + lv * 20) as f32 * r_mult * (1.0 + sockets as f32 * 0.25)) as u32;
     let identified = rarity <= Rarity::Magic;
 
+    // Rare/Unique equipment can roll authentic Torchlight II Set affiliation!
+    let set_id = if rarity >= Rarity::Rare && (r0 >> 20).is_multiple_of(3) {
+        let pool = [
+            "estherian_valor",
+            "desert_nomad",
+            "grunnheim_forge",
+            "clockwork_sovereign",
+        ];
+        Some(pool[((lv as usize) / 10 + (r0 as usize >> 24)) % pool.len()].to_string())
+    } else {
+        None
+    };
+
     ItemInstance {
         uid: 0,
         template_id: tpl_id,
@@ -1157,6 +1640,67 @@ pub fn roll_loot_item(
         enchants: 0,
         identified,
         value,
+        set_id,
+    }
+}
+
+/// Roll a fish caught at a Fishing Hole (normal, giant, or permanent transformation fish).
+pub fn roll_caught_fish(seed: u64, uid: u64) -> ItemInstance {
+    let form_id = (seed % 6) as u8;
+    let permanent = (seed >> 8).is_multiple_of(6);
+    let (en, _, _, _, _) = fish_form_info(form_id);
+    let prefix = if permanent { "Giant " } else { "" };
+    ItemInstance {
+        uid,
+        template_id: format!("fish_{form_id}_{}", u8::from(permanent)),
+        name: format!("{prefix}{en}"),
+        kind: ItemKind::Fish { form_id, permanent },
+        rarity: if permanent {
+            Rarity::Unique
+        } else {
+            Rarity::Rare
+        },
+        level: 1,
+        icon: "icons_fish".into(),
+        mesh: String::new(),
+        wardrobe_mesh: String::new(),
+        min_dmg: 0.0,
+        max_dmg: 0.0,
+        armor: 0.0,
+        sockets: 0,
+        socketed_gems: Vec::new(),
+        affixes: Vec::new(),
+        enchants: 0,
+        identified: true,
+        value: if permanent { 220 } else { 55 },
+        set_id: None,
+    }
+}
+
+/// Roll a universal Torchlight II Spell Scroll item (`Fireball`, `Frost`, `Heal All`, `Haste`, etc.).
+pub fn roll_spell_scroll(seed: u64, uid: u64) -> ItemInstance {
+    let spell_id = (seed % 6) as u8;
+    let (key, en, _) = spell_scroll_info(spell_id);
+    ItemInstance {
+        uid,
+        template_id: format!("scroll_{key}"),
+        name: en.into(),
+        kind: ItemKind::SpellScroll { spell_id },
+        rarity: Rarity::Magic,
+        level: 1,
+        icon: "icons_scroll".into(),
+        mesh: String::new(),
+        wardrobe_mesh: String::new(),
+        min_dmg: 0.0,
+        max_dmg: 0.0,
+        armor: 0.0,
+        sockets: 0,
+        socketed_gems: Vec::new(),
+        affixes: Vec::new(),
+        enchants: 0,
+        identified: true,
+        value: 80,
+        set_id: None,
     }
 }
 
@@ -1263,6 +1807,7 @@ pub fn upgrade_gem_tier(gems: &[ItemInstance], seed: u64, uid: u64) -> Option<It
         enchants: 0,
         identified: true,
         value: (35 + max_lvl * 25) * (next_rarity as u32 + 1),
+        set_id: None,
     })
 }
 
@@ -1341,6 +1886,7 @@ mod tests {
             enchants: 0,
             identified: true,
             value: 20,
+            set_id: None,
         };
         let upgraded = upgrade_gem_tier(&[mk_gem(1), mk_gem(2), mk_gem(3)], 123, 99).unwrap();
         assert_eq!(upgraded.rarity, Rarity::Magic);
@@ -1349,5 +1895,179 @@ mod tests {
         } else {
             panic!("expected upgraded gem");
         }
+
+        // Set bonuses, weapon swap, Fish & SpellScroll compact roundtrip.
+        let mut set_inv = PlayerInventory::default();
+        set_inv.ensure_starter_gear(3);
+        assert!(set_inv.swap_weapon_set());
+        assert!(set_inv.using_weapon_set_b);
+        let mut helm = roll_loot_item(10, 777, 150, ItemSlotTag::Helm, None);
+        helm.identified = true;
+        helm.set_id = Some("estherian_valor".into());
+        let mut chest = roll_loot_item(10, 888, 150, ItemSlotTag::Chest, None);
+        chest.identified = true;
+        chest.set_id = Some("estherian_valor".into());
+        set_inv.set_equipped(EquipSlot::Helm, Some(helm));
+        set_inv.set_equipped(EquipSlot::Chest, Some(chest));
+        let ds = set_inv.compute_stats(20, 20, 20, 20, 100.0, 50.0, 20.0, 6.0);
+        assert_eq!(ds.active_sets, vec![("estherian_valor".to_string(), 2)]);
+        assert!(ds.armor > 25.0);
+
+        let fish = roll_caught_fish(42, 500);
+        let enc_fish = fish.encode_compact();
+        let dec_fish = ItemInstance::decode_compact(&enc_fish, 500).unwrap();
+        assert_eq!(fish.kind, dec_fish.kind);
+
+        let scroll = roll_spell_scroll(19, 501);
+        let enc_scroll = scroll.encode_compact();
+        let dec_scroll = ItemInstance::decode_compact(&enc_scroll, 501).unwrap();
+        assert_eq!(scroll.kind, dec_scroll.kind);
+
+        // Inactive weapon_set_b (including upgraded/enchanted gear) + active flag must survive save roundtrip.
+        let mut ws_inv = PlayerInventory::default();
+        ws_inv.ensure_starter_gear(0);
+        if let Some(ref mut mh) = ws_inv.equipped[EquipSlot::MainHand as usize] {
+            mh.name = "Upgraded Ember Hammer".into();
+            mh.enchants = 2;
+        }
+        assert!(ws_inv.swap_weapon_set());
+        assert!(ws_inv.using_weapon_set_b);
+        let enc_eq = ws_inv.encode_equipped();
+        let enc_bg = ws_inv.encode_bag();
+        let enc_set_b = ws_inv.encode_weapon_set_b();
+        let using_b = ws_inv.using_weapon_set_b;
+
+        let mut ws_inv2 = PlayerInventory::default();
+        ws_inv2.restore(&enc_eq, &enc_bg, ws_inv.id_scrolls, ws_inv.tp_scrolls);
+        ws_inv2.restore_weapon_set_b(&enc_set_b, using_b);
+        assert!(ws_inv2.using_weapon_set_b);
+        let stowed = ws_inv2.weapon_set_b[0]
+            .as_ref()
+            .expect("stowed upgraded weapon must be restored");
+        assert_eq!(stowed.name, "Upgraded Ember Hammer");
+        assert_eq!(stowed.enchants, 2);
+        assert!(ws_inv2.swap_weapon_set());
+        assert!(!ws_inv2.using_weapon_set_b);
+        assert_eq!(
+            ws_inv2.get_equipped(EquipSlot::MainHand).unwrap().name,
+            "Upgraded Ember Hammer"
+        );
+
+        // Legacy save with MainHand equipped but empty weapon_set_b receives starter set B!
+        let mut legacy = PlayerInventory::default();
+        let legacy_mh = roll_loot_item(10, 42, 0, ItemSlotTag::MainHand, None);
+        legacy.set_equipped(EquipSlot::MainHand, Some(legacy_mh));
+        assert!(legacy.weapon_set_b[0].is_none());
+        legacy.ensure_starter_gear(3);
+        assert!(legacy.weapon_set_b[0].is_some());
+        assert!(legacy.swap_weapon_set());
+
+        // Dual-wielding a 1H weapon into OffHand preserves its MainHand eligibility after displacement & reload!
+        let mut dw = PlayerInventory::default();
+        dw.ensure_starter_gear(3); // MainHand = Iron Axe
+        let mut off_claw = ItemInstance {
+            uid: 901,
+            template_id: "claw_1h".into(),
+            name: "Razor Claw".into(),
+            kind: ItemKind::Equipment(EquipSlot::MainHand),
+            rarity: Rarity::Rare,
+            level: 5,
+            icon: "icon_weapon_claw01".into(),
+            mesh: "media/models/weapons/_fists/fist01.mesh".into(),
+            wardrobe_mesh: String::new(),
+            min_dmg: 18.0,
+            max_dmg: 24.0,
+            armor: 0.0,
+            sockets: 0,
+            socketed_gems: Vec::new(),
+            affixes: Vec::new(),
+            enchants: 0,
+            identified: true,
+            value: 50,
+            set_id: None,
+        };
+        let mut shield = off_claw.clone();
+        shield.uid = 902;
+        shield.name = "Tower Shield".into();
+        shield.kind = ItemKind::Equipment(EquipSlot::OffHand);
+        shield.min_dmg = 0.0;
+        shield.max_dmg = 0.0;
+        shield.armor = 35.0;
+        dw.bag.clear();
+        off_claw.identified = true;
+        dw.add_to_bag(off_claw);
+        assert_eq!(dw.equip_from_bag(0), Some(EquipSlot::OffHand));
+        assert_eq!(
+            dw.get_equipped(EquipSlot::OffHand).unwrap().kind,
+            ItemKind::Equipment(EquipSlot::MainHand)
+        );
+        // Save & restore while dual-wielding preserves slot placement & MainHand kind!
+        let dw_eq = dw.encode_equipped();
+        let mut dw2 = PlayerInventory::default();
+        dw2.restore(&dw_eq, &[], 0, 0);
+        assert_eq!(
+            dw2.get_equipped(EquipSlot::OffHand).unwrap().name,
+            "Razor Claw"
+        );
+        assert_eq!(
+            dw2.get_equipped(EquipSlot::OffHand).unwrap().kind,
+            ItemKind::Equipment(EquipSlot::MainHand)
+        );
+        // Equipping a shield displaces Razor Claw into bag; re-equipping Razor Claw replaces MainHand!
+        dw2.add_to_bag(shield);
+        assert_eq!(dw2.equip_from_bag(0), Some(EquipSlot::OffHand));
+        assert_eq!(dw2.bag[0].name, "Razor Claw");
+        assert_eq!(dw2.equip_from_bag(0), Some(EquipSlot::MainHand));
+        assert_eq!(
+            dw2.get_equipped(EquipSlot::MainHand).unwrap().name,
+            "Razor Claw"
+        );
+
+        // Two-handed MainHand (Engineer Greathammer) must NOT dual-wield an incoming 1H pistol into OffHand;
+        // and a Bow must NOT dual-wield into OffHand when holding a 1H weapon.
+        let mut eng = PlayerInventory::default();
+        eng.ensure_starter_gear(0); // MainHand = Iron Greathammer (2H)
+        eng.bag.clear();
+        let pistol = ItemInstance {
+            uid: 910,
+            template_id: "pistol_1h".into(),
+            name: "Flintlock Pistol".into(),
+            kind: ItemKind::Equipment(EquipSlot::MainHand),
+            rarity: Rarity::Normal,
+            level: 2,
+            icon: "icon_weapon_pistol01".into(),
+            mesh: "media/models/weapons/_pistols/pistol01.mesh".into(),
+            wardrobe_mesh: String::new(),
+            min_dmg: 12.0,
+            max_dmg: 18.0,
+            armor: 0.0,
+            sockets: 0,
+            socketed_gems: Vec::new(),
+            affixes: Vec::new(),
+            enchants: 0,
+            identified: true,
+            value: 20,
+            set_id: None,
+        };
+        let mut bow = pistol.clone();
+        bow.uid = 911;
+        bow.name = "Hunting Bow".into();
+        bow.mesh = "media/models/weapons/_bows/bow01.mesh".into();
+        eng.add_to_bag(pistol);
+        assert_eq!(eng.equip_from_bag(0), Some(EquipSlot::MainHand));
+        assert!(eng.get_equipped(EquipSlot::OffHand).is_none());
+        assert_eq!(
+            eng.get_equipped(EquipSlot::MainHand).unwrap().name,
+            "Flintlock Pistol"
+        );
+        // Now holding 1H pistol, equipping 2H Hunting Bow replaces MainHand instead of OffHand!
+        eng.bag.clear();
+        eng.add_to_bag(bow);
+        assert_eq!(eng.equip_from_bag(0), Some(EquipSlot::MainHand));
+        assert!(eng.get_equipped(EquipSlot::OffHand).is_none());
+        assert_eq!(
+            eng.get_equipped(EquipSlot::MainHand).unwrap().name,
+            "Hunting Bow"
+        );
     }
 }
