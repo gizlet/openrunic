@@ -1690,5 +1690,32 @@ mod tests {
         } else {
             panic!("expected upgraded gem");
         }
+
+        // Set bonuses, weapon swap, Fish & SpellScroll compact roundtrip.
+        let mut set_inv = PlayerInventory::default();
+        set_inv.ensure_starter_gear(3);
+        assert!(set_inv.swap_weapon_set());
+        assert!(set_inv.using_weapon_set_b);
+        let mut helm = roll_loot_item(10, 777, 150, ItemSlotTag::Helm, None);
+        helm.identified = true;
+        helm.set_id = Some("estherian_valor".into());
+        let mut chest = roll_loot_item(10, 888, 150, ItemSlotTag::Chest, None);
+        chest.identified = true;
+        chest.set_id = Some("estherian_valor".into());
+        set_inv.set_equipped(EquipSlot::Helm, Some(helm));
+        set_inv.set_equipped(EquipSlot::Chest, Some(chest));
+        let ds = set_inv.compute_stats(20, 20, 20, 20, 100.0, 50.0, 20.0, 6.0);
+        assert_eq!(ds.active_sets, vec![("estherian_valor".to_string(), 2)]);
+        assert!(ds.armor > 25.0);
+
+        let fish = roll_caught_fish(42, 500);
+        let enc_fish = fish.encode_compact();
+        let dec_fish = ItemInstance::decode_compact(&enc_fish, 500).unwrap();
+        assert_eq!(fish.kind, dec_fish.kind);
+
+        let scroll = roll_spell_scroll(19, 501);
+        let enc_scroll = scroll.encode_compact();
+        let dec_scroll = ItemInstance::decode_compact(&enc_scroll, 501).unwrap();
+        assert_eq!(scroll.kind, dec_scroll.kind);
     }
 }

@@ -4270,6 +4270,63 @@ pub fn spawn_healing_bot(
     spawn_player_summon(vfs, pack, world, "healbot", near_pos);
 }
 
+/// Transform the hero's pet companion into a monster form from a caught fish (`ItemKind::Fish`).
+pub fn apply_pet_fish_transform(
+    vfs: &Vfs,
+    pack: Option<&PackedDataset>,
+    world: &mut GameWorld,
+    form_id: u8,
+    permanent: bool,
+) -> Option<(&'static str, &'static str)> {
+    let pid = world.pet_id?;
+    let (en, cn, mesh_path, dmg_mult, speed_mult) = openrunic_world::fish_form_info(form_id);
+    if vfs.exists(mesh_path) && !world.meshes.contains_key(mesh_path) {
+        if let Ok(mesh) = load_mesh(vfs, pack, mesh_path) {
+            let dir = mesh_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let mut st = LoaderState::new(vfs);
+            st.register_mesh_materials(vfs, world, dir, &mesh);
+            world.meshes.insert(mesh_path.to_string(), mesh);
+        }
+    }
+    let skel_key = if vfs.exists(mesh_path) {
+        let dir = mesh_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let skel_ref = world
+            .meshes
+            .get(mesh_path)
+            .and_then(|m| m.skeleton_name.clone());
+        attach_entity_skeleton(vfs, world, dir, skel_ref.as_deref(), None, false)
+    } else {
+        None
+    };
+    let mut burst_pos = None;
+    if let Some(pet) = world.entities.iter_mut().find(|e| e.id == pid) {
+        if world.meshes.contains_key(mesh_path) {
+            pet.mesh_key = mesh_path.to_string();
+            if let Some(sk) = skel_key {
+                pet.skeleton_key = Some(sk);
+            }
+        }
+        pet.pet_transform = Some(openrunic_world::PetTransform {
+            form_name_en: en.into(),
+            form_name_zh: cn.into(),
+            mesh_key: mesh_path.into(),
+            dmg_mult,
+            speed_mult,
+            remaining: if permanent { None } else { Some(120.0) },
+        });
+        burst_pos = Some(pet.transform.position);
+    }
+    if let Some(bp) = burst_pos {
+        world.particles.spawn_burst(
+            bp + Vec3::new(0.0, 0.9, 0.0),
+            24,
+            [0.36, 0.88, 1.0, 1.0],
+            4.8,
+        );
+    }
+    Some((en, cn))
+}
+
 fn probe_anim_hit_time(vfs: &Vfs, mesh_dir: &str, clip: &str) -> Option<f32> {
     for dir in [mesh_dir, "media/models/pcs/hum_m", "media/models/pcs/hum_f"] {
         if dir.is_empty() {

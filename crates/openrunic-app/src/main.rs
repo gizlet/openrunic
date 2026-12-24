@@ -1501,6 +1501,8 @@ enum PauseAction {
     Save,
     Bag,
     Skills,
+    SwapWeapons,
+    PetStance,
     TownPortal,
     SendPet,
     Zones,
@@ -1523,6 +1525,7 @@ struct NavInput {
     bag: bool,
     skills: bool,
     portal: bool,
+    swap_weapons: bool,
     delete: bool,
     tab_l: bool,
     tab_r: bool,
@@ -2046,6 +2049,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             nav.skills = true;
                         } else if scancode == SCANCODE_T && is_playing {
                             nav.portal = true;
+                        } else if scancode == SCANCODE_Q && is_playing && !world.camera.free_cam {
+                            nav.swap_weapons = true;
                         } else if scancode == SCANCODE_UP || scancode == SCANCODE_W {
                             nav.up = true;
                         } else if scancode == SCANCODE_DOWN || scancode == SCANCODE_S {
@@ -2409,11 +2414,31 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             PauseAction::Skills,
             strings.tr("Skill Tree", "技能树").to_string(),
         ));
-        let in_town_now = world
-            .scene
-            .source_path
-            .to_ascii_lowercase()
-            .contains("town");
+        pause_actions.push((
+            PauseAction::SwapWeapons,
+            if zh {
+                format!(
+                    "切换武器组 [{}] (Q)",
+                    if world.inventory.using_weapon_set_b { "II" } else { "I" }
+                )
+            } else {
+                format!(
+                    "Swap Weapon Set [{}] (Q)",
+                    if world.inventory.using_weapon_set_b { "II" } else { "I" }
+                )
+            },
+        ));
+        if let Some(stance_lbl) = world.pet().map(|p| p.pet_stance.label(zh)) {
+            pause_actions.push((
+                PauseAction::PetStance,
+                if zh {
+                    format!("宠物姿态：{stance_lbl}")
+                } else {
+                    format!("Pet Stance: {stance_lbl}")
+                },
+            ));
+        }
+        let in_town_now = loader::zone_is_town(&world.scene.source_path);
         if !in_town_now
             && world.inventory.tp_scrolls > 0
             && vfs
@@ -2513,6 +2538,26 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                     });
                 } else if nav.portal && cast_town_portal(&mut world, zh, &mut toast) {
                     play_click(&mut audio, vfs.as_ref());
+                } else if nav.swap_weapons && world.inventory.swap_weapon_set() {
+                    loader::recompute_world_stats(&mut world);
+                    if let Some(ref v) = vfs {
+                        loader::sync_player_equipment_visuals(v, pack.as_ref(), &mut world);
+                        if let (Some(pid), Some(r), Some(g)) =
+                            (world.player_id, renderer.as_mut(), gpu.as_mut())
+                        {
+                            r.evict_entity(g, pid);
+                        }
+                    }
+                    play_click(&mut audio, vfs.as_ref());
+                    let set_tag = if world.inventory.using_weapon_set_b { "II" } else { "I" };
+                    toast = Some((
+                        if zh {
+                            format!("已切换至武器组 {set_tag}：{}", world.profile.weapon_name)
+                        } else {
+                            format!("Swapped to Weapon Set {set_tag}: {}", world.profile.weapon_name)
+                        },
+                        1.8,
+                    ));
                 }
             }
             AppScreen::MainMenu { cursor } => {
@@ -3058,6 +3103,61 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     cursor: 0,
                                 });
                             }
+                            PauseAction::SwapWeapons => {
+                                if world.inventory.swap_weapon_set() {
+                                    loader::recompute_world_stats(&mut world);
+                                    if let Some(ref v) = vfs {
+                                        loader::sync_player_equipment_visuals(
+                                            v,
+                                            pack.as_ref(),
+                                            &mut world,
+                                        );
+                                        if let (Some(pid), Some(r), Some(g)) =
+                                            (world.player_id, renderer.as_mut(), gpu.as_mut())
+                                        {
+                                            r.evict_entity(g, pid);
+                                        }
+                                    }
+                                    let set_tag = if world.inventory.using_weapon_set_b {
+                                        "II"
+                                    } else {
+                                        "I"
+                                    };
+                                    toast = Some((
+                                        if zh {
+                                            format!(
+                                                "已切换至武器组 {set_tag}：{}",
+                                                world.profile.weapon_name
+                                            )
+                                        } else {
+                                            format!(
+                                                "Swapped to Weapon Set {set_tag}: {}",
+                                                world.profile.weapon_name
+                                            )
+                                        },
+                                        2.0,
+                                    ));
+                                }
+                                next_screen = Some(AppScreen::Playing);
+                            }
+                            PauseAction::PetStance => {
+                                if let Some(pid) = world.pet_id {
+                                    if let Some(pet) =
+                                        world.entities.iter_mut().find(|e| e.id == pid)
+                                    {
+                                        pet.pet_stance = pet.pet_stance.next();
+                                        let lbl = pet.pet_stance.label(zh);
+                                        toast = Some((
+                                            if zh {
+                                                format!("宠物姿态切换为：{lbl}")
+                                            } else {
+                                                format!("Pet stance set to: {lbl}")
+                                            },
+                                            1.8,
+                                        ));
+                                    }
+                                }
+                            }
                             PauseAction::TownPortal => {
                                 if cast_town_portal(&mut world, zh, &mut toast) {
                                     play_click(&mut audio, vfs.as_ref());
@@ -3189,6 +3289,61 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                     1.8,
                                 ));
                             }
+                        } else if let ItemKind::Fish { form_id, permanent } = it.kind {
+                            if let Some(ref v) = vfs {
+                                if let Some((en, cn)) = loader::apply_pet_fish_transform(
+                                    v,
+                                    pack.as_ref(),
+                                    &mut world,
+                                    form_id,
+                                    permanent,
+                                ) {
+                                    if let (Some(pet_id), Some(r), Some(g)) =
+                                        (world.pet_id, renderer.as_mut(), gpu.as_mut())
+                                    {
+                                        r.evict_entity(g, pet_id);
+                                    }
+                                    world.inventory.bag.remove(sel_idx);
+                                    play_click(&mut audio, vfs.as_ref());
+                                    toast = Some((
+                                        if zh {
+                                            format!(
+                                                "宠物吃下鱼获，变身为【{cn}】{}！",
+                                                if permanent { "（永久）" } else { "（120秒）" }
+                                            )
+                                        } else {
+                                            format!(
+                                                "Pet transformed into {en}{}!",
+                                                if permanent { " (Permanent)" } else { " (120s)" }
+                                            )
+                                        },
+                                        2.6,
+                                    ));
+                                }
+                            }
+                        } else if let ItemKind::SpellScroll { spell_id } = it.kind {
+                            let (key, en, cn) = openrunic_world::spell_scroll_info(spell_id);
+                            world.skills.learn_spell_scroll(key, false);
+                            // Also immediately activate support spells (Heal All / Haste) as feedback.
+                            if let Some(p) = world.player_mut() {
+                                if key == "healall" {
+                                    p.hp = (p.hp + p.max_hp * 0.35).min(p.max_hp);
+                                } else if key == "haste" {
+                                    p.apply_buff(openrunic_world::BuffKind::Haste, 15.0, 0.30);
+                                } else if key == "elementaloverload" {
+                                    p.apply_buff(openrunic_world::BuffKind::DamageUp, 15.0, 0.25);
+                                }
+                            }
+                            world.inventory.bag.remove(sel_idx);
+                            play_click(&mut audio, vfs.as_ref());
+                            toast = Some((
+                                if zh {
+                                    format!("主角已习得 {cn}！（按 X 可教给宠物）")
+                                } else {
+                                    format!("Hero learned {en}! (Press X on scroll to teach Pet)")
+                                },
+                                2.4,
+                            ));
                         } else if matches!(it.kind, ItemKind::Gem { .. }) {
                             if let Some(target_name) =
                                 world.inventory.socket_gem_into_equipped(sel_idx)
@@ -3237,22 +3392,37 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 }
                 if nav.action {
                     if sel_idx < world.inventory.bag.len() {
-                        let dropped = world.inventory.bag.remove(sel_idx);
-                        let dname = dropped.display_name(zh);
-                        let dpos = world
-                            .player()
-                            .map(|p| p.transform.position + Vec3::new(0.4, 0.0, 0.4))
-                            .unwrap_or(Vec3::ZERO);
-                        world.spawn_ground_loot(dpos, Some(dropped), 0);
-                        play_click(&mut audio, vfs.as_ref());
-                        toast = Some((
-                            if zh {
-                                format!("已丢弃：{dname}")
-                            } else {
-                                format!("Dropped: {dname}")
-                            },
-                            1.6,
-                        ));
+                        if let ItemKind::SpellScroll { spell_id } = world.inventory.bag[sel_idx].kind {
+                            let (key, en, cn) = openrunic_world::spell_scroll_info(spell_id);
+                            world.skills.learn_spell_scroll(key, true);
+                            world.inventory.bag.remove(sel_idx);
+                            play_click(&mut audio, vfs.as_ref());
+                            toast = Some((
+                                if zh {
+                                    format!("宠物已习得 {cn}！战斗中将自动施放")
+                                } else {
+                                    format!("Pet learned {en}! Will auto-cast in combat")
+                                },
+                                2.4,
+                            ));
+                        } else {
+                            let dropped = world.inventory.bag.remove(sel_idx);
+                            let dname = dropped.display_name(zh);
+                            let dpos = world
+                                .player()
+                                .map(|p| p.transform.position + Vec3::new(0.4, 0.0, 0.4))
+                                .unwrap_or(Vec3::ZERO);
+                            world.spawn_ground_loot(dpos, Some(dropped), 0);
+                            play_click(&mut audio, vfs.as_ref());
+                            toast = Some((
+                                if zh {
+                                    format!("已丢弃：{dname}")
+                                } else {
+                                    format!("Dropped: {dname}")
+                                },
+                                1.6,
+                            ));
+                        }
                     } else if world.inventory.tp_scrolls > 0
                         && vfs
                             .as_ref()
@@ -3752,7 +3922,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 }
             }
             AppScreen::Transmute { cursor } => {
-                let n = 3usize;
+                let n = 4usize;
                 if *cursor >= n {
                     *cursor = 0;
                 }
@@ -3894,6 +4064,76 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 ));
                             }
                         }
+                        2 => {
+                            // Authentic TL2 recipe: `2sets_1randomset.dat` (2 Set Items -> 1 Random Set Item).
+                            let set_indices: Vec<usize> = world
+                                .inventory
+                                .bag
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, it)| it.set_id.is_some())
+                                .map(|(i, _)| i)
+                                .take(2)
+                                .collect();
+                            if set_indices.len() < 2 {
+                                toast = Some((
+                                    if zh {
+                                        "需要背包中至少 2 件套装装备".into()
+                                    } else {
+                                        "Need 2 Set items in bag".into()
+                                    },
+                                    1.8,
+                                ));
+                            } else if world.profile.gold < 80 {
+                                toast = Some((
+                                    if zh {
+                                        "金币不足（需要 80G）".into()
+                                    } else {
+                                        "Need 80G to transmute set".into()
+                                    },
+                                    1.8,
+                                ));
+                            } else {
+                                let mut lvl = world.profile.level.max(1);
+                                for &idx in set_indices.iter().rev() {
+                                    let rem = world.inventory.bag.remove(idx);
+                                    lvl = lvl.max(rem.level);
+                                }
+                                world.profile.gold -= 80;
+                                let uid = world.inventory.alloc_uid();
+                                let seed = world.profile.world_seed ^ uid.wrapping_mul(0x517c_c1b7);
+                                let tag = pick_loot_slot_tag(seed);
+                                let tpl = match (item_db.as_mut(), vfs.as_ref()) {
+                                    (Some(db), Some(v)) => db.pick_slot(v, tag, seed),
+                                    _ => None,
+                                };
+                                let mut forged = roll_loot_item(lvl + 1, seed, 200, tag, tpl.as_ref());
+                                if forged.rarity < Rarity::Rare {
+                                    forged.rarity = Rarity::Rare;
+                                }
+                                let pool = [
+                                    "estherian_valor",
+                                    "desert_nomad",
+                                    "grunnheim_forge",
+                                    "clockwork_sovereign",
+                                ];
+                                forged.set_id = Some(pool[(seed as usize) % pool.len()].to_string());
+                                forged.identified = true;
+                                forged.uid = uid;
+                                let nm = forged.name.clone();
+                                world.inventory.add_to_bag(forged);
+                                need_save = true;
+                                play_click(&mut audio, vfs.as_ref());
+                                toast = Some((
+                                    if zh {
+                                        format!("套装合成成功：{nm}！")
+                                    } else {
+                                        format!("Set Transmuted: {nm}!")
+                                    },
+                                    2.4,
+                                ));
+                            }
+                        }
                         _ => {
                             if world.profile.potions_hp < 2 || world.profile.potions_mp < 2 {
                                 toast = Some((
@@ -3919,15 +4159,22 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                                 world.profile.gold -= 20;
                                 world.inventory.tp_scrolls += 2;
                                 world.inventory.id_scrolls += 2;
+                                let uid = world.inventory.alloc_uid();
+                                let scroll = openrunic_world::roll_spell_scroll(
+                                    world.profile.world_seed ^ uid,
+                                    uid,
+                                );
+                                let sname = scroll.name.clone();
+                                world.inventory.add_to_bag(scroll);
                                 need_save = true;
                                 play_click(&mut audio, vfs.as_ref());
                                 toast = Some((
                                     if zh {
-                                        "提炼成功：+2 回城卷轴，+2 鉴定卷轴！".into()
+                                        format!("提炼成功：+2 回城/鉴定卷轴 + {sname}！")
                                     } else {
-                                        "Distilled +2 Portal Scrolls & +2 ID Scrolls!".into()
+                                        format!("Distilled +2 TP/ID Scrolls + {sname}!")
                                     },
-                                    2.2,
+                                    2.4,
                                 ));
                             }
                         }
@@ -4930,23 +5177,35 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             ^ loot_seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
                             ^ (world.time.to_bits() as u64);
                         loot_seq = loot_seq.wrapping_add(1);
-                        let fish_gold = 15 + (seed % 35) as u32;
-                        world.profile.gold += fish_gold;
+                        let uid = world.inventory.alloc_uid();
+                        let caught = if seed % 4 == 0 {
+                            openrunic_world::roll_spell_scroll(seed >> 3, uid)
+                        } else {
+                            openrunic_world::roll_caught_fish(seed, uid)
+                        };
+                        let cname = caught.display_name(zh);
+                        let added = world.inventory.add_to_bag(caught);
                         if let Some(ppos) = world.player().map(|p| p.transform.position) {
                             world.particles.spawn_burst(
                                 ppos + Vec3::new(0.0, 0.8, 0.0),
-                                12,
+                                16,
                                 [0.35, 0.78, 1.0, 0.95],
-                                3.0,
+                                3.4,
                             );
                         }
                         toast = Some((
-                            if zh {
-                                format!("甩竿垂钓！钓获银鳞鱼与 {fish_gold} 金币")
+                            if added {
+                                if zh {
+                                    format!("垂钓收获：【{cname}】！（在背包按 A 喂给宠物或学习）")
+                                } else {
+                                    format!("Caught {cname}! (Use in Bag to feed Pet or learn)")
+                                }
+                            } else if zh {
+                                "行囊已满，鱼获滑脱了！".into()
                             } else {
-                                format!("Cast line! Caught a Silverfin & {fish_gold} Gold")
+                                "Bag full — the catch slipped away!".into()
                             },
-                            2.4,
+                            2.8,
                         ));
                         play_click(&mut audio, vfs.as_ref());
                     } else if let Some(it) =
@@ -5449,6 +5708,44 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                             }
                             .into(),
                             gear_cnt >= 3,
+                        )),
+                    });
+                    let set_cnt = world
+                        .inventory
+                        .bag
+                        .iter()
+                        .filter(|it| it.set_id.is_some())
+                        .count();
+                    service_entries.push(ServiceEntry {
+                        name: if zh {
+                            "套装转换（2件套装 → 随机新套装）"
+                        } else {
+                            "Set Transmute (2 Set Items -> Random Set Piece)"
+                        }
+                        .into(),
+                        sub: if zh {
+                            format!("背包套装：{set_cnt} / 2")
+                        } else {
+                            format!("Set pieces in bag: {set_cnt} / 2")
+                        },
+                        price_label: "80G".into(),
+                        color: if set_cnt >= 2 {
+                            [0.42, 1.0, 0.56, 1.0]
+                        } else {
+                            [0.64, 0.68, 0.74, 1.0]
+                        },
+                        icon: "set".into(),
+                        is_gem: false,
+                        delta: Some((
+                            if set_cnt >= 2 {
+                                if zh { "可合成" } else { "READY" }
+                            } else if zh {
+                                "缺套装"
+                            } else {
+                                "NEED 2"
+                            }
+                            .into(),
+                            set_cnt >= 2,
                         )),
                     });
                     service_entries.push(ServiceEntry {

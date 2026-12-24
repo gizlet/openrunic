@@ -2652,9 +2652,43 @@ fn draw_inventory(
             prof.xp_to_next()
         )
     };
+    let ng_tag = prof.ng_plus_label();
+    let ng_suffix = if ng_tag.is_empty() {
+        String::new()
+    } else {
+        format!(" [{ng_tag}]")
+    };
+    let combat_extra = if d.dual_wielding {
+        format!(
+            "  {} {:.0}%  {} {:.0}%",
+            tr(zh, "DOD", "闪避"),
+            d.dodge_chance,
+            tr(zh, "EXE", "处决"),
+            d.execute_chance
+        )
+    } else if d.has_shield {
+        format!(
+            "  {} {:.0}%  {} {:.0}%",
+            tr(zh, "DOD", "闪避"),
+            d.dodge_chance,
+            tr(zh, "BLK", "格挡"),
+            d.block_chance
+        )
+    } else {
+        format!("  {} {:.0}%", tr(zh, "DOD", "闪避"), d.dodge_chance)
+    };
+    let set_line = if let Some((sid, cnt)) = d.active_sets.first() {
+        let (sen, szh, _, _) = openrunic_world::set_display_and_bonuses(sid);
+        format!("{}  [SET: {} x{}]", gold_line, tr(zh, sen, szh), cnt)
+    } else {
+        gold_line
+    };
     let stats_lines = [
         (
-            format!("{} · {} Lv.{}", prof.name, prof.class_name, prof.level),
+            format!(
+                "{} · {} Lv.{}{}",
+                prof.name, prof.class_name, prof.level, ng_suffix
+            ),
             GOLD_HI,
         ),
         (
@@ -2663,14 +2697,15 @@ fn draw_inventory(
         ),
         (
             format!(
-                "{} {:.0}-{:.0}  {} {:.0}  {} {:.0}%",
-                tr(zh, "DMG", "伤害"),
+                "{} {:.0}-{:.0} {} {:.0} {} {:.0}%{}",
+                tr(zh, "DMG", "伤"),
                 d.min_dmg,
                 d.max_dmg,
-                tr(zh, "ARM", "护甲"),
+                tr(zh, "ARM", "甲"),
                 d.armor,
-                tr(zh, "CRT", "暴击"),
-                d.crit_chance
+                tr(zh, "CRT", "暴"),
+                d.crit_chance,
+                combat_extra
             ),
             TEXT_MAIN,
         ),
@@ -2685,7 +2720,7 @@ fn draw_inventory(
                 TEXT_DIM
             },
         ),
-        (gold_line, GOLD),
+        (set_line, GOLD),
     ];
     for (i, (ln, col)) in stats_lines.iter().enumerate() {
         let sc = fit_scale(atlas, ln, ty.small, ty.micro, left_w);
